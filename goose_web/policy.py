@@ -32,7 +32,7 @@ TEAM_EXTRA_KEYS = ["default_provider", "default_model", "share_folder", "guard",
 # Goose's permission requests.
 UNGUARDED_MODES = ("auto", "smart_approve")
 # FIX chat-mode-removed-by-goose (1.28.1): Goose removed its `chat` ("Chat only") mode in 1.60.0, and 1.61.1 does
-# not refuse the value - it silently runs it as `approve` (measured; .specify/bugs/chat-mode-removed-by-goose). So
+# not refuse the value - it silently runs it as `approve` (measured against 1.61.1; SECURITY-ASSESSMENT 25). So
 # Goose Web no longer offers, accepts or stores it: `approve` is the only guarded mode Goose still has.
 GUARDED_MODES = ["approve"]
 # Values Goose Web used to write that no longer mean what they said: old -> the mode Goose actually runs today.

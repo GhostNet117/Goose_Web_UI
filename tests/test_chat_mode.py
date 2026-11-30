@@ -1,5 +1,5 @@
 """FIX chat-mode-removed-by-goose (1.28.1): Goose 1.60 removed the `chat` approval mode and Goose 1.61.1 silently
-runs it as `approve` (measured, see .specify/bugs/chat-mode-removed-by-goose/assess.md). Goose Web must stop
+runs it as `approve` (measured against 1.61.1; docs/SECURITY-ASSESSMENT.md section 25). Goose Web must stop
 offering, accepting, storing and reporting it, and must not label a chat with a mode Goose is not in.
 
 Every test here fails on 1.28.0 and passes after the fix.
