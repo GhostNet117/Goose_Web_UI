@@ -2639,3 +2639,77 @@ after four letters.
 - **Not exercised:** by the reviews, a browser session (the builders' browser test of 24.4 covered the page, with
   one browser, the two members one after the other); by anyone, a real second volume, a network drive, a real race,
   symbolic links (junctions only), and F-4 against a running Goose (24.3).
+
+## 25. Addendum: 1.28.1 (2026-11-30) - the approval mode Goose removed
+
+**Scope:** the whole diff `origin/main..fc06b27` (17 files): `policy.py`, `hub.py`, `profiles.py`, `app.py`, the
+two front-end mode lists, `sw.js`, version files, `tests/test_chat_mode.py` (new) and four updated tests, and the
+docs. Reviewed as if somebody else had written it, against Goose 1.61.1.
+
+### 25.1 What changed and why
+
+Goose removed its `chat` ("Chat only") approval mode in 1.60.0. On 1.61.1 the value is accepted, not refused:
+`session/set_mode {"modeId": "chat"}` answers `{}` and the chat runs as `approve`; a `GOOSE_MODE: chat` in a
+profile loads as `approve` (measured in a throwaway profile with a fake model; the control, an invented mode id,
+is refused with `-32602`). Goose Web offered the mode, accepted it in the firewall, wrote it into profiles and
+recorded the requested id as the chat's mode - so the strictest mode an administrator could pick permitted tool
+execution and the UI said the opposite. This release removes it from the vocabulary, migrates a stored value once
+(`chat` -> `approve`), and records only the mode Goose reports.
+
+### 25.2 Could this change open anything? (checked file by file)
+
+- **`policy.py`** - `GUARDED_MODES` loses a member (`["approve", "chat"]` -> `["approve"]`), so every guarded team
+  gets *fewer* modes. `guarded_modes()` maps a removed value instead of handing it back; the de-duplication it now
+  does cannot add a mode. `REMOVED_MODES = {"chat": "approve"}` is a one-way mapping to the mode Goose already
+  applies. `apply_removed_modes` only rewrites `allowed_modes` / `policy_overrides.allowed_modes`, only changes a
+  value that is exactly `chat`, never adds another mode, and is idempotent (settings key, also set on an empty
+  database, so the step cannot run twice and cannot be re-run by request). It is called at start-up inside a
+  `try/except` that logs and continues, like the files-switches migration beside it.
+- **`hub.py`** - `session/set_mode` no longer writes the requested id into `load_result`. That *removes* an
+  assertion: the prompt-time mode check (`policy.check_session_choice`) now sees an empty string and skips the mode
+  for that chat until the next load. Is that a loosening? No, because the mode value could only get there by
+  passing `policy.check`'s `session/set_mode` gate for the same request, and every later `session/load` puts Goose's
+  real answer back. A mode set by a *previous* connection, or reported by Goose on load, is still checked. The
+  alternative (keeping the requested value) is what produced the false "Chat only" label, and on 1.61.1 it would
+  also make the check compare against a mode Goose is not in.
+- **`profiles.py`** - the mode fallback no longer takes the first stored value; it takes `approve` when allowed,
+  else the first value that Goose still has. A profile can only get `approve`, `auto` or `smart_approve`.
+- **`app.py`** - one extra start-up step, wrapped like its neighbour. A failure cannot stop the gateway.
+- **`static/js/chatoptions.js`, `views/admin.js`** - two static lists lose an entry; no path, no HTML, no request
+  changes. `admin.js` still renders the choices from `MODE_CHOICES` with tick boxes.
+- **`sw.js`** - cache name bumped; the service worker still caches the app shell only.
+- **`tests/*`** - `test_chat_mode.py` (8 tests) and four updated assertions. The one test that pinned the previous
+  release's cache name now checks the pattern, not a number; no test was deleted or weakened to make a build pass
+  (the three that failed on the first full run were a real `AttributeError` and a stale pin - see 25.4).
+
+**No new input is trusted, no secret or chat text is logged or returned, no default moves to the less safe side,
+and no path around authentication or the firewall is opened.** The migration writes only to `teams`/`users` in the
+gateway's own database, with bound parameters and a JSON column read that accepts both text and an already-decoded
+dict.
+
+### 25.3 Findings
+
+| id | Severity | What | Evidence | Status |
+|---|---|---|---|---|
+| 25-A | Info | A chat whose mode was just changed is not held to the team's modes until it is loaded again (the recorded mode is unknown in between). Bounded by: the `set_mode` call itself passed the firewall for the new value, and the next `session/load` restores Goose's own answer. Before this release the recorded value was the *request*, which on 1.61.1 need not be the mode Goose is in. | `goose_web/hub.py` `_post_response`, `session/set_mode` branch | Accepted (documented in the code) |
+| 25-B | Low (residual, not introduced here) | There is no approval mode that stops an agent using tools, now that Goose removed `chat`. A team that needs that must use permissions (no Shell, no command extensions) and the sandbox. Goose Web cannot enforce it at prompt time without a new capability. | `docs/ADMINISTRATION.md` (Approval modes row), CHANGELOG 1.28.1 upgrade notes | Open - for the product owner |
+
+No High or Medium finding is open for this change.
+
+### 25.4 Verification done for this addendum
+
+- Static: `bandit -q -r goose_web` -> 0 High, 5 Medium, 63 Low; every Medium is pre-existing and a false positive
+  (`profiles.py` query built from a constant, `__main__.py` B104 on a bind address string, three in `transcript.py`
+  where the interpolated text is a module constant or from a fixed `_SESSION_COLS` tuple and every value is a bound
+  parameter). None is in a line this release added. `pip-audit -r requirements.lock` -> `No known vulnerabilities
+  found`.
+- The throwaway gateway check of spec 026 (`s2_gateway_e2e.py`, temp folders, ports 8797/8799, a fresh Goose
+  profile): the first run reported `20 of 22` with `FAIL the endpoint is not part of the web application` and `FAIL
+  the endpoint needs a token`; two later runs reported `22 of 22 checks passed`. The two checks that failed are the
+  first requests the script makes to the two ports and are unrelated to this change (`classifyapi.py` was not
+  touched); the script waits for `/healthz` but not for the classifier listener or for `uvicorn`'s `/classify`
+  route, so on the first run the probes ran before either answered. Recorded as a flakiness of the check, not a
+  passing result of an unverified control: the token rule is covered by its own tests.
+- Whole suite before the assessment: `1302 passed, 15 skipped`.
+- Leak scan of the whole diff (`git diff origin/main..HEAD | findstr` for drive paths, the public host name, the
+  account name, the LAN, host names, the other project folders): no match.
