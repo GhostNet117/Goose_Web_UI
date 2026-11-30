@@ -171,7 +171,7 @@ def age(up, sid, seconds):
 def prompt(mid, sid, method="session/prompt"):
     params = {"sessionId": sid}
     params.update({"session/prompt": {"prompt": [{"type": "text", "text": "hi"}]},
-                   "session/set_mode": {"modeId": "chat"},
+                   "session/set_mode": {"modeId": "smart_approve"},
                    G + "session/working-dir/update": {"workingDir": CWD}}[method])
     return {"jsonrpc": "2.0", "id": mid, "method": method, "params": params}
 

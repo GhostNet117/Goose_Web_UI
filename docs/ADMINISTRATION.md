@@ -787,7 +787,7 @@ grouped by topic:
 |---|---|
 | Hints | **Team hints** (documents from the Hints library) and "Members may add personal hints" (`hints_edit`) |
 | Providers & models | **Providers this team can use** (1.25.0): one row per provider, one switch. A provider of your own profile (marked *yours*, or *given* once the team holds a copy): on = the members get it - address, models, key - and may use it; off = both taken back. A provider Goose knows: on = allowed only, no key is handed out. A row that is half done says so. **Any provider** for teams whose members bring their own. **Models**, per provider switched on, with All/None and an **Any model** switch. **Default provider** and **Default model**. **Show several providers as one (aliases)**: section 9.9a. "Edit providers & models" (`providers_edit`) |
-| Approval modes | **Allowed approval modes**: Auto, Approve, Smart approve, Chat only, or **Any** |
+| Approval modes | **Allowed approval modes**: Auto, Approve, Smart approve, or **Any**. Goose removed its "Chat only" mode in 1.60.0 (it runs a stored `chat` as `approve`); 1.28.1 replaces a stored `chat` with `approve` once at start-up (`removed_modes_applied`, audited `team.mode_migrated`). There is no mode that stops an agent using tools. |
 | Folders | **Team folder**, **Extra folders**, **Max concurrent runs** |
 | Extensions & tools | `allow_shell`, `extensions_edit`, `tools_permissions`, `apps`, extension library items |
 | Recipes, skills & schedules | `recipes_edit`, `skills_edit`, `schedules`, recipe and skill library items |

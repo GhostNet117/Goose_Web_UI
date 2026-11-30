@@ -215,7 +215,8 @@ function teamGuardEditor(g0, sets) {
   return { el, get: () => ({ ...g, rulesets: rs.get(), trusted_extensions: trusted.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean), on_block: ob.value,
     threshold: thr.value.trim() === '' || Number.isNaN(Number(thr.value)) ? null : Math.min(0.99, Math.max(0.5, Number(thr.value))) }) };
 }
-const MODE_CHOICES = [['auto', 'Auto'], ['approve', 'Approve'], ['smart_approve', 'Smart approve'], ['chat', 'Chat only']];
+// FIX chat-mode-removed-by-goose (1.28.1): no "Chat only" - Goose 1.60 removed that mode and runs it as approve.
+const MODE_CHOICES = [['auto', 'Auto'], ['approve', 'Approve'], ['smart_approve', 'Smart approve']];
 const WARN_KIND = { err: 'error', warn: 'warn', info: 'info' };
 
 // An allow-list with an explicit "Any" switch. modes = tick boxes instead of free text.
@@ -570,7 +571,7 @@ function teamsTab(body) {
     let myProviders = [];    // by the provider list when it is drawn, so they are declared before it
     const pm = providerModelPicker(pol, providerCatalog, { me: (store.get('me').user || {}).username || '', mine: () => myProviders, items: () => teamItems,
       give: (id, item) => giveProvider(id, item), take: (id, item) => takeProvider(id, item), fromOther: () => libraryPicker(t, loadItems, 'provider', () => teamItems) });
-    const modes = anyList('Allowed approval modes', pol.allowed_modes, 'Chat only = no tool calls; Approve = ask before every tool call.', MODE_CHOICES);
+    const modes = anyList('Allowed approval modes', pol.allowed_modes, 'Approve = ask before every tool call (the only mode the prompt guard can see); Auto and Smart approve run tools without asking.', MODE_CHOICES);
     const share = input({ value: pol.share_folder || '', placeholder: t.teamFolder || '' });
     const folders = folderList(pol.allowed_roots, pol.read_roots);
     const maxRuns = input({ type: 'number', min: '0', value: pol.max_concurrent_runs ?? '', placeholder: '3', class: 'inp inp-sm' });

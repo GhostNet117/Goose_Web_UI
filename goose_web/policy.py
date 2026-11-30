@@ -31,7 +31,13 @@ TEAM_EXTRA_KEYS = ["default_provider", "default_model", "share_folder", "guard",
 # annotated (or judged) read-only. A guarded team cannot use them (spec 018): the guard sees tool calls only through
 # Goose's permission requests.
 UNGUARDED_MODES = ("auto", "smart_approve")
-GUARDED_MODES = ["approve", "chat"]
+# FIX chat-mode-removed-by-goose (1.28.1): Goose removed its `chat` ("Chat only") mode in 1.60.0, and 1.61.1 does
+# not refuse the value - it silently runs it as `approve` (measured; .specify/bugs/chat-mode-removed-by-goose). So
+# Goose Web no longer offers, accepts or stores it: `approve` is the only guarded mode Goose still has.
+GUARDED_MODES = ["approve"]
+# Values Goose Web used to write that no longer mean what they said: old -> the mode Goose actually runs today.
+REMOVED_MODES = {"chat": "approve"}
+REMOVED_MODES_SETTING = "removed_modes_applied"   # the migration below ran (once)
 
 # The base every team starts from (spec 009): everything off, nothing allowed.
 DEFAULT_POLICY: dict[str, Any] = {**{k: False for k in BOOL_KEYS}, **{k: [] for k in LIST_KEYS},
@@ -76,6 +82,76 @@ def apply_files_switches(db, now: float | None = None) -> int:
                                                                           "(spec 041, once)"})
         n += 1
     db.set_setting(FILES_SWITCHES_SETTING, time.time() if now is None else float(now))
+    return n
+
+
+def apply_removed_modes(db, now: float | None = None) -> int:
+    """FIX chat-mode-removed-by-goose, once (the settings key REMOVED_MODES_SETTING): replace a stored approval mode
+    Goose no longer has by the mode Goose actually runs it as today (`REMOVED_MODES`: `chat` -> `approve`).
+
+    Why a migration and not a refusal: on Goose 1.60 and later a stored `chat` already behaves as `approve`, so this
+    changes no behaviour - it makes the stored policy say what happens, which is what an administrator reads. Only
+    that one value is rewritten: no mode is removed, no other mode is added, and a list is otherwise kept as it is
+    (order and duplicates preserved). Each change is audited (`team.mode_migrated`) with the team or the person it
+    belonged to. Returns the number of policies changed."""
+    import json
+    import time
+    if db.get_setting(REMOVED_MODES_SETTING):
+        return 0
+    n = 0
+
+    def stored_dict(v: Any) -> dict | None:
+        """A JSON column as a dict: sqlite3 stores text, and the row converter may already have decoded it."""
+        if isinstance(v, dict):
+            return v
+        if isinstance(v, str) and v.strip():
+            try:
+                d = json.loads(v)
+            except ValueError:
+                return None
+            return d if isinstance(d, dict) else None
+        return None
+
+    def fixed(modes: Any) -> list[str] | None:
+        if not isinstance(modes, list):
+            return None
+        out, seen = [], set()
+        for m in modes:
+            v = REMOVED_MODES.get(str(m), str(m))
+            if v in seen:
+                continue
+            seen.add(v)
+            out.append(v)
+        return out if out != [str(m) for m in modes] else None
+
+    for t in db.query("SELECT id, name, policy FROM teams ORDER BY id"):
+        stored = stored_dict(t.get("policy"))
+        if stored is None:
+            continue
+        new = fixed(stored.get("allowed_modes"))
+        if new is None:
+            continue
+        db.execute("UPDATE teams SET policy=? WHERE id=?", (json.dumps({**stored, "allowed_modes": new}), t["id"]))
+        db.audit("team.mode_migrated", target=str(t.get("name") or ""),
+                 detail={"field": "allowed_modes", "from": "chat", "to": REMOVED_MODES["chat"],
+                         "before": stored.get("allowed_modes"), "after": new,
+                         "reason": "Goose removed the 'chat' approval mode (1.60): it runs as approve"})
+        n += 1
+    for u in db.query("SELECT id, username, policy_overrides FROM users ORDER BY id"):
+        stored = stored_dict(u.get("policy_overrides"))
+        if stored is None:
+            continue
+        new = fixed(stored.get("allowed_modes"))
+        if new is None:
+            continue
+        db.execute("UPDATE users SET policy_overrides=? WHERE id=?",
+                   (json.dumps({**stored, "allowed_modes": new}), u["id"]))
+        db.audit("team.mode_migrated", target=str(u.get("username") or ""),
+                 detail={"field": "policy_overrides.allowed_modes", "from": "chat", "to": REMOVED_MODES["chat"],
+                         "before": stored.get("allowed_modes"), "after": new,
+                         "reason": "Goose removed the 'chat' approval mode (1.60): it runs as approve"})
+        n += 1
+    db.set_setting(REMOVED_MODES_SETTING, time.time() if now is None else float(now))
     return n
 
 # The defaults of Goose Web 1.4 and earlier (empty list = unrestricted). Used only to migrate old teams.
@@ -305,12 +381,16 @@ def effective_policy(user: dict, teams: list[dict], grants: dict | None = None) 
 
 
 def guarded_modes(modes: list[str]) -> list[str]:
-    """allowed_modes of a guarded team (spec 018): without Auto and Smart approve. "*" becomes Approve + Chat only;
-    a list that only had tool-running modes the guard cannot see gets Approve instead."""
+    """allowed_modes of a guarded team (spec 018): without Auto and Smart approve. "*" becomes APPROVE, the one
+    approval mode Goose still has that asks before every tool call (FIX chat-mode-removed-by-goose: "Chat only" is
+    gone from Goose, so it can no longer be a guarded mode); a list that only had tool-running modes the guard cannot
+    see gets Approve instead. A value Goose no longer has (`allowed_modes` written before 1.28.1) is never handed
+    back - the start-up migration rewrites it, and this keeps it out of a computed policy in the meantime."""
     if ANY in modes:
         return list(GUARDED_MODES)
-    out = [m for m in modes if m not in UNGUARDED_MODES]
-    if len(out) < len(modes) and "approve" not in out:
+    out = [REMOVED_MODES.get(str(m), str(m)) for m in modes if m not in UNGUARDED_MODES]
+    out = [m for i, m in enumerate(out) if m not in out[:i]]
+    if len([m for m in modes if m not in UNGUARDED_MODES]) < len(modes) and "approve" not in out:
         out.insert(0, "approve")
     return out
 

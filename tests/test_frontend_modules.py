@@ -56,7 +56,8 @@ def test_new_chat_options_module():
     # the options are applied before the first prompt is sent
     assert home.index("await applyChoice(chat)") < home.index("chat.send(blocks)")
     modes = re.findall(r"value: '(\w+)'", (JS / "chatoptions.js").read_text(encoding="utf-8").split("EFFORTS")[0])
-    assert modes == ["auto", "approve", "smart_approve", "chat"]   # Goose's GooseMode variants
+    # FIX chat-mode-removed-by-goose (1.28.1): Goose 1.60 removed its `chat` mode and 1.61.1 runs it as `approve`
+    assert modes == ["auto", "approve", "smart_approve"]   # Goose's GooseMode variants, `chat` gone
 
 
 # ---------------------------------------------------------------- security assessment 2026-11-09, slice D
@@ -155,7 +156,8 @@ def test_signout_clears_client_state_and_sw_ignores_query():
     clear = app.split("async function clearClientState()", 1)[1].split("\n}", 1)[0]
     assert "localStorage.removeItem" in clear and "sessionStorage.clear()" in clear and "caches.delete" in clear
     sw = (JS.parent / "sw.js").read_text(encoding="utf-8")
-    assert "const VERSION = 'gw-shell-v31';" in sw
+    # the cache name is versioned (bumped once per release that changes the shell); the shape is what matters here
+    assert re.search(r"const VERSION = 'gw-shell-v\d+';", sw), "the shell cache name is not versioned"
     assert "c.put(key, copy)" in sw and "url.pathname === '/index.html' ? '/' : url.pathname" in sw
 
 

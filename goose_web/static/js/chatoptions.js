@@ -9,11 +9,13 @@ import { pickerProviders, visibilityContext, rememberProviderMeta } from './prov
 import { rememberInventory } from './providergroups.js';
 
 // Goose's approval modes (goose-provider-types GooseMode), with Goose's own descriptions.
+// FIX chat-mode-removed-by-goose (1.28.1): "Chat only" is no longer one of them - Goose removed it in 1.60.0 and
+// silently runs a stored `chat` as `approve`, so offering it would mislabel the chat. The per-chat picker is built
+// from Goose's own configOptions; this list is only the fallback before a chat exists.
 export const MODES = [
   { value: 'auto', label: 'Auto', title: 'Automatically approve tool calls' },
   { value: 'approve', label: 'Approve', title: 'Ask before every tool call' },
   { value: 'smart_approve', label: 'Smart approve', title: 'Ask only for sensitive tool calls' },
-  { value: 'chat', label: 'Chat only', title: 'Chat only, no tool calls' },
 ];
 // Goose's generic thinking-effort values; the real list depends on the provider and model.
 export const EFFORTS = ['off', 'low', 'medium', 'high', 'max'].map((v) => ({ value: v, label: v[0].toUpperCase() + v.slice(1) }));

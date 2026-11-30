@@ -83,7 +83,7 @@ def test_no_team_can_read_but_not_chat():
 
 def test_any_and_explicit_lists():
     e = pol.effective_policy({"role": "user"}, [{"id": 1, "name": "t", "policy": {
-        "allowed_providers": ["*"], "allowed_models": ["m1"], "allowed_modes": ["approve", "chat"]}}])
+        "allowed_providers": ["*"], "allowed_models": ["m1"], "allowed_modes": ["approve"]}}])
     assert e["chat_blocked"] == ""
     chk = lambda m, p: pol.check(m, p, is_admin=False, policy=e, roots=["/x"])  # noqa: E731
     chk("session/set_config_option", {"configId": "provider", "value": "anything"})

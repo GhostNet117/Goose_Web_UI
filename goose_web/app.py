@@ -735,6 +735,12 @@ def create_app(settings: Settings) -> Starlette:
                 log.info("files: the Files switches were turned on for the existing teams (once)")
         except Exception:
             log.exception("files: turning the Files switches on for the existing teams")
+        try:   # FIX chat-mode-removed-by-goose, once: a stored "chat" approval mode -> "approve" (what Goose runs it as)
+            from .policy import apply_removed_modes
+            if apply_removed_modes(db):
+                log.info("policy: the approval mode 'chat' was replaced by 'approve' (once; Goose removed 'chat')")
+        except Exception:
+            log.exception("policy: replacing the approval mode 'chat'")
         workers = WorkerManager(settings)
         hub = Hub(workers)
         profiles = Profiles(settings, db)

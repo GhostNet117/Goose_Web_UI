@@ -284,7 +284,7 @@ and a row of option pickers for the new chat.
    | Provider | The model provider. Only providers set up in your profile (and allowed by your policy) are listed, minus the ones you hid in **Settings > Models & Providers > Chat pickers** (version 1.17.0 and later; your default provider is always listed). A **provider group** (version 1.18.0 and later) is listed once, under its group name. |
    | Model | The model of that provider. Changing the provider resets the model to its default. For a provider group, the models of all its providers, labelled `<prefix> - <model name>` (for example `High - Model X`); picking a label starts the chat on that label's real provider and model. Model display names you set in Settings are used here for every provider. |
    | Thinking effort | How much the model reasons before answering (Off, Low, Medium, High, Max, or the values the provider offers). The list shows the values Goose offered last time for that model. |
-   | Approval mode | When Goose asks before it runs a tool: Auto, Approve, Smart approve or Chat only (see [Mode](#mode)). |
+   | Approval mode | When Goose asks before it runs a tool: Auto, Approve or Smart approve (see [Mode](#mode)). |
 
    Each picker starts at **Default (...)**, which keeps the default from **Settings > Models & Providers** and
    **Settings > Preferences**. Thinking effort is different (version 1.16.1 and later): **Default effort (max)** means
@@ -365,10 +365,12 @@ usually are:
 | `auto` (autonomous) | Goose runs tools without asking. |
 | `approve` (manual approval) | Goose asks before each tool call. |
 | `smart_approve` (smart approval) | Goose asks only for tools it considers risky. |
-| `chat` (chat only) | Goose does not use tools. |
 
 Your team decides which modes you may choose. Only allowed modes appear in the list. Accounts created by
 the gateway normally start in `approve` mode. Apps that call tools need `auto` mode (see [Apps](#13-apps)).
+
+"Chat only" (Goose's `chat` mode, which never used tools) is gone: Goose removed it in 1.60 and runs a stored
+`chat` as `approve`. A team that had it now has `approve`; there is no mode that stops an agent using tools.
 
 ### Provider, model and thinking level
 

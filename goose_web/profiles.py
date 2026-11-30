@@ -38,8 +38,8 @@ import yaml
 from .config import Settings, default_native_goose_root
 from .db import Database
 from .effort import DEFAULT_EFFORT
-from .policy import (ANY, GUARDED_EXTENSIONS, allows, effective_policy, ext_key, extension_needs, guard_on,
-                     is_command_extension, missing, model_allowed)
+from .policy import (REMOVED_MODES, ANY, GUARDED_EXTENSIONS, allows, effective_policy, ext_key, extension_needs,
+                     guard_on, is_command_extension, missing, model_allowed)
 from .security import safe_name
 
 MANAGED_MARK = ".goose-web-managed"
@@ -1213,7 +1213,11 @@ class Profiles:
             changes.append("model reset to an allowed one")
         modes = pol.get("allowed_modes") or []
         if modes and not allows(pol, "allowed_modes", cfg.get("GOOSE_MODE")):
-            cfg["GOOSE_MODE"] = "approve" if allows(pol, "allowed_modes", "approve") else modes[0]
+            # FIX chat-mode-removed-by-goose: never write a mode Goose has removed into a profile. The fallback used to
+            # take the first stored value, whatever it was ("chat" included) - which Goose 1.60+ runs as approve
+            # without saying so.
+            allowed_now = [REMOVED_MODES.get(str(m), str(m)) for m in modes]
+            cfg["GOOSE_MODE"] = "approve" if "approve" in allowed_now else (allowed_now[0] or "approve")
             changes.append(f"mode {cfg['GOOSE_MODE']}")
         # spec 021: the highest thinking effort by default (Goose clamps it per model: models without `max` get their
         # top level). A value the member saved (Settings > Preferences) is kept. No team policy restricts effort.

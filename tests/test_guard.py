@@ -119,10 +119,11 @@ def test_team_guard_policy_modes_and_firewall():
     assert off["guard"]["enabled"] is False and off["allowed_modes"] == ["*"]          # existing teams unchanged
     on = pol.effective_policy({"role": "user"}, [{"id": 1, "name": "t",
                                                   "policy": {**ANYCHAT, "guard": {"enabled": True}}}])
-    assert on["allowed_modes"] == ["approve", "chat"]
+    # FIX chat-mode-removed-by-goose: Goose removed "Chat only" (1.60), so a guarded team's modes are "approve" only
+    assert on["allowed_modes"] == ["approve"]
     assert pol.guarded_modes(["auto"]) == ["approve"]
-    assert pol.guarded_modes(["smart_approve", "chat"]) == ["approve", "chat"]
-    assert pol.guarded_modes(["chat"]) == ["chat"]
+    assert pol.guarded_modes(["smart_approve", "approve"]) == ["approve"]
+    assert pol.guarded_modes(["chat"]) == ["approve"]
     # a user override cannot bring Auto back
     o = pol.effective_policy({"role": "user", "policy_overrides": {"allowed_modes": ["auto"]}},
                              [{"id": 1, "name": "t", "policy": {**ANYCHAT, "guard": {"enabled": True}}}])

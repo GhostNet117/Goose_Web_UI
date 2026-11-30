@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.28.1 - 2026-11-30
+
+**The "Chat only" approval mode is gone.** Goose removed its `chat` mode in 1.60.0. It does not refuse the value:
+on 1.61.1 `session/set_mode {"modeId": "chat"}` is **accepted** and the chat then runs as `approve`, and a
+`GOOSE_MODE: chat` in a profile loads as `approve` (measured against the real binary). Goose Web still offered the
+mode, accepted it, wrote it into profiles and labelled the chat "Chat only" - so a team restricted to the strictest
+mode actually had an agent that could run tools, and nothing said so. All three are gone.
+
+### Upgrade notes - read these before you upgrade
+- **A team that allowed "Chat only" now allows "Approve".** The replacement happens once, at the first start
+  (settings key `removed_modes_applied`), for every team's policy and every person's override, and each change is
+  audited as `team.mode_migrated` with what it was and what it became. Nothing else in a list changes. This is the
+  same behaviour the team already had on Goose 1.60+; the difference is that the UI now says it.
+- **There is no mode that stops an agent using tools.** If a team must not run tools, the way to do that is the
+  permissions (no Shell, no extension that starts a program) and the sandbox, not the approval mode. A chat set to
+  "Chat only" before this release will report whatever mode Goose is really in the next time it is opened, and the
+  prompt-time check holds it to the team's modes again.
+- No database change and no configuration change. Nothing else to do; reload open tabs for the new picker.
+
+### Fixed
+- **"Chat only" was a lie on Goose 1.60 and later (FIX `chat-mode-removed-by-goose`).** The per-chat picker
+  (`chatoptions.js`) and the Admin team page no longer offer it, the policy firewall no longer accepts
+  `session/set_mode` with it unless a team still has it stored, a guarded team's modes are `approve` alone, and a
+  profile is never written a mode Goose has removed (it used to write the first stored value, which could be `chat`).
+- **A chat is no longer labelled with a mode Goose is not in.** Setting the mode used to record the requested id as
+  the chat's current mode; the gateway now records the mode Goose reports, or marks it unknown until the next load,
+  and the prompt-time check holds the chat to the team's modes again from then on.
+
 ## 1.28.0 - 2026-11-25
 
 **Files: browse the folders you are granted, upload large files into them, download them and hand them to Goose

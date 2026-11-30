@@ -96,6 +96,9 @@ FEATURE_SINCE = {
     "compactTokenLimit": (1, 55),        # GOOSE_AUTO_COMPACT_TOKEN_LIMIT and the 225k default cap
 }
 MODERN_GOOSE = max(FEATURE_SINCE.values())   # every feature above
+# FIX chat-mode-removed-by-goose: the mode recorded for a chat that Goose changed the mode of, until Goose reports it
+# again (session/new, session/load). Goose has the mode; the gateway must not claim one it has not been told.
+MODE_UNKNOWN = ""
 
 
 def parse_version(v: Any) -> tuple[int, ...]:
@@ -2129,13 +2132,18 @@ class Upstream:
                         if not s.run_id and s.prompts == 0:   # the run ended while Goose was answering
                             self._return_steers(s, "cancelled" if s.cancel_requested else "ended")
         elif method == "session/set_mode" and ok:
+            # FIX chat-mode-removed-by-goose (1.28.1): the mode a chat is recorded with must be the one Goose is in,
+            # not the one that was asked for. Goose 1.61.1 accepts `modeId: "chat"` and runs it as `approve`, so
+            # copying the request into the load result made the gateway label (and re-check) a mode Goose was not
+            # using. The mode of a set_mode answer is only known on the next load: until then it is marked unknown,
+            # which the prompt check (check_session_choice) skips - the firewall in policy.check has already refused
+            # any mode the team does not allow.
             s = self.sessions.get(str(params.get("sessionId") or ""))
             if s and s.load_result and isinstance(s.load_result.get("modes"), dict):
-                s.load_result["modes"] = {**s.load_result["modes"], "currentModeId": params.get("modeId")}
+                s.load_result["modes"] = {**s.load_result["modes"], "currentModeId": MODE_UNKNOWN}
             if s and s.load_result and isinstance(s.load_result.get("configOptions"), list):
-                # keep the "mode" config option in step (the prompt policy check reads both)
                 s.load_result["configOptions"] = [
-                    {**o, "currentValue": params.get("modeId")} if isinstance(o, dict) and o.get("id") == "mode" else o
+                    {**o, "currentValue": MODE_UNKNOWN} if isinstance(o, dict) and o.get("id") == "mode" else o
                     for o in s.load_result["configOptions"]]
         elif method == "session/set_config_option" and ok:
             s = self.sessions.get(str(params.get("sessionId") or ""))
