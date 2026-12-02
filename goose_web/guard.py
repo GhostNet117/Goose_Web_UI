@@ -62,6 +62,9 @@ SELF_PROTECT_MESSAGE = ("Tools may not read or change the agent's own configurat
 # Built-in decisions that are not a rule set's rule (audit `rule` values)
 TOO_LONG_ID = "guard-too-long"
 TIMEOUT_ID = "guard-timeout"
+# FIX guard-rules-timeout-cascade: the matcher itself could not start or died - a problem on this machine, not
+# in what the user wrote, so it is reported (and audited) apart from guard-timeout. Both BLOCK (fail closed).
+UNAVAILABLE_ID = "guard-matcher-unavailable"
 ERROR_ID = "guard-error"
 BURST_ID = "guard-burst"
 
@@ -544,7 +547,7 @@ class Decision:
 
     @property
     def builtin(self) -> bool:
-        return self.rule in (SELF_PROTECT_ID, TOO_LONG_ID, TIMEOUT_ID, ERROR_ID, BURST_ID)
+        return self.rule in (SELF_PROTECT_ID, TOO_LONG_ID, TIMEOUT_ID, UNAVAILABLE_ID, ERROR_ID, BURST_ID)
 
 
 def prompt_rule_job(ctx: GuardContext, texts: list[str]) -> tuple[list, list, list]:
@@ -821,8 +824,12 @@ class GuardService:
         # SA-3/SA-4: the classifier reads at most this many characters; longer = not inspected (prompts refused,
         # tool calls never auto-allowed)
         self.max_input_chars = max(1000, int(g("max_input_chars") or 16000))
-        # SA-2: rules run in rulematch's child processes; slower than this = blocked (fail closed)
+        # SA-2: rules run in rulematch's child processes; slower than this = blocked (fail closed). Since
+        # FIX guard-rules-timeout-cascade this deadline covers one match on a READY child only: starting a
+        # matcher and queueing for one are not charged to it (they have their own budgets and are reported as a
+        # matcher problem, not as a rule timeout).
         self.rules_timeout = max(0.05, float(g("rules_timeout_ms") or 1500) / 1000.0)
+        self.matchers = max(1, int(g("rule_matchers") or 2))
         from . import guardmodel
         self.classifier = classifier or Classifier(guardmodel.model_dir(settings), threads=int(g("threads") or 4),
                                                    max_windows=int(g("max_windows") or 48),
@@ -1235,12 +1242,19 @@ class GuardService:
         if not items:
             return None
         try:
-            hit = await rulematch.runner().match(items, texts, self.rules_timeout)
+            hit = await rulematch.runner(self.matchers).match(items, texts, self.rules_timeout)
         except rulematch.RuleTimeout as e:
             log.warning("guard: rules timed out at the %s point (%s)", point, e)
             return Decision(True, point, TIMEOUT_ID, "prompt guard", None,
                             "The prompt guard could not finish checking this in time, so it was blocked. Shorten it "
                             "or ask an administrator to check the rule sets.")
+        except rulematch.RuleRunnerError as e:
+            # FIX guard-rules-timeout-cascade: the matcher could not start or died - nothing about the user's
+            # text. Blocked all the same (fail closed), but said and audited as what it is.
+            log.error("guard: the rule matcher is unavailable at the %s point: %s", point, e)
+            return Decision(True, point, UNAVAILABLE_ID, "prompt guard", None,
+                            "The prompt guard could not run its check just now, so this was blocked. Try again "
+                            "in a moment; an administrator should look at the gateway log.")
         except Exception as e:
             log.error("guard: the rule matcher failed at the %s point: %s", point, e)
             return Decision(True, point, ERROR_ID, "prompt guard", None,

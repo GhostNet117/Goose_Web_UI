@@ -1237,7 +1237,11 @@ Two checks run, in this order:
    every way a shell can express the same action; for a hard guarantee give the account (for example the Splunk
    role) only the rights it needs. A rule's tool may list several globs separated by `|`. Since 1.15.1 rules run in
    two small child processes with a deadline (`guard.rules_timeout_ms`, 1500): a check that takes longer is
-   **blocked** (`guard-timeout`), never allowed, and the gateway stays responsive. A regular expression with nested
+   **blocked** (`guard-timeout`), never allowed, and the gateway stays responsive. Since 1.28.1 that deadline covers
+   the **matching** only: the matcher processes are created with the pool and kept warm, so process
+   start-up (measured: about 0.35 s, more on a loaded machine) is never charged to a check, and a matcher that
+   cannot start or dies is reported as `guard-matcher-unavailable` (and blocked) instead of blaming the text.
+   `guard.rule_matchers` (2) sets how many run. A regular expression with nested
    unbounded repeats such as `(\w+\s?)*` is refused when you save it; use bounded repeats (`{0,300}`). Argument text
    longer than 200,000 characters for a tool a rule applies to is blocked (`guard-too-long`). Unedited shipped sets
    are upgraded automatically (audited `guard.ruleset.upgrade`); edited ones are left alone (*Reset to default*).

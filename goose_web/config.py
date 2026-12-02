@@ -326,6 +326,7 @@ DEFAULTS: dict[str, Any] = {
         "max_input_chars": 16000,         # longer text is not classified: guarded prompts refused, tool calls asked
         "timeout_ms": 10000,              # slower than this = unavailable: allowed (fail open) and audited
         "rules_timeout_ms": 1500,         # rule matching deadline (child process); slower = blocked (fail closed)
+        "rule_matchers": 2,               # matcher processes, kept warm (more = more concurrent checks)
         "load_timeout_s": 60,
         "threads": 4,                     # ONNX Runtime threads for one inference (capped at the CPU count)
         "cache_size": 2048,               # scores remembered by content hash

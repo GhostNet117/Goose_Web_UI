@@ -177,7 +177,8 @@ password is changed, set or reset, and when the account is disabled. See [API.md
 | `guard.max_windows` | `48` | Windows scored per text (every window since 1.15.1); a text needing more is not inspected (guarded messages refused, tool calls asked). |
 | `guard.max_input_chars` | `16000` | Longer text is not classified: a guarded message is refused before any work, a tool call is never auto-approved (1.15.1). |
 | `guard.timeout_ms` | `10000` | Slower = unavailable: allowed (fail open) and audited (was 3000 before 1.15.1). |
-| `guard.rules_timeout_ms` | `1500` | Deadline for the rule sets (run in child processes since 1.15.1); slower = blocked (fail closed). |
+| `guard.rules_timeout_ms` | `1500` | Deadline for the rule sets (run in child processes since 1.15.1); slower = blocked (fail closed). Since 1.28.1 it covers the matching only: starting a matcher process is bounded separately (`rulematch.READY_SECONDS`, 20 s) and is never counted against it. |
+| `guard.rule_matchers` | `2` | Matcher processes (since 1.28.1; more = more concurrent rule checks). Each is kept warm, so a check does not pay a process start-up; a change needs a gateway restart. |
 | `guard.load_timeout_s` | `60` | Longest wait for the model to load on first use. |
 | `guard.threads` | `4` | ONNX Runtime threads per inference (capped at the CPU count). |
 | `guard.cache_size` | `2048` | Scores remembered by content hash. |

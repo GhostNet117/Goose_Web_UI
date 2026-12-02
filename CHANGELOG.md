@@ -27,6 +27,16 @@ mode actually had an agent that could run tools, and nothing said so. All three 
 - **A chat is no longer labelled with a mode Goose is not in.** Setting the mode used to record the requested id as
   the chat's current mode; the gateway now records the mode Goose reports, or marks it unknown until the next load,
   and the prompt-time check holds the chat to the team's modes again from then on.
+- **A busy machine no longer blocks innocent tool calls through the prompt guard (FIX
+  `guard-rules-timeout-cascade`).** The guard's rule deadline (`guard.rules_timeout_ms`, 1500) was charged to
+  starting a rule-matching process (~0.35 s measured; 0.5 s+ on a loaded machine) and to queueing behind another
+  check, not just to the match. A check whose rule overran killed its matcher, so the **next** ordinary check paid a
+  cold start and was blocked too - a cascade of `guard-timeout` refusals for text nothing was wrong with (measured:
+  the benign call after two timeouts failed at a 50 ms deadline, while its match takes 0.1 ms). The matcher
+  processes are now created with the pool and kept warm, the deadline covers one match on a ready child only, and a
+  matcher that cannot start or dies is reported as `guard-matcher-unavailable` (still blocked, fail closed) instead
+  of blaming the text. `guard.rule_matchers` (default 2) sets how many run. Nothing is allowed that was not allowed
+  before: a rule that really overruns is still blocked (verified: 645 ms against a 200 ms deadline).
 
 ## 1.28.0 - 2026-11-25
 
