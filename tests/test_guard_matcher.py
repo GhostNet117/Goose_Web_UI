@@ -1,11 +1,12 @@
 """FIX guard-rules-timeout-cascade (1.28.1): the rule deadline must measure ONE match on a READY matcher, never
 starting a matcher or waiting behind somebody else's check.
 
-Why this matters: a matcher child needs ~350 ms before it reads its first request (measured; 0.5 s+ on a loaded
-box). The old pool charged that to the caller's deadline (guard.rules_timeout), so a check whose RULE overran
-killed its child and the NEXT benign check paid a cold start and was blocked too - innocent tool calls refused, in
-a cascade, on any busy machine. Measured before the fix on this host with a 50 ms deadline (approximating a loaded
-box): the call after two timeouts -> RuleTimeout "the rules took longer than 50 ms", while its match takes 0.1 ms.
+Why this matters: a matcher child needs ~350 ms before it reads its first request (measured; 0.5 s or more on a
+loaded box). The old pool charged that to the caller's deadline (guard.rules_timeout), so a check whose RULE
+overran killed its child and the NEXT benign check paid a cold start and was blocked too - innocent tool calls
+refused, in a cascade, on any busy machine. Measured on the old code with a 50 ms deadline: the benign call after
+two timeouts failed with "the rules took longer than 50 ms" (and at a 500 ms deadline with 4 busy processes it took
+669-722 ms), while the same match on a ready child costs 0.1 ms.
 
 These tests are load-independent by construction: they shrink the caller's deadline and the process start-up cost
 so the two can be told apart without depending on how fast the machine is right now.
