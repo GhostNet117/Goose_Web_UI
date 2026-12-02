@@ -2713,3 +2713,60 @@ No High or Medium finding is open for this change.
 - Whole suite before the assessment: `1302 passed, 15 skipped`.
 - Leak scan of the whole diff (`git diff origin/main..HEAD | findstr` for drive paths, the public host name, the
   account name, the LAN, host names, the other project folders): no match.
+
+## 26. Addendum: 1.28.1 follow-up (2026-12-02) - the prompt guard's rule deadline
+
+**Scope:** commits from `ba32adf` on top of section 25's `30f78f8`: `goose_web/rulematch.py`,
+`goose_web/guard.py`, `goose_web/config.py`, `tests/test_guard_matcher.py` (new), four documents.
+
+### 26.1 What changed and why
+
+The monthly run's push gate failed on a load-sensitive guard test, and investigating it found a real defect
+(finding G3-1 of that run): the prompt guard charged **process start-up** and **queueing** to the rule deadline
+`guard.rules_timeout_ms`. Measured on this host: a matcher child needs ~350 ms before it reads its first request
+(7 ms idle / 71-184 ms loaded for the spawn alone) while a match on a ready child costs **0.1 ms**; and because a
+timed-out child was killed, the **next** ordinary check paid a cold start again. At a 500 ms deadline with four
+busy processes the benign call after a timeout took 669-722 ms and was **blocked** - an innocent tool call refused,
+and on a loaded or slower machine that repeats. Fixed by warm matchers, by measuring the deadline from a ready
+child, and by reporting a matcher that cannot start as its own decision.
+
+### 26.2 Could this change open anything? (checked line by line)
+
+- **The fail-closed property is unchanged.** A rule that overruns the deadline is still a `RuleTimeout`, the child
+  is still killed, and `guard._run_rules` still returns a blocking `Decision`. Verified on the fixed code: a
+  catastrophic pattern with a 200 ms deadline raised RuleTimeout after 645 ms and the guard blocks it.
+- **The new budget cannot lengthen a match.** `READY_SECONDS` (20 s) only bounds *becoming ready*; it is checked
+  before the request is written, and the match itself is still waited for with the caller's deadline. A matcher
+  that misses it raises `RuleRunnerError`, which the guard turns into a blocking `guard-matcher-unavailable`.
+- **No new input reaches a process.** The warm-up payload is a constant written by `_Child` itself
+  (`{"items": [], "texts": [[]]}`); it runs no rule and carries no user text. Requests still go through the same
+  `json.dumps(..., ensure_ascii=True)` line protocol.
+- **No secret, no chat text, no path** is added to a log: the new log line is `log.error("guard: the rule matcher is
+  unavailable at the %s point: %s", point, e)` where `e` is the matcher's own message ("did not start within 20 s",
+  "stopped", or the child's own error string).
+- **Resource use:** the pool keeps `guard.rule_matchers` (default 2, the same number as before) processes alive from
+  creation instead of after the first check. Bounded by the setting, `max(1, ...)`, and it is a start-up value.
+- **Guarded teams only:** `_run_rules` is called by the guard, which exists only when a guard is on; nothing
+  changes for a deployment without the prompt guard.
+- **`Decision.builtin`** now includes `UNAVAILABLE_ID`, so the new decision is treated like the other built-ins
+  (it cannot be mistaken for a rule set's rule id in the audit).
+
+### 26.3 Findings
+
+| id | Severity | What | Evidence | Status |
+|---|---|---|---|---|
+| 26-A | Info | The fixed pool starts its matchers at construction, so a gateway with the guard on starts two child processes at start-up even if no check ever runs. ~7 ms and ~15 MB RSS each; bounded by `guard.rule_matchers`. | measured (`probe_costs.py`) | Accepted |
+| 26-B | Info | `guard.rules_timeout_ms` keeps its meaning for a real overrun but no longer bounds the time from request to answer; a member whose check has to wait for a matcher that is busy can wait longer than the knob suggests. Bounded by the pool size: a check takes a warm spare, so in practice it does not wait at all. | `rulematch.RuleRunner._take` | Accepted (documented in CONFIGURATION) |
+
+No High or Medium finding is open.
+
+### 26.4 Verification done for this addendum
+
+- `tests/test_guard_matcher.py`: 5 tests, **all failing on the previous `rulematch.py`** (put back temporarily and
+  restored) and passing on the new one; the failing-test proof is in the lane's `test.md`.
+- The test that failed the monthly gate: **0 of 6 under four busy processes before, 6 of 6 after**, and 3 of 3 with
+  twelve busy processes.
+- Whole suite: `1308 passed, 14 skipped`.
+- Fail-closed re-verified on the fixed code (RuleTimeout at 645 ms against a 200 ms deadline).
+- Leak scan of the new lines and commit messages for this follow-up: no drive path, account name, public host name,
+  LAN address or other project name.
