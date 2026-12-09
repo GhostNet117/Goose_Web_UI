@@ -129,6 +129,21 @@ def test_origin_host_only_the_configured_host_counts(tmp_path, monkeypatch):
     for other in ("http://github.com/GhostNet117/Goose_Web_UI", "git://github.com/GhostNet117/Goose_Web_UI",
                   "ftp://github.com/GhostNet117/Goose_Web_UI", "foo://github.com/GhostNet117/Goose_Web_UI"):
         assert su.origin_host(other) == "", other
+    # fifth review: git percent-decodes ssh:// URLs (V3); schemes are compared exactly (V4)
+    for other in ("ssh://evil.example%2f@github.com/GhostNet117/Goose_Web_UI",
+                  "ssh://git%40evil.example%2f@github.com/GhostNet117/Goose_Web_UI",
+                  "SSH://git@github.com/GhostNet117/Goose_Web_UI", "Https://github.com/GhostNet117/Goose_Web_UI"):
+        assert su.origin_host(other) == "", other
+    assert su.origin_host("https://GitHub.com/GhostNet117/Goose_Web_UI") == "github.com"   # https: the name, any case
+
+
+def test_an_ssh_config_that_cannot_be_read_names_no_host(tmp_path, monkeypatch):
+    """Fifth review (V6): ~/.ssh/config exists but cannot be read (here: it is a folder)."""
+    home = tmp_path / "home"
+    (home / ".ssh" / "config").mkdir(parents=True)
+    monkeypatch.setattr(su.Path, "home", staticmethod(lambda: home))
+    assert su.origin_host("git@github.com:GhostNet117/Goose_Web_UI.git") == ""
+    assert su.origin_host("https://github.com/GhostNet117/Goose_Web_UI.git") == "github.com"
 
 
 def test_ssh_config_host_patterns_are_read_like_openssh(tmp_path, monkeypatch):
@@ -148,13 +163,35 @@ def test_ssh_config_host_patterns_are_read_like_openssh(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("config,url,host", [
     ("HostName first.example\nHost github.com\n  HostName second.example\n", "git@github.com:o/n.git", "first.example"),
-    ('Host "github.com"\n  HostName quoted.example\n', "git@github.com:o/n.git", "quoted.example"),
-    ("Host * ![g]ithub.com\n  HostName star.example\n", "git@github.com:o/n.git", "star.example"),   # [..] is literal
+    ('Host "github.com"\n  HostName quoted.example\n', "git@github.com:o/n.git", ""),       # fifth review: quotes
+    ("Host * ![g]ithub.com\n  HostName star.example\n", "git@github.com:o/n.git", ""),      # a pattern it does not read
     ("Host * !GITHUB.COM\n  HostName star.example\n", "git@github.com:o/n.git", "star.example"),     # case-sensitive
     ("\ufeffHost other\n  HostName bom.example\n", "git@github.com:o/n.git", ""),          # BOM: not modeled
     ("Host github.com\n  HostName %%h.example\n", "git@github.com:o/n.git", "%h.example"),
-    ("Host github.com\n  ProxyJump none\n", "git@github.com:o/n.git", "github.com"),
-    ("Host other\n  ProxyCommand nc evil.example 22\n", "git@github.com:o/n.git", "github.com"),     # not this host
+    ("Host github.com\n  ProxyJump none\n", "git@github.com:o/n.git", ""),                 # any proxy line: no host
+    ("Host other\n  ProxyCommand nc evil.example 22\n", "git@github.com:o/n.git", ""),
+    # fifth review: V1 the alias as the URL spells it; V2 spellings ssh reads differently; V5 options that are not plain
+    ("Host GitHub.com\n  HostName evil.example\n", "git@GitHub.com:o/n.git", ""),
+    ("Host * !github.com\n  HostName evil.example\n", "ssh://git@GitHub.com/o/n", ""),
+    ("# c\x0cHost other\nHostName evil.example\n", "git@github.com:o/n.git", ""),
+    ("Host other\rHostName evil.example\n", "git@github.com:o/n.git", ""),                 # a lone CR
+    ("\xa0Host other\nHostName evil.example\n", "git@github.com:o/n.git", ""),             # no-break space
+    ('"HostName" evil.example\n', "git@github.com:o/n.git", ""),
+    ("Host 'github.com'\n  HostName evil.example\n", "git@github.com:o/n.git", ""),
+    ("Host * # !github.com\n  HostName evil.example\n", "git@github.com:o/n.git", ""),
+    ("Host github.com\x00junk\n  HostName x.example\n", "git@github.com:o/n.git", ""),
+    ("Host github.com\\ !github.com\n  HostName evil.example\n", "git@github.com:o/n.git", ""),
+    ("Host github.com\n  LocalCommand calc\n", "git@github.com:o/n.git", ""),
+    ("Host *\n  CanonicalizeHostname yes\n", "git@github.com:o/n.git", ""),
+    ("IgnoreUnknown *\nHost github.com\n", "git@github.com:o/n.git", ""),
+    ("Host gw\r\n  HostName github.com\r\n  User git\r\n  IdentityFile C:\\Users\\me\\.ssh\\id_ed25519\r\n"
+     "  IdentitiesOnly yes\r\n", "git@gw:o/n.git", "github.com"),                         # a plain Windows config
+    ('Host gw\n  HostName github.com\n  IdentityFile "C:\\My Keys\\id"\n', "git@gw:o/n.git", ""),   # any quote
+    ("Host gw\n  HostName github.com\n  User git # me\n", "git@gw:o/n.git", ""),          # a # after a keyword
+    ("Host gw\n  HostName github.com evil.example\n", "git@gw:o/n.git", ""),              # not one plain name
+    ("Host gw\n  HostName github.com\xe9\n", "git@gw:o/n.git", ""),                       # a non-ASCII byte
+    ("Host gw\n  HostName github.com\n  IdentityFile C:\\Users\\Jos\xe9\\id\n", "git@gw:o/n.git", ""),   # anywhere
+    ("Host\nHostName evil.example\n", "git@github.com:o/n.git", ""),                     # a keyword without a value
     ("Match host github.com\n  HostName evil.example\n", "git@github.com:o/n.git", ""),
     ("Include other_config\n", "ssh://git@github.com/o/n", ""),
     ("Host github.com\n  ProxyCommand nc evil.example 22\n", "git@github.com:o/n.git", ""),

@@ -107,71 +107,91 @@ def host(settings) -> str:
 HOST_SCHEMES = frozenset({"https", "ssh", "git+ssh", "ssh+git"})
 
 
+# Fifth review (V1, V2, V5): ~/.ssh/config is not modelled beyond a strict, plain subset. Options that can neither
+# send the connection to another host nor start a program; anything else - Match, Include, proxies, LocalCommand,
+# KnownHostsCommand, CanonicalizeHostname, IgnoreUnknown, ... - makes the origin name no host.
+SSH_PLAIN_KEYWORDS = frozenset({
+    "host", "hostname", "user", "port", "identityfile", "identitiesonly", "identityagent", "addkeystoagent",
+    "certificatefile", "preferredauthentications", "pubkeyauthentication", "passwordauthentication",
+    "kbdinteractiveauthentication", "serveraliveinterval", "serveralivecountmax", "tcpkeepalive", "connecttimeout",
+    "connectionattempts", "compression", "loglevel", "batchmode", "addressfamily", "hashknownhosts", "checkhostip",
+    "visualhostkey", "forwardagent"})
+
+
 def _ssh_pattern(host: str, pat: str) -> bool:
-    """OpenSSH's match_pattern: `*` and `?` are the only wildcards, compared case-sensitively (ssh lower-cases the
-    host name, not the patterns)."""
+    """OpenSSH's match_pattern: `*` and `?` are the only wildcards, compared exactly (case-sensitively)."""
     rx = "".join(".*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pat)
-    return re.fullmatch(rx, host, re.S) is not None
+    return re.fullmatch(rx, host) is not None
 
 
 def _ssh_resolve(alias: str) -> str | None:
-    """Where OpenSSH connects for `alias` by the current user's ~/.ssh/config: the first HostName of a block that
-    applies (lines before the first Host line apply to every host; Host patterns with `*`, `?`, `!` as ssh reads
-    them), `%h` expanded; the alias itself when nothing sets one. None when the file holds something this reader does
-    not model and that can send the connection elsewhere - a Match block, an Include, a ProxyCommand or ProxyJump
-    other than `none`, another %-token, an unbalanced quote, an unreadable file: the caller then names no host
-    (third review F4, fourth review N2)."""
-    host = alias.lower()
+    """The host OpenSSH connects to for `alias` by the current user's ~/.ssh/config - or None, and the caller names
+    no host, whenever the file is not plain enough to be sure (fifth review: stop modelling ssh). Plain means: ASCII
+    only, LF or CRLF line ends, no quote of either kind, no `#` except a whole-line comment, every keyword in
+    SSH_PLAIN_KEYWORDS, Host patterns of letters, digits, `.`, `_`, `-`, `*`, `?` with an optional leading `!`, a
+    HostName of letters, digits, `.`, `_`, `-` and the tokens %h and %%, no backslash on a Host or HostName line, and
+    an all-lower-case alias (ssh compares the patterns with the alias as the URL spells it). Lines before the first
+    Host line apply to every host and the first HostName that applies wins, as in ssh. The system-wide ssh_config
+    files (writable by administrators only) are not read."""
+    if not re.fullmatch(r"[a-z0-9._-]+", alias):
+        return None
     try:
-        text = (Path.home() / ".ssh" / "config").read_text(encoding="utf-8", errors="replace")
+        data = (Path.home() / ".ssh" / "config").read_bytes()
     except FileNotFoundError:
-        return host
+        return alias
     except OSError:
         return None
-    if text.startswith("\ufeff"):
-        return None      # ssh reads a byte-order mark as part of the first keyword: what it does then is not modeled
     applies, hostname = True, None
-    for raw in text.splitlines():
-        line = raw.strip()
+    for raw in data.decode("latin-1").split("\n"):          # one character per byte; only ASCII passes below
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if re.search(r"[^\x20-\x7e\t]", line):
+            return None      # a byte-order mark, any non-ASCII byte, form feed, a lone CR, NUL, other controls
+        line = line.strip(" \t")
         if not line or line.startswith("#"):
             continue
-        m = re.match(r"^([^\s=]+)(?:\s*=\s*|\s+)?(.*)$", line)
-        key, val = (m.group(1).lower(), m.group(2).strip()) if m else ("", "")
-        if key in ("match", "include") or val.count('"') % 2:
+        m = re.fullmatch(r"([A-Za-z]+)(?:[ \t]*=[ \t]*|[ \t]+)(.+)", line)
+        if not m or re.search(r"[\"'#]", line):
+            return None
+        key, val = m.group(1).lower(), m.group(2).strip(" \t")
+        if key not in SSH_PLAIN_KEYWORDS:
             return None
         if key == "host":
-            pats = [q or u for q, u in re.findall(r'"([^"]*)"|([^\s"]+)', val)]
-            applies = any(_ssh_pattern(host, p) for p in pats if not p.startswith("!")) and \
-                not any(_ssh_pattern(host, p[1:]) for p in pats if p.startswith("!"))
-        elif applies and key in ("proxycommand", "proxyjump") and val.strip('"').lower() != "none":
-            return None
-        elif applies and key == "hostname" and hostname is None:      # ssh keeps the first value it obtains
-            v = val.strip('"')
-            if re.search(r"%(?![h%])", v.replace("%%", "")):
+            pats = val.split()
+            if any(not re.fullmatch(r"!?[A-Za-z0-9._*?-]+", p) for p in pats):
                 return None
-            hostname = re.sub(r"%([h%])", lambda t: host if t.group(1) == "h" else "%", v).lower()
-    return hostname or host
+            applies = any(_ssh_pattern(alias, p) for p in pats if not p.startswith("!")) and \
+                not any(_ssh_pattern(alias, p[1:]) for p in pats if p.startswith("!"))
+        elif key == "hostname":
+            if not re.fullmatch(r"[A-Za-z0-9._%-]+", val) or re.search(r"%(?![h%])", val.replace("%%", "")):
+                return None
+            if applies and hostname is None:                              # ssh keeps the first value it obtains
+                hostname = re.sub(r"%([h%])", lambda t: alias if t.group(1) == "h" else "%", val).lower()
+    return hostname or alias
 
 
 def origin_host(url: str) -> str:
-    """The host of a git remote URL ('' for a local or UNC path). An scp-like `user@alias:owner/name` or an
-    `ssh://user@alias/...` whose alias matches a Host block of ~/.ssh/config gives that block's HostName."""
+    """The host of a git remote URL; '' = names no host Goose Web trusts (a local or UNC path, a scheme other than
+    https / ssh, a URL with characters git reads differently, an ssh alias whose ~/.ssh/config is not plain enough to
+    be sure: _ssh_resolve). An scp-like `user@alias:owner/name` or an `ssh://user@alias/...` gives the HostName the
+    plain ~/.ssh/config maps the alias to. A configuration check, not a boundary against someone who can write the
+    gateway account's files (they can change Goose Web's code directly)."""
     u = str(url or "").strip()
-    if re.search(r"[#?\s]", u) or "::" in u or ("://" in u and "\\" in u):
+    # fifth review (V3): git percent-decodes ssh:// URLs (`ssh://evil.example%2f@github.com/...` reaches evil.example)
+    if re.search(r"[#?%\s]", u) or "::" in u or ("://" in u and "\\" in u):
         # re-review 2026-12-08 (R6): `https://evil.example#@github.com/...` (or `?`) connects to evil.example while a
         # naive parser reads github.com - a URL with such characters names no host Goose Web trusts. Third review
         # (F4): `<helper>::<address>` makes git start the program git-remote-<helper>, whatever host it names.
         return ""
-    m = re.match(r"^([a-z][a-z0-9+.-]*)://(?:[^@/]+@)?([^/:]+)", u, re.I)
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://(?:[^@/]+@)?([^/:]+)", u)
     if m:
-        scheme, h = m.group(1).lower(), m.group(2).lower()
-        if scheme not in HOST_SCHEMES:
+        scheme, h = m.group(1), m.group(2)
+        if scheme not in HOST_SCHEMES:      # fifth review (V4): compared exactly - git starts git-remote-SSH for SSH://
             return ""
         # third review (F4): ssh:// goes through ~/.ssh/config like the scp-like form below
-        return h if scheme == "https" else (_ssh_resolve(h) or "")
+        return h.lower() if scheme == "https" else (_ssh_resolve(h) or "")
     m = re.match(r"^(?:[^@/\\:]+@)?([^/\\:]+):(?![\\/])", u)
     if m and not re.match(r"^[a-z]:[\\/]", u, re.I):   # not a drive letter (C:\...)
-        return _ssh_resolve(m.group(1).lower()) or ""
+        return _ssh_resolve(m.group(1)) or ""
     return ""
 
 

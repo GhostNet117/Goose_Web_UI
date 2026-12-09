@@ -74,11 +74,13 @@ release in the background - it waits until nothing runs, backs up, updates, chec
   names no trusted host, only Goose's own Code Mode stops a chat, the signature check names the tag ref, and git is
   taken only from PATH entries with a drive or UNC prefix. A third review, of those fixes, passed too; also fixed: a
   cut result with no text left counts as not inspected, the Code Mode stop reads the extension from the tool's prefix
-  as well, `host::path` URLs name no host, `ssh://` URLs go through `~/.ssh/config` (Host patterns read like
-  OpenSSH), and every fix of the last two reviews has a test that fails when the fix is undone. A fourth review
-  passed as well; also fixed: a result that is only white space is not blocked under fail closed, only `https` and
-  ssh URLs name the update's host, and an `~/.ssh/config` that this release cannot read the way ssh does (`Match`,
-  `Include`, `ProxyCommand`/`ProxyJump`, other %-tokens, a byte-order mark) names none - the update is then refused.
+  as well, `host::path` URLs name no host, `ssh://` URLs go through `~/.ssh/config`, and every fix of the last two
+  reviews has a test that fails when the fix is undone. A fourth and a fifth review passed as well; also fixed: a
+  result that is only white space is not blocked under fail closed; only `https` and ssh URLs name the update's host
+  (schemes compared exactly, no `%` in the URL); and `~/.ssh/config` is no longer modelled beyond a plain subset -
+  a file with anything else (quotes, `Match`, `Include`, proxies, options outside a short list, non-ASCII bytes, a
+  mixed-case alias) names no host and the update is refused. The host check is a configuration check: it is not a
+  boundary against someone who can write the gateway account's files.
 - `filelock` 4.2.10 -> 4.3.3 in `requirements.lock` (a dependency of `huggingface-hub`): `pip-audit` reported 30
   known vulnerabilities in 4.2.10, fixed in 4.3.0 / 4.2.12. No other package changed.
 

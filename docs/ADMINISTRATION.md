@@ -2781,12 +2781,17 @@ memory: a restart resets it); a gateway running elevated, or an install that is 
 cannot update this way. Git is run from an absolute folder on PATH (one with a drive letter or a UNC path), never from
 the working directory. An origin URL with `#`, `?`, whitespace, a backslash or `::` (git's remote-helper form) is
 refused: git may connect to another host - or start another program - than the one it seems to name. Only
-`https://`, `ssh://` (also `git+ssh://`) and `user@host:path` URLs name a host; `http://`, `git://`, `file://` and
-other schemes do not. For the ssh forms the host is the `HostName` your `~/.ssh/config` gives it, read as ssh reads
-it (options before the first `Host` line apply to every host; `Host` patterns with `*`, `?` and `!`); a config with
-a `Match` block, an `Include`, a `ProxyCommand` or `ProxyJump`, a %-token other than `%h`/`%%`, or a byte-order mark
-names no host, so the update is refused - simplify the file (compare `ssh -G github.com`) or use an `https://`
-origin. Trust: the code comes from the configured repository over git, as with `git
+`https://`, `ssh://` (also `git+ssh://`) and `user@host:path` URLs name a host (the scheme spelled in lower case, no
+`%` in the URL); `http://`, `git://`, `file://` and other schemes do not. For the ssh forms the host is the
+`HostName` your `~/.ssh/config` gives the (lower-case) alias, and Goose Web reads only a plain file: ASCII, no quotes,
+`#` only for whole-line comments, `Host` blocks with simple patterns (letters, digits, `.`, `_`, `-`, `*`, `?`, a
+leading `!`), `HostName` (with `%h`), and options that neither change the destination nor start a program (`User`,
+`Port`, `IdentityFile`, `IdentitiesOnly`, `IdentityAgent`, `AddKeysToAgent`, keep-alive and timeout options, ...).
+Anything else - `Match`, `Include`, `ProxyCommand`, `ProxyJump`, `LocalCommand`, `CanonicalizeHostname`, ... - and
+the origin names no host, so the update is refused: use an `https://` origin. The system-wide ssh_config files are
+not read. **What the host check is for:** it catches a wrong or misconfigured origin. It is not a boundary against
+someone who can write the gateway account's files (`~/.ssh/config`, `~/.gitconfig`, the install folder's
+`.git/config`, its code): such a person can change Goose Web directly. Trust: the code comes from the configured repository over git, as with `git
 pull`. `update.require_signed_tags: true` also requires `git verify-tag` on the tag ref to pass AND the signed tag
 object to carry exactly the release's name and point at exactly the commit that is installed. Any key in the gateway
 account's GnuPG keyring counts as a valid signer, so keep only the release signer's key there.
