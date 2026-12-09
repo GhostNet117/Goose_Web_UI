@@ -308,6 +308,7 @@ async def test_a_chat_that_uses_code_mode_while_it_is_switched_off_is_stopped(re
     # third review (F3): every shape, old and new rule compared - (tool, extension) -> stopped?
     shapes = [("execute_javascript", "code_execution", True), ("execute_javascript", "", True),
               ("code_execution__execute_javascript", "Code Mode", True), ("list_functions", "code_execution", True),
+              ("list_functions", "Code Mode", True),                    # fourth review (N4): the display name alone
               ("execute_javascript", "browser", False), ("browser__execute_javascript", "", False),
               ("shell", "developer", False)]
     for i, (tool, ext, stopped) in enumerate(shapes):
@@ -345,6 +346,11 @@ async def test_a_result_cut_while_it_was_collected_counts_as_not_read_to_the_end
             assert d.blocked and d.rule == G.TOO_LONG_ID, text
             d = await g.check_result(ctx(g, check_results=True, fail_closed=True), "t", text)   # not cut: as before
             assert not d.blocked, text
+        blank = " \n\t " * 10                                    # fourth review (N1): read whole, nothing to score
+        d = await g.check_result(ctx(g, check_results=True, fail_closed=True), "t", blank)
+        assert not d.blocked and d.classifier == "not_needed"
+        d = await g.check_result(ctx(g, check_results=True, fail_closed=True), "t", blank, cut=True)
+        assert d.blocked and d.rule == G.TOO_LONG_ID                # ... unless something was left out
     finally:
         g.shutdown()
 

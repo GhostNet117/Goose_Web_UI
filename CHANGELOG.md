@@ -75,7 +75,10 @@ release in the background - it waits until nothing runs, backs up, updates, chec
   taken only from PATH entries with a drive or UNC prefix. A third review, of those fixes, passed too; also fixed: a
   cut result with no text left counts as not inspected, the Code Mode stop reads the extension from the tool's prefix
   as well, `host::path` URLs name no host, `ssh://` URLs go through `~/.ssh/config` (Host patterns read like
-  OpenSSH), and every fix of the last two reviews has a test that fails when the fix is undone.
+  OpenSSH), and every fix of the last two reviews has a test that fails when the fix is undone. A fourth review
+  passed as well; also fixed: a result that is only white space is not blocked under fail closed, only `https` and
+  ssh URLs name the update's host, and an `~/.ssh/config` that this release cannot read the way ssh does (`Match`,
+  `Include`, `ProxyCommand`/`ProxyJump`, other %-tokens, a byte-order mark) names none - the update is then refused.
 - `filelock` 4.2.10 -> 4.3.3 in `requirements.lock` (a dependency of `huggingface-hub`): `pip-audit` reported 30
   known vulnerabilities in 4.2.10, fixed in 4.3.0 / 4.2.12. No other package changed.
 

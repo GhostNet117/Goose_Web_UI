@@ -19,7 +19,6 @@ Trust: the code comes from the configured repository over git, exactly as `git p
 `update.require_signed_tags: true` additionally requires `git verify-tag` to pass (signed tags only)."""
 from __future__ import annotations
 
-import fnmatch
 import json
 import logging
 import os
@@ -103,30 +102,55 @@ def host(settings) -> str:
     return str(settings.get("update", "host", "github.com") or "").strip().lower()
 
 
-def _ssh_alias_hostname(alias: str) -> str:
-    """The HostName OpenSSH would use for `alias` from the current user's ~/.ssh/config ('' if none): the first `Host`
-    block whose patterns match it (`*` and `?` wildcards, `!` negation; OpenSSH keeps the first value it obtains),
-    `%h` expanded. `Match` blocks and `Include` files are not evaluated (third review F4; documented)."""
+# URL schemes whose host is where git really connects (fourth review N3): every other scheme - file, http, git, ftp
+# and remote helpers (`foo://` makes git start git-remote-foo) - names no host Goose Web trusts
+HOST_SCHEMES = frozenset({"https", "ssh", "git+ssh", "ssh+git"})
+
+
+def _ssh_pattern(host: str, pat: str) -> bool:
+    """OpenSSH's match_pattern: `*` and `?` are the only wildcards, compared case-sensitively (ssh lower-cases the
+    host name, not the patterns)."""
+    rx = "".join(".*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pat)
+    return re.fullmatch(rx, host, re.S) is not None
+
+
+def _ssh_resolve(alias: str) -> str | None:
+    """Where OpenSSH connects for `alias` by the current user's ~/.ssh/config: the first HostName of a block that
+    applies (lines before the first Host line apply to every host; Host patterns with `*`, `?`, `!` as ssh reads
+    them), `%h` expanded; the alias itself when nothing sets one. None when the file holds something this reader does
+    not model and that can send the connection elsewhere - a Match block, an Include, a ProxyCommand or ProxyJump
+    other than `none`, another %-token, an unbalanced quote, an unreadable file: the caller then names no host
+    (third review F4, fourth review N2)."""
+    host = alias.lower()
     try:
         text = (Path.home() / ".ssh" / "config").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return host
     except OSError:
-        return ""
-    a, applies = alias.lower(), False
+        return None
+    if text.startswith("\ufeff"):
+        return None      # ssh reads a byte-order mark as part of the first keyword: what it does then is not modeled
+    applies, hostname = True, None
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = re.split(r"\s*=\s*|\s+", line, maxsplit=1)
-        key, val = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+        m = re.match(r"^([^\s=]+)(?:\s*=\s*|\s+)?(.*)$", line)
+        key, val = (m.group(1).lower(), m.group(2).strip()) if m else ("", "")
+        if key in ("match", "include") or val.count('"') % 2:
+            return None
         if key == "host":
-            pats = [p.lower() for p in val.split()]
-            applies = any(fnmatch.fnmatchcase(a, p) for p in pats if not p.startswith("!")) and \
-                not any(fnmatch.fnmatchcase(a, p[1:]) for p in pats if p.startswith("!"))
-        elif key == "match":
-            applies = False
-        elif key == "hostname" and applies:
-            return val.strip('"').replace("%h", a).replace("%%", "%").lower()
-    return ""
+            pats = [q or u for q, u in re.findall(r'"([^"]*)"|([^\s"]+)', val)]
+            applies = any(_ssh_pattern(host, p) for p in pats if not p.startswith("!")) and \
+                not any(_ssh_pattern(host, p[1:]) for p in pats if p.startswith("!"))
+        elif applies and key in ("proxycommand", "proxyjump") and val.strip('"').lower() != "none":
+            return None
+        elif applies and key == "hostname" and hostname is None:      # ssh keeps the first value it obtains
+            v = val.strip('"')
+            if re.search(r"%(?![h%])", v.replace("%%", "")):
+                return None
+            hostname = re.sub(r"%([h%])", lambda t: host if t.group(1) == "h" else "%", v).lower()
+    return hostname or host
 
 
 def origin_host(url: str) -> str:
@@ -141,14 +165,13 @@ def origin_host(url: str) -> str:
     m = re.match(r"^([a-z][a-z0-9+.-]*)://(?:[^@/]+@)?([^/:]+)", u, re.I)
     if m:
         scheme, h = m.group(1).lower(), m.group(2).lower()
-        if scheme == "file":
+        if scheme not in HOST_SCHEMES:
             return ""
         # third review (F4): ssh:// goes through ~/.ssh/config like the scp-like form below
-        return (_ssh_alias_hostname(h) or h) if "ssh" in scheme.split("+") else h
+        return h if scheme == "https" else (_ssh_resolve(h) or "")
     m = re.match(r"^(?:[^@/\\:]+@)?([^/\\:]+):(?![\\/])", u)
     if m and not re.match(r"^[a-z]:[\\/]", u, re.I):   # not a drive letter (C:\...)
-        h = m.group(1).lower()
-        return _ssh_alias_hostname(h) or h
+        return _ssh_resolve(m.group(1).lower()) or ""
     return ""
 
 

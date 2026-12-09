@@ -96,6 +96,7 @@ def test_command_line_is_the_installed_upgrade_script_with_the_commit(env, tmp_p
 
 def test_origin_host_only_the_configured_host_counts(tmp_path, monkeypatch):
     """Independent review 2026-12-08 (A7): the same owner/name elsewhere is not the configured repository."""
+    monkeypatch.setattr(su.Path, "home", staticmethod(lambda: tmp_path / "no-home"))   # not this machine's ssh config
     assert su.origin_host("https://github.com/GhostNet117/Goose_Web_UI.git") == "github.com"
     assert su.origin_host("ssh://git@github.com/GhostNet117/Goose_Web_UI") == "github.com"
     assert su.origin_host("git@github.com:GhostNet117/Goose_Web_UI.git") == "github.com"
@@ -124,6 +125,10 @@ def test_origin_host_only_the_configured_host_counts(tmp_path, monkeypatch):
     assert su.origin_host("https://other/GhostNet117/Goose_Web_UI") == "other"        # https never reads ssh's config
     assert su.origin_host("github.com::GhostNet117/Goose_Web_UI") == ""
     assert su.origin_host("ext::ssh -i key github.com %S GhostNet117/Goose_Web_UI") == ""
+    # fourth review (N3): only https and ssh name the host git really talks to
+    for other in ("http://github.com/GhostNet117/Goose_Web_UI", "git://github.com/GhostNet117/Goose_Web_UI",
+                  "ftp://github.com/GhostNet117/Goose_Web_UI", "foo://github.com/GhostNet117/Goose_Web_UI"):
+        assert su.origin_host(other) == "", other
 
 
 def test_ssh_config_host_patterns_are_read_like_openssh(tmp_path, monkeypatch):
@@ -132,13 +137,38 @@ def test_ssh_config_host_patterns_are_read_like_openssh(tmp_path, monkeypatch):
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh" / "config").write_text(
         "# comment\nHost *.internal !safe.internal\n  HostName mirror.example\nHost gh\n  HostName=%h.example\n"
-        "Match host weird\n  HostName nowhere.example\nHost github.com\n  User git\nHost *\n  HostName catchall.example\n",
+        "Host github.com\n  User git\nHost *\n  HostName catchall.example\n",
         encoding="utf-8")
     monkeypatch.setattr(su.Path, "home", staticmethod(lambda: home))
     assert su.origin_host("git@x.internal:GhostNet117/Goose_Web_UI.git") == "mirror.example"
     assert su.origin_host("git@safe.internal:GhostNet117/Goose_Web_UI.git") == "catchall.example"
     assert su.origin_host("ssh://git@gh/GhostNet117/Goose_Web_UI") == "gh.example"
     assert su.origin_host("git@github.com:GhostNet117/Goose_Web_UI.git") == "catchall.example"   # Host * applies too
+
+
+@pytest.mark.parametrize("config,url,host", [
+    ("HostName first.example\nHost github.com\n  HostName second.example\n", "git@github.com:o/n.git", "first.example"),
+    ('Host "github.com"\n  HostName quoted.example\n', "git@github.com:o/n.git", "quoted.example"),
+    ("Host * ![g]ithub.com\n  HostName star.example\n", "git@github.com:o/n.git", "star.example"),   # [..] is literal
+    ("Host * !GITHUB.COM\n  HostName star.example\n", "git@github.com:o/n.git", "star.example"),     # case-sensitive
+    ("\ufeffHost other\n  HostName bom.example\n", "git@github.com:o/n.git", ""),          # BOM: not modeled
+    ("Host github.com\n  HostName %%h.example\n", "git@github.com:o/n.git", "%h.example"),
+    ("Host github.com\n  ProxyJump none\n", "git@github.com:o/n.git", "github.com"),
+    ("Host other\n  ProxyCommand nc evil.example 22\n", "git@github.com:o/n.git", "github.com"),     # not this host
+    ("Match host github.com\n  HostName evil.example\n", "git@github.com:o/n.git", ""),
+    ("Include other_config\n", "ssh://git@github.com/o/n", ""),
+    ("Host github.com\n  ProxyCommand nc evil.example 22\n", "git@github.com:o/n.git", ""),
+    ("Host *\n  ProxyJump jump.example\n", "ssh://git@github.com/o/n", ""),
+    ("Host github.com\n  HostName %p.example\n", "git@github.com:o/n.git", ""),
+    ('Host "github.com\n  HostName x.example\n', "git@github.com:o/n.git", ""),
+])
+def test_ssh_config_is_read_as_ssh_reads_it_or_names_no_host(tmp_path, monkeypatch, config, url, host):
+    """Fourth review (N2): where the reader and ssh could disagree, the URL names no host (the update is refused)."""
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "config").write_bytes(config.encode("utf-8"))
+    monkeypatch.setattr(su.Path, "home", staticmethod(lambda: home))
+    assert su.origin_host(url) == host
 
 
 def test_git_is_never_taken_from_the_working_directory(tmp_path, monkeypatch):
