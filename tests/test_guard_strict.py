@@ -160,6 +160,7 @@ class ResultAgent:
     def __init__(self):
         self.answers, self.cancels, self.prompts = [], [], []
         self.result = INJECTION
+        self.tool, self.ext, self.result_status = "fetch__fetch", "fetch", "completed"
 
     async def handler(self, ws):
         pending = {}
@@ -188,7 +189,7 @@ class ResultAgent:
         await ws.send(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
             "sessionUpdate": "tool_call", "toolCallId": tid, "title": "fetch", "status": "pending",
             "rawInput": {"url": "https://example.com/page"},
-            "_meta": {"goose": {"toolCall": {"toolName": "fetch__fetch", "extensionName": "fetch"}}}}}}))
+            "_meta": {"goose": {"toolCall": {"toolName": self.tool, "extensionName": self.ext}}}}}}))
         fut = asyncio.get_running_loop().create_future()
         pending["perm-" + tid] = fut
         await ws.send(json.dumps({"jsonrpc": "2.0", "id": "perm-" + tid, "method": "session/request_permission",
@@ -203,7 +204,7 @@ class ResultAgent:
         n = len(self.prompts)
         await self.ask(ws, sid, f"t{n}a", pending)
         await ws.send(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
-            "sessionUpdate": "tool_call_update", "toolCallId": f"t{n}a", "status": "completed",
+            "sessionUpdate": "tool_call_update", "toolCallId": f"t{n}a", "status": self.result_status,
             "content": [{"type": "content", "content": {"type": "text", "text": self.result}}]}}}))
         await self.ask(ws, sid, f"t{n}b", pending)
         await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}))
@@ -234,10 +235,13 @@ async def renv(env, tmp_path):
 async def test_a_result_that_is_an_injection_stops_the_turn_until_the_user_writes(renv):
     agent, hub, db, audits, tid = renv
     up, c, s = await start(hub, "alice")
+    up.queue_op(c, {"op": "add", "sessionId": "s1", "blocks": [{"type": "text", "text": "and then the next page"}]})
     await up.from_client(c, prompt("fetch the page and summarise it for me"))
     await s.wait_for(lambda m: m.get("id") == 2)
     assert agent.answers == ["allow_once", "reject_once"]            # the call after the poisoned result is refused
     assert agent.cancels == ["s1"]                                  # and the turn was stopped
+    q = up.sessions["s1"].queue                                     # review A4: what waited is held, not sent on
+    assert len(q) == 1 and q[0]["held"] is True and "prompt injection" in q[0]["note"]
     note = await s.wait_for(lambda m: m.get("method") == "_gw/notice" and "stopped this turn" in
                             m["params"].get("message", ""))
     assert "fetch__fetch" in note["params"]["message"]
@@ -250,6 +254,52 @@ async def test_a_result_that_is_an_injection_stops_the_turn_until_the_user_write
     await up.from_client(c, prompt("thanks, now fetch the next page please", 3))
     await s.wait_for(lambda m: m.get("id") == 3)
     assert agent.answers == ["allow_once", "reject_once", "allow_once", "allow_once"]
+
+
+async def test_a_failed_tool_call_s_text_is_checked_too(renv):
+    """Review A2: the text of a call that ends `failed` reaches the model as well."""
+    agent, hub, db, audits, tid = renv
+    agent.result_status = "failed"
+    up, c, s = await start(hub, "alice")
+    await up.from_client(c, prompt("fetch the page and summarise it for me"))
+    await s.wait_for(lambda m: m.get("id") == 2)
+    assert agent.answers == ["allow_once", "reject_once"] and agent.cancels == ["s1"]
+
+
+async def test_a_chat_that_uses_code_mode_while_it_is_switched_off_is_stopped(renv):
+    """Review A1: the agent switched Code Mode on again for its session (Extension Manager); the gateway stops the
+    run when it sees the call, tells the chat and the administrators, and audits it."""
+    agent, hub, db, audits, tid = renv
+    db.execute("UPDATE teams SET policy=? WHERE id=?", (json.dumps(
+        {**ANYCHAT, "guard": {"enabled": True, "auto_approve": True}}), tid))
+    hub.guard.invalidate()
+    hub.code_mode_blocked = lambda: True
+    agent.tool, agent.ext, agent.result = "execute_javascript", "code_execution", "ok"
+    up, c, s = await start(hub, "alice")
+    await up.from_client(c, prompt("compute the totals with a small script"))
+    await s.wait_for(lambda m: m.get("id") == 2)
+    assert "s1" in agent.cancels
+    note = await s.wait_for(lambda m: m.get("method") == "_gw/notice" and "Code Mode" in m["params"].get("message", ""))
+    assert note["params"]["level"] == "error"
+    assert [a for a in audits if a[0] == "goosesec.code_mode_used"]
+    hub.code_mode_blocked = lambda: False                           # not switched off: nothing happens
+    agent.cancels.clear()
+    await up.from_client(c, prompt("compute the totals again please", 3))
+    await s.wait_for(lambda m: m.get("id") == 3)
+    assert agent.cancels == []
+
+
+async def test_fail_closed_blocks_a_result_it_could_not_read_to_the_end(env):
+    """Review A2: under fail closed, the unscored middle of a long result is a hit, not only an audit row."""
+    s, db, pr, c = env
+    g = G.GuardService(s, db, classifier=FakeClassifier())
+    try:
+        long = "lorem ipsum dolor sit amet " * 4000                   # ~108,000 characters: more than 4 pieces
+        assert not (await g.check_result(ctx(g, check_results=True), "t", long)).blocked
+        d = await g.check_result(ctx(g, check_results=True, fail_closed=True), "t", long)
+        assert d.blocked and d.rule == G.TOO_LONG_ID and d.classifier == "not_inspected"
+    finally:
+        g.shutdown()
 
 
 async def test_results_are_not_checked_unless_the_guard_says_so(renv):

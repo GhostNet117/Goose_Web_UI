@@ -364,6 +364,7 @@ DEFAULTS: dict[str, Any] = {
     "update": {
         "enabled": True,
         "repository": "GhostNet117/Goose_Web_UI",   # owner/name of the repository releases come from
+        "host": "github.com",             # the host it must be on ("*" = any host or a local path: mirrors, tests)
         "wait_hours": 12,                 # the upgrade waits this long for nothing to run in Goose Web, then gives up
         "require_signed_tags": False,     # true = the release tag must pass `git verify-tag` (signed tags only)
     },

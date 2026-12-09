@@ -160,6 +160,10 @@ GUARDED_TEXT_METHODS = {SYSTEM_PROMPT_SET, "_goose/unstable/config/prompts/save"
 # SD-2: an administrator's session/new in a member-writable folder with Goose plugins must name the plugins it accepts
 ALLOW_PLUGINS_META = "goose-web.allowPlugins"
 BYPASS_ID = "guard-bypass"
+# Spec 043: Goose's Code Mode, by tool and by extension name (guard.ext_key form)
+CODE_MODE_NAMES = {"executejavascript", "codeexecution"}
+RESULT_HELD_NOTE = ("Held: a tool result in this chat looked like a prompt injection, and the prompt guard stopped the "
+                    "run. Check that result, then send, edit or drop this message.")
 # Recipes the gateway resolves and checks before Goose runs them (B-1, security assessment 2026-11-09).
 P_CFG_EXT_LIST = "_goose/unstable/config/extensions/list"
 P_RECIPE_DECODE = "_goose/unstable/recipes/decode"
@@ -677,6 +681,7 @@ class Upstream:
         # without one bypassed the guard; and the ones already reported
         self.asked: OrderedDict[str, None] = OrderedDict()
         self.bypassed: OrderedDict[str, None] = OrderedDict()
+        self.code_mode_seen: OrderedDict[str, None] = OrderedDict()   # spec 043 (review A1): toolCallIds reported
         self.closed = False   # SC-3: the user was deleted; this object must not write state any more
         self.starting = 0     # prompts / tool calls between "not draining" and Goose (guard checks, worker start-up)
         # FIX idle-sessions-keep-mcp-servers: which chats Goose holds an agent (and its MCP servers) for; closes idle ones
@@ -1343,10 +1348,18 @@ class Upstream:
             # Spec 043: a result of this turn may still be being scored - wait for it (bounded), then refuse every
             # call while the turn is tainted by a result that scored as an injection
             s_t = self.sessions.get(sid)
+            pending = False
             if s_t is not None and s_t.result_checks:
-                await asyncio.wait(list(s_t.result_checks), timeout=g.timeout * max(1, g.result_max_pieces) + 1.0)
+                _done, still = await asyncio.wait(list(s_t.result_checks),
+                                                  timeout=g.timeout * max(1, g.result_max_pieces) + 1.0)
+                pending = bool(still)
             if s_t is not None and s_t.tainted is not None:
                 d = g.taint_decision(s_t.tainted)
+            elif pending and ctx.fail_closed:
+                # review A5: a result of this turn is still being checked; a guard that fails closed does not let the
+                # next call run on a result nobody has scored yet
+                d = g.taint_decision(guardmod.Decision(True, "result", guardmod.CLASSIFIER_DOWN_ID, "prompt guard", None,
+                                                       "", classifier="unavailable"))
             else:
                 d = g.burst_decision(ctx.username, "tool") or await g.check_tool(ctx, tool, ext, tc.get("rawInput"),
                                                                                   sid=sid)
@@ -1475,7 +1488,12 @@ class Upstream:
             d = await g.check_result(ctx, tool, text, sid=s.sid)
         except Exception:
             log.exception("prompt guard: checking a tool result")
-            return
+            if not ctx.fail_closed:
+                return
+            # review A5: a guard that fails closed treats a result it could not check like a hit
+            d = guardmod.Decision(True, "result", guardmod.ERROR_ID, "prompt guard", None,
+                                  "The prompt guard could not check a tool result, and this guard blocks what it cannot "
+                                  "check.", classifier="unavailable")
         if not d.blocked:
             if d.classifier == "not_inspected":
                 self.hub.audit_guard(self, s.sid, ctx, d, tool=tool, ext=ext, mode=mode, action="guard.not_inspected")
@@ -1494,11 +1512,72 @@ class Upstream:
         for c in list(self.clients):
             if s.sid in c.watch:
                 c.send(note)
+        # review A4: messages queued before the result arrived would be sent by the tab when the stopped run ends and
+        # would clear the taint without anyone having looked at the result - they are held for the user instead
+        held = 0
+        for it in s.queue:
+            if not it.get("held"):
+                it["held"], it["note"] = True, RESULT_HELD_NOTE
+                held += 1
+        if held:
+            self._queue_changed(s)
         s.cancel_requested = True
         try:
             await self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": s.sid}})
         except Exception:
             pass
+
+    def _check_code_mode(self, s: SessionState, u: dict) -> None:
+        """Spec 043, independent review 2026-12-08 (A1): while Code Mode is switched off for every profile, an agent can
+        still switch it on again for its own running session through Goose's Extension Manager (it enables a disabled
+        extension without touching config.yaml). A chat that then calls Code Mode is stopped: the run is cancelled,
+        the chat and the administrators are told, and goosesec.code_mode_used is audited. Detection, not prevention:
+        the first call may already have run."""
+        fn = self.hub.code_mode_blocked
+        tid = str(u.get("toolCallId") or "")
+        if fn is None or not tid or tid in self.code_mode_seen:
+            return
+        tool, ext = guardmod.tool_identity(u, self.tool_meta.get(tid))
+        names = {guardmod.ext_key(tool), guardmod.ext_key(ext), guardmod.ext_key(str(tool).rsplit("__", 1)[-1])}
+        if not names & CODE_MODE_NAMES:
+            return
+        try:
+            if not fn():
+                return
+        except Exception:
+            log.exception("code mode check")
+            return
+        self.code_mode_seen[tid] = None
+        while len(self.code_mode_seen) > 1000:
+            self.code_mode_seen.popitem(last=False)
+        log.warning("code mode used in %s/%s while it is switched off for every profile (%s)", self.key, s.sid, tool)
+        s.cancel_requested = True
+
+        async def cancel():
+            try:
+                await self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": s.sid}})
+            except Exception:
+                pass
+        self._spawn(cancel())
+        text = ("This chat was stopped: the agent used Code Mode (execute_javascript), which an administrator has "
+                "switched off for every profile because the tool calls it makes are not checked by Goose's "
+                "prompt-injection detection.")
+        for c in list(self.clients):
+            if s.sid in c.watch:
+                c.send({"jsonrpc": "2.0", "method": "_gw/notice", "params": {"level": "error", "sessionId": s.sid,
+                                                                             "kind": "guard", "message": text}})
+        self.hub.broadcast_admins({"jsonrpc": "2.0", "method": "_gw/notice", "params": {
+            "level": "error", "kind": "goosesec",
+            "message": f"Code Mode was used in the profile {self.username} although it is switched off for every "
+                       "profile (it was switched on again for that session, for example through the Extension "
+                       "Manager); the run was cancelled (activity log: goosesec.code_mode_used)."}})
+        if self.hub.on_audit:
+            try:
+                owner = next((c for c in self.clients if _ukey(c.user) == self.key), None)
+                self.hub.on_audit(owner or _AgentActor({"id": None, "username": self.username}), "goosesec.code_mode_used",
+                                  tool[:200], {"profile": self.key, "sessionId": s.sid, "tool": tool[:200]}, False)
+            except Exception:
+                log.exception("code mode audit")
 
     def _register_ask(self, msg: dict, raw: str, guarded: bool = False) -> None:
         method = msg.get("method")
@@ -2068,11 +2147,15 @@ class Upstream:
             replaying = ld is not None
             u0 = params.get("update") if isinstance(params.get("update"), dict) else {}
             self._herd_from_update(s, method, u0, replaying)
-            if not replaying and u0.get("sessionUpdate") in ("tool_call", "tool_call_update") \
-                    and u0.get("status") in ("in_progress", "completed") and self.hub.guard_active():
-                self._check_bypass(s, u0)
-                if u0.get("sessionUpdate") == "tool_call_update" and u0.get("status") == "completed":
-                    self._screen_result(s, u0)   # spec 043: only for guards with "Check tool results" on
+            if not replaying and u0.get("sessionUpdate") in ("tool_call", "tool_call_update") and self.hub.guard_active():
+                if u0.get("status") in ("in_progress", "completed"):
+                    self._check_bypass(s, u0)
+                # spec 043: only for guards with "Check tool results" on; a FAILED call's text reaches the model too
+                # (independent review 2026-12-08, A2)
+                if u0.get("sessionUpdate") == "tool_call_update" and u0.get("status") in ("completed", "failed"):
+                    self._screen_result(s, u0)
+            if not replaying and u0.get("sessionUpdate") in ("tool_call", "tool_call_update"):
+                self._check_code_mode(s, u0)   # spec 043 (review A1): Code Mode used while it is switched off
             if s.loaded or replaying:
                 self._buffer(s, raw, msg)
             if replaying:   # Goose's history goes only to the tabs waiting for this load
@@ -2582,6 +2665,8 @@ class Hub:
         # wired by the app: is a folder writable by members (SD-2), and what to do after a guard bypass (SA-1)
         self.member_writable: Callable[[str], bool] = lambda path: False
         self.on_guard_bypass: Callable[[str, str], None] | None = None
+        # spec 043 (review A1): wired by the app - is Code Mode switched off for every profile right now? None = never
+        self.code_mode_blocked: Callable[[], bool] | None = None
         # {since, until, reason} while a deploy drains the gateway before a restart (control.py); None = normal
         self.draining: dict | None = None
         self.elsewhere: dict[str, Any] = {}   # spec 020: profile key -> elsewhere.ElsewhereWatcher (native profiles)

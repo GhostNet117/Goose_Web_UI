@@ -2123,6 +2123,9 @@ async def admin_goose_security_rotate(request: Request):
 
 
 # ====================================================================== admin: update from the browser (spec 044)
+_update_lock: asyncio.Lock | None = None
+
+
 def _update_view(c: Ctx) -> dict:
     from . import selfupdate as su
     return {"describe": su.describe(c.settings), "check": su.last_check(), "status": su.status(c.settings)}
@@ -2151,25 +2154,31 @@ async def admin_update_start(request: Request):
     """Start the upgrade to the newest release: the administrator's password again (or a current authenticator code
     for an account without a password here), then scripts/upgrade.ps1 detached with the checked commit."""
     from . import selfupdate as su
+    global _update_lock
     c = ctx(request)
     admin = c.require(request, admin=True).user
     b = await body_json(request, 16 * 1024)
-    if not su.reauth_allowed(admin["username"]):
-        c.audit(request, "update.start", admin, ok=False, detail={"reason": "too many wrong passwords"})
-        raise HTTPError(429, "too_many", "Too many wrong passwords. Try again in 15 minutes.")
-    if not await asyncio.to_thread(c.auth.reauthenticate, admin, str(b.get("password") or ""),
-                                   str(b.get("code") or "")):
-        su.note_failed_reauth(admin["username"])
-        c.audit(request, "update.start", admin, ok=False, detail={"reason": "re-authentication failed"})
-        if admin["auth_source"] in ("local", "ldap"):
-            raise HTTPError(400, "wrong_password", "Password is not correct")
-        raise HTTPError(400, "totp_invalid", "Enter a current code from your authenticator app")
-    try:
-        st = await asyncio.to_thread(su.start, c.settings, tag=str(b.get("tag") or ""),
-                                     commit=str(b.get("commit") or ""), by=str(admin["username"]))
-    except su.UpdateError as e:
-        c.audit(request, "update.start", admin, ok=False, detail={"reason": str(e)[:300]})
-        raise HTTPError(409, "update_refused", str(e))
+    if _update_lock is None:
+        _update_lock = asyncio.Lock()
+    # independent review 2026-12-08 (A6, A8): one start - and one password check - at a time, so parallel requests
+    # can neither pass the wrong-password limit together nor start two upgrades in the same clone
+    async with _update_lock:
+        if not su.reauth_allowed(admin["username"]):
+            c.audit(request, "update.start", admin, ok=False, detail={"reason": "too many wrong passwords"})
+            raise HTTPError(429, "too_many", "Too many wrong passwords. Try again in 15 minutes.")
+        if not await asyncio.to_thread(c.auth.reauthenticate, admin, str(b.get("password") or ""),
+                                       str(b.get("code") or "")):
+            su.note_failed_reauth(admin["username"])
+            c.audit(request, "update.start", admin, ok=False, detail={"reason": "re-authentication failed"})
+            if admin["auth_source"] in ("local", "ldap"):
+                raise HTTPError(400, "wrong_password", "Password is not correct")
+            raise HTTPError(400, "totp_invalid", "Enter a current code from your authenticator app")
+        try:
+            st = await asyncio.to_thread(su.start, c.settings, tag=str(b.get("tag") or ""),
+                                         commit=str(b.get("commit") or ""), by=str(admin["username"]))
+        except su.UpdateError as e:
+            c.audit(request, "update.start", admin, ok=False, detail={"reason": str(e)[:300]})
+            raise HTTPError(409, "update_refused", str(e))
     c.audit(request, "update.start", admin, target=st["tag"],
             detail={"from": st["from"], "to": st["to"], "commit": st["commit"]})
     return ok(await asyncio.to_thread(_update_view, c))

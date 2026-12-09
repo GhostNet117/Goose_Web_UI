@@ -1275,11 +1275,15 @@ is answered "deny once" by the gateway: Goose tells the model the user declined 
   pieces; a longer result is read at its start and its END and audited `guard.not_inspected`). Goose has already
   handed the result to the model, so this cannot un-read it; what it does is stop the model from acting on it: the
   turn is cancelled, every tool call Goose asks about until the user writes again is refused (`guard-after-result-
-  injection`), the chat gets a notice, and `guard.blocked` is audited with point `result` (never the text). Such
-  blocks do not count towards a user's block limit. Costs classifier time on every tool result of a guarded chat.
+  injection`), messages already waiting in the chat's queue are held (the user releases them), the chat gets a
+  notice, and `guard.blocked` is audited with point `result` (never the text). The text of a call that FAILED is
+  checked too. Such blocks do not count towards a user's block limit. Costs classifier time on every tool result of a
+  guarded chat.
 - **Block when Prompt Guard 2 cannot check** (fail closed, per team and for administrators): while the classifier is
   missing, broken or slower than `guard.timeout_ms`, a message, tool call or tool result it would have scored is
-  refused (`guard-classifier-unavailable`, always shown) instead of allowed. Rules apply either way.
+  refused (`guard-classifier-unavailable`, always shown) instead of allowed. With *Check tool results* it also stops
+  the turn when a result could not be read to the end (its middle was not scored), when its check failed, and when a
+  tool call comes while a result of the turn is still being checked. Rules apply either way.
 - **Prompt injection phrases**, a third shipped rule set (deterministic markers, applied to what users
   type): ignore/override previous instructions, system or hidden prompt, role overrides ("you are now", "pretend to
   be"), jailbreak names ("developer mode", "DAN mode"), chat-template markup (`<|im_start|>`, `[INST]`, `<<SYS>>`) and
@@ -1454,8 +1458,8 @@ is covered right now and what is not (`goose-web security status` prints the sam
 | Locked in the Windows environment | `SECURITY_PROMPT_ENABLED_OVERRIDE=true` in the user environment | Goose 1.61 reads this variable before anything else, and any `SECURITY_*` variable beats `config.yaml`. With the pin, editing `config.yaml` (a person or an agent) cannot switch detection off for a Goose started afterwards. Members' and the administrator's Goose Web workers get it in their environment too. |
 | Environment variables that override it | none found | A `SECURITY_*` variable in the machine, user or gateway environment that switches detection or the classifier off, raises the threshold or points at another classifier. Remove it: it beats `config.yaml`. |
 | Prompt Guard 2 endpoint | listening | Also shows when a Goose last asked it - proof that Goose uses it. While the gateway is stopped, Goose falls back to its patterns only (fail open). |
-| Code Mode (`execute_javascript`) | switched off, or not on | Goose's Code Mode lets the model call any tool - `shell` included - from JavaScript, and NONE of Goose's checks sees those inner calls: not the detection, not the adversary reviewer, not the approval prompts (read in the source of 1.61.1 and 1.62.0). **Switch Code Mode off for all of Goose** closes it: off in the administrator's Goose through Goose's extensions API, pinned off for every member (a member's request to switch it on is refused with the reason); switching it back restores what was there. |
-| Scheduled recipes and other unattended runs | adversary review on for the administrator's profile | In a headless `goose run` in Auto mode (every scheduled recipe) Goose only LOGS a finding and runs the command. Only an adversary BLOCK stops it there - at the cost of one more model call per reviewed tool call. |
+| Code Mode (`execute_javascript`) | switched off, or not on - and the administrator's Extension Manager off | Goose's Code Mode lets the model call any tool - `shell` included - from JavaScript, and NONE of Goose's checks sees those inner calls: not the detection, not the adversary reviewer, not the approval prompts (read in the source of 1.61.1 and 1.62.0, measured with both). **Switch Code Mode off for all of Goose** closes it: off in the administrator's Goose through Goose's extensions API, pinned off for every member together with the member's Extension Manager (it can switch a disabled extension on for a running session without touching `config.yaml`; a member's request to switch either on is refused with the reason), and a Goose Web chat whose agent uses Code Mode anyway is stopped (`goosesec.code_mode_used`). The administrator's own Extension Manager is left as it is: while it is on, the row stays a gap, because an agent of Goose Desktop, the CLI or a scheduled recipe could switch Code Mode on again for its session. Switching Code Mode back restores what was there. |
+| Scheduled recipes and other unattended runs | adversary review on for the administrator's profile, with `execute_javascript` on its list while Code Mode is on | In a headless `goose run` in Auto mode (every scheduled recipe) Goose only LOGS a finding and runs the command. Only an adversary BLOCK stops it there - for the tools on the reviewer's list, and the call is allowed when the reviewer itself fails - at the cost of one more model call per reviewed tool call. |
 | Members' Goose Web chats | detection on | Written before every start of their agent and pinned in its environment; a member or an agent cannot switch it off. |
 | Tools Goose itself does not check | (note) | Goose's detection looks at its `shell` tool only; other command tools are covered by the adversary reviewer (the tools on its list) and, in Goose Web chats, by the gateway guard (9.10). |
 
@@ -2767,12 +2771,15 @@ updates, checks and restarts; if a check fails the gateway keeps running the cur
 script's progress lines and result, also after the restart, and the outcome is audited (`update.start`, then
 `update.done` / `update.failed` at the next start; `update.check`). `goose-web update check|status` does the same from
 the command line. Rules: only a release NEWER than the running one is offered (downgrade with the script); updates come
-only from `update.repository` (config.yaml), and the install folder's git `origin` must be that repository; the exact
-commit the check found is installed, so a tag moved in between cannot swap the code; five wrong passwords in 15 minutes
-lock the button for that administrator for 15 minutes; a gateway running elevated, or an install that is not a git
-clone, is told why it cannot update this way. Trust: the code comes from the configured repository over git, as with
-`git pull`. `update.require_signed_tags: true` also requires `git verify-tag` to pass (signed release tags only).
-`update.enabled: false` hides the button's action.
+only from `update.repository` on `update.host` (config.yaml; default github.com - the same owner/name on another
+host, a local or a network path is refused), and the install folder's git `origin` must be that repository; the exact
+commit the check found is installed, so a tag moved in between cannot swap the code; one start (and one password
+check) runs at a time; five wrong passwords in 15 minutes lock the button for that administrator for 15 minutes (in
+memory: a restart resets it); a gateway running elevated, or an install that is not a git clone, is told why it
+cannot update this way. Git is run from an absolute folder on PATH, never from the working directory. Trust: the code
+comes from the configured repository over git, as with `git pull`. `update.require_signed_tags: true` also requires
+`git verify-tag` to pass AND the signed tag object to carry exactly the release's name and point at exactly the
+commit that is installed. `update.enabled: false` hides the button's action.
 
 Database schema changes are applied automatically when the gateway (or a console command) opens the database; the
 version is kept in the `meta` table (`schema_version`, currently 4). Column migrations only add nullable columns

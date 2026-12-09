@@ -167,6 +167,19 @@ async def test_native_pin_of_someone_else_is_kept_unless_taken_over(env, tmp_pat
     assert OVR not in store.values                                  # taken over = Goose Web's: removed when off
 
 
+async def test_native_pin_removal_leaves_a_value_someone_changed(env, tmp_path):
+    """Review A9: switching off removes the pin only while it still holds exactly what Goose Web wrote."""
+    s, db, pr, c = env
+    admin, cdir = native_admin(db, tmp_path)
+    up, store = ExtUp(cdir), FakeEnv()
+    await apply(s, db, up, admin, cdir, env_store=store)
+    store.values[OVR] = "TRUE"                                     # someone else's value now
+    GS.save(db, GS.clean({"enabled": False}))
+    st = await apply(s, db, up, admin, cdir, env_store=store)
+    assert store.values[OVR] == "TRUE" and store.deletes == [] and st["envPin"] == {}
+    assert any("left in the user environment" in x for x in st["changed"])
+
+
 async def test_native_pin_equal_value_never_written_stays_the_administrators(env, tmp_path):
     s, db, pr, c = env
     admin, cdir = native_admin(db, tmp_path)
@@ -280,6 +293,12 @@ def test_members_get_code_mode_pinned_off_and_cannot_switch_it_on(env):
             pol.check(method, params, is_admin=False, policy=policy, roots=[])
     with pytest.raises(pol.Denied, match="Code Mode is switched off"):
         pol.check_enabled_extensions([{"name": "code_execution", "type": "platform"}], policy)
+    # independent review A1: the Extension Manager switches a disabled extension on for a running session, so it goes
+    # with Code Mode while the switch is on
+    assert cfg["extensions"]["extensionmanager"]["enabled"] is False
+    with pytest.raises(pol.Denied, match="Code Mode is switched off"):
+        pol.check(pol.P + "config/extensions/set-enabled", {"configKey": "extensionmanager", "enabled": True},
+                  is_admin=False, policy=policy, roots=[])
     # other shell extensions are unchanged by the switch
     pol.check(pol.P + "config/extensions/set-enabled", {"configKey": "developer", "enabled": True}, is_admin=False,
               policy=policy, roots=[])
@@ -287,6 +306,7 @@ def test_members_get_code_mode_pinned_off_and_cannot_switch_it_on(env):
     pr.provision(u)
     cfg, _sec = T.read(pr, u)
     assert cfg["extensions"].get("code_execution", {}).get("enabled") is not False   # restored
+    assert cfg["extensions"]["extensionmanager"]["enabled"] is True                 # and the Extension Manager
     assert c.policy_for(u)["code_mode"] is True
 
 
@@ -347,6 +367,33 @@ async def test_coverage_names_every_gap_and_closes_them(env, tmp_path, monkeypat
     assert r["pin"]["state"] == "gap" and r["conflicts"]["state"] == "gap" and OVR in r["conflicts"]["detail"]
     GS.save(db, GS.clean({"enabled": False}))
     assert GS.coverage(fc)["overall"] == "off"
+
+
+async def test_coverage_is_a_gap_while_the_extension_manager_can_undo_the_switch(env, tmp_path, monkeypatch):
+    """Review A1/A10: Code Mode off but the administrator's Extension Manager on; adversary review that does not see
+    Code Mode; an administrator's Goose that is not pinned."""
+    s, db, pr, c = env
+    monkeypatch.setattr(GS, "machine_env", lambda prefix="SECURITY_": {})
+    monkeypatch.delenv(OVR, raising=False)
+    admin, cdir = native_admin(db, tmp_path)
+    with_code_mode(cdir, True)
+    p = cdir / "config.yaml"
+    cfg = yaml.safe_load(p.read_text(encoding="utf-8"))
+    cfg["extensions"]["extensionmanager"] = {"enabled": True, "type": "platform", "name": "extensionmanager"}
+    p.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    store = FakeEnv()
+    GS.save(db, GS.clean({"blockCodeMode": True}))
+    await apply(s, db, ExtUp(cdir), admin, cdir, env_store=store)
+    r = rows(GS.coverage(cov_ctx(s, db, pr, store=store)))
+    assert r["codeMode"]["state"] == "gap" and "Extension Manager" in r["codeMode"]["detail"]
+    GS.save(db, GS.clean({"blockCodeMode": False, "adversary": {"native": True}}))       # reviewer without Code Mode
+    r = rows(GS.coverage(cov_ctx(s, db, pr, store=store)))
+    assert r["unattended"]["state"] == "gap" and "execute_javascript" in r["unattended"]["detail"]
+    GS.save(db, GS.clean({"adversary": {"native": True, "tools": "shell, execute_javascript"}}))
+    assert rows(GS.coverage(cov_ctx(s, db, pr, store=store)))["unattended"]["state"] == "ok"
+    s.data["guard"]["native_env"] = False                                                # not pinned: a gap
+    r = rows(GS.coverage(cov_ctx(s, db, pr, store=None)))
+    assert r["pin"]["state"] == "gap"
 
 
 def test_coverage_without_listener_says_goose_falls_back_to_patterns(env, tmp_path, monkeypatch):

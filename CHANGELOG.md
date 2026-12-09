@@ -61,7 +61,12 @@ release in the background - it waits until nothing runs, backs up, updates, chec
   security off` removes the environment pin at once.
 
 ### Security
-- See SECURITY-ASSESSMENT 27.
+- See SECURITY-ASSESSMENT 27. An independent review of the release candidate found three Medium findings, fixed here:
+  members' Extension Manager could switch Code Mode on again for a session (it now goes with Code Mode, and a chat
+  that uses Code Mode while it is switched off is stopped); results of failed tool calls were not screened, and fail
+  closed did not cover a result read only in part; signed release tags were not bound to the installed commit. Also
+  fixed: queued messages are held after a poisoned result, one update start at a time, the origin's host is checked
+  (`update.host`), git is never run from the working directory, the pin is removed only while it is Goose Web's.
 - `filelock` 4.2.10 -> 4.3.3 in `requirements.lock` (a dependency of `huggingface-hub`): `pip-audit` reported 30
   known vulnerabilities in 4.2.10, fixed in 4.3.0 / 4.2.12. No other package changed.
 

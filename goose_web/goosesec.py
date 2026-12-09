@@ -63,6 +63,7 @@ CLS_TOKEN = "SECURITY_PROMPT_CLASSIFIER_TOKEN"   # a secret (Goose reads it with
 CONFIG_KEYS = (ENABLED, THRESHOLD, CLS_ENABLED, CLS_ENDPOINT)
 # Spec 043: Goose 1.61+ reads this environment variable before anything else ("true" / "false", exactly).
 OVERRIDE = "SECURITY_PROMPT_ENABLED_OVERRIDE"
+PIN_NAMES = frozenset({OVERRIDE})   # the only names Goose Web ever writes into the user environment
 # Spec 043: Goose's Code Mode. Its inner tool calls are seen by none of Goose's inspectors.
 CODE_MODE_EXT = "code_execution"
 CODE_MODE_TOOL = "execute_javascript"
@@ -437,14 +438,19 @@ def machine_env(prefix: str = MANAGED_KEY_PREFIX) -> dict[str, str]:
 
 
 def _broadcast_environment() -> None:
-    try:
-        import ctypes
-        HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG = 0xFFFF, 0x001A, 0x0002
-        result = ctypes.c_ulong()
-        ctypes.windll.user32.SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment",
-                                                 SMTO_ABORTIFHUNG, 5000, ctypes.byref(result))
-    except Exception:   # no desktop (a service), not Windows: new processes of a new logon still get the value
-        log.debug("goose security: the environment change could not be announced", exc_info=True)
+    """Tell Explorer and other top-level windows that the environment changed - in a thread of its own: a window
+    that does not answer costs up to 5 s, which must not stop the gateway's event loop (review A11)."""
+    def go() -> None:
+        try:
+            import ctypes
+            HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG = 0xFFFF, 0x001A, 0x0002
+            result = ctypes.c_ulong()
+            ctypes.windll.user32.SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment",
+                                                     SMTO_ABORTIFHUNG, 5000, ctypes.byref(result))
+        except Exception:   # no desktop (a service), not Windows: new processes of a new logon still get the value
+            log.debug("goose security: the environment change could not be announced", exc_info=True)
+    import threading
+    threading.Thread(target=go, name="goosesec-env-broadcast", daemon=True).start()
 
 
 def native_env_managed(settings) -> bool:
@@ -637,9 +643,14 @@ def _apply_pin(store, plan: dict, state: dict, adopt: bool) -> None:
         else:
             state["changed"].append(f"{name} pinned in the user environment")
     for name in [n for n in list(ours) if n not in want]:
-        if store.get(name) is not None:
+        cur = store.get(name)
+        # independent review 2026-12-08 (A9): only a name Goose Web pins, and only while it still holds exactly what
+        # Goose Web wrote; anything else is somebody's own value now and stays
+        if name in PIN_NAMES and cur is not None and cur == ours[name]:
             store.delete(name)
             state["changed"].append(f"{name} removed from the user environment")
+        elif cur is not None:
+            state["changed"].append(f"{name} left in the user environment (it no longer holds what Goose Web wrote)")
         ours.pop(name, None)
     state["envPin"] = ours
     state["envForeign"] = foreign
@@ -1193,10 +1204,15 @@ def coverage(c) -> dict:
         row("pin", "gap", "Locked in the Windows environment",
             "Off: an edit of config.yaml (by a person or an agent) switches detection off for every Goose started "
             "afterwards, until Goose Web's next check puts it back.")
-    elif store is None or not admin or not managed:
+    elif not admin:
         row("pin", "info", "Locked in the Windows environment",
-            "Members' agents get it in their environment at every start. The administrator's Windows user environment "
-            "is not managed here (guard.native_env or guard.native_profile is false, or no native administrator).")
+            "Members' agents get it in their environment at every start (no administrator uses the native profile).")
+    elif store is None or not managed:
+        # independent review 2026-12-08 (A10): the administrator's Goose is then NOT pinned - a gap, not a note
+        row("pin", "gap", "Locked in the Windows environment",
+            "Members' agents get it in their environment at every start, but the administrator's Windows user "
+            "environment is not managed here (guard.native_env or guard.native_profile is false): an edit of config.yaml "
+            "switches detection off for Goose Desktop, the CLI and scheduled recipes started afterwards.")
     elif cur == "true":
         row("pin", "ok", "Locked in the Windows environment",
             f"{OVERRIDE}=true in the user environment (Goose reads it before config.yaml) and in every Goose Web "
@@ -1246,13 +1262,28 @@ def coverage(c) -> dict:
                                                                       _norm(e.get("name")) == _norm(CODE_MODE_EXT))),
               None)
     cm_on = isinstance(cm, dict) and cm.get("enabled") is True
+    em = next((e for k, e in exts.items() if isinstance(e, dict) and (_norm(k) == _norm("extensionmanager") or
+                                                                      _norm(e.get("name")) == _norm("extensionmanager"))),
+              None)
+    em_on = isinstance(em, dict) and em.get("enabled") is True
     if not on:
         row("codeMode", "off", "Code Mode (execute_javascript)", "Detection is off.")
-    elif code_mode_blocked(cfg):
-        row("codeMode", "ok" if not cm_on else "gap", "Code Mode (execute_javascript)",
-            "Switched off in every profile while detection is on: members cannot switch it on, and the "
-            "administrator's profile has it off through Goose's extensions API." if not cm_on else
+    elif code_mode_blocked(cfg) and cm_on:
+        row("codeMode", "gap", "Code Mode (execute_javascript)",
             "Should be off but is on in the administrator's profile: put back at the next check.")
+    elif code_mode_blocked(cfg) and em_on:
+        # independent review 2026-12-08 (A1): Goose's Extension Manager switches a disabled extension on for a running
+        # session without touching config.yaml
+        row("codeMode", "gap", "Code Mode (execute_javascript)",
+            "Switched off in every profile, and members lose the Extension Manager while it is. But the Extension "
+            "Manager is on in the administrator's Goose, and an agent there can use it to switch Code Mode on again for "
+            "its own session: Goose Web chats are then stopped, Goose Desktop, the CLI and scheduled recipes are not. "
+            "Switch the Extension Manager off in the administrator's Goose to close this.")
+    elif code_mode_blocked(cfg):
+        row("codeMode", "ok", "Code Mode (execute_javascript)",
+            "Switched off in every profile while detection is on: off in the administrator's profile through Goose's "
+            "extensions API (its Extension Manager is off too), pinned off for members together with their Extension "
+            "Manager, and a Goose Web chat that uses it anyway is stopped.")
     elif cm_on:
         row("codeMode", "gap", "Code Mode (execute_javascript)",
             "ON in the administrator's Goose. Tool calls made from Code Mode (JavaScript calling shell and other "
@@ -1265,9 +1296,16 @@ def coverage(c) -> dict:
     if not on:
         row("unattended", "off", "Scheduled recipes and other unattended runs", "Detection is off.")
     elif cfg["adversary"]["native"]:
-        row("unattended", "ok", "Scheduled recipes and other unattended runs",
-            "Goose logs a detection finding and runs the command anyway in an unattended Auto-mode run, but the "
-            "adversary reviewer is on for the administrator's profile: its BLOCK stops the call in every run.")
+        # independent review 2026-12-08 (A10): the reviewer sees only the tools on its list, allows a call when it
+        # fails itself, and sees Code Mode's inner calls only as the JavaScript of execute_javascript
+        tools = [t.lower() for t in cfg["adversary"].get("tools") or []]
+        covered_cm = code_mode_blocked(cfg) or CODE_MODE_TOOL in tools
+        row("unattended", "ok" if covered_cm else "gap", "Scheduled recipes and other unattended runs",
+            "Goose logs a detection finding and runs the command anyway in an unattended Auto-mode run; the adversary "
+            "reviewer is on for the administrator's profile and its BLOCK stops a reviewed call in every run - for the "
+            f"tools on its list only ({', '.join(tools) or 'shell'}), and a call is allowed when the reviewer itself "
+            "fails." + ("" if covered_cm else " Code Mode is on and execute_javascript is not on the list, so calls "
+                        "made from Code Mode are not reviewed."))
     else:
         row("unattended", "gap", "Scheduled recipes and other unattended runs",
             "They use the same settings, but in an unattended run in Auto mode Goose only LOGS a finding and runs "
@@ -1281,7 +1319,9 @@ def coverage(c) -> dict:
     if on:
         row("members", "ok", "Members' Goose Web chats",
             f"{len(members)} profile(s): written before every start of their agent and pinned in its environment; "
-            "a member or an agent cannot switch it off.")
+            "a member or an agent cannot switch it off." + (
+                "" if code_mode_blocked(cfg) else " Members whose team has the Shell permission can still use Code "
+                "Mode, whose inner tool calls Goose does not check (see the Code Mode row)."))
     row("otherTools", "info", "Tools Goose itself does not check",
         "Goose's detection looks at its shell tool only. Other command tools are checked by the adversary reviewer "
         "(the tools on its list) and, in Goose Web chats, by the per-team gateway guard below.")

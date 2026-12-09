@@ -217,15 +217,18 @@ def extension_requires(name: Any) -> list[str]:
     """What a member's policy must grant to turn the named extension on: the team permissions (extension_needs) and,
     for Goose's Code Mode, `code_mode` (1.29.0, spec 043), which every member has unless an administrator switched
     Code Mode off for every profile in Admin > Prompt guard (its inner tool calls are seen by none of Goose's
-    inspectors). Used wherever a decision is made; extension_needs stays the list of team permissions."""
+    inspectors). The Extension Manager needs it too: it switches a disabled extension - Code Mode included - on for
+    a running session without touching config.yaml (independent review 2026-12-08, A1). Used wherever a decision is
+    made; extension_needs stays the list of team permissions."""
     need = extension_needs(name)
-    return need + ["code_mode"] if ext_key(name) == ext_key(CODE_MODE) else need
+    return need + ["code_mode"] if ext_key(name) in (ext_key(CODE_MODE), ext_key(EXTENSION_MANAGER)) else need
 
 
 # Spec 043: permissions a policy has unless it says otherwise (a policy built before 1.29 has no such key).
 GRANTED_UNLESS_SET = {"code_mode"}
-CODE_MODE_OFF_REASON = ("Code Mode is switched off for every profile by an administrator (Admin > Prompt guard): the "
-                        "tool calls it makes are not checked by Goose's prompt-injection detection")
+CODE_MODE_OFF_REASON = ("Code Mode is switched off for every profile by an administrator (Admin > Prompt guard), and "
+                        "this is Code Mode or the Extension Manager, which could switch it on again: the tool calls "
+                        "Code Mode makes are not checked by Goose's prompt-injection detection")
 
 
 def missing(policy: dict, perms: list[str]) -> list[str]:

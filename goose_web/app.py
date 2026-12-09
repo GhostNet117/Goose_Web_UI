@@ -352,17 +352,24 @@ async def _native_security_loop(c: Ctx, first_delay: float = 5.0) -> None:
     change reads config.yaml and the registry and does not start Goose."""
     from . import goosesec
     await asyncio.sleep(first_delay)
+    fails = 0
     while True:
+        ok = True
         try:
-            await goosesec.sync_native(c)
+            st = await goosesec.sync_native(c)
+            ok = not (isinstance(st, dict) and st.get("ok") is False)
         except asyncio.CancelledError:
             raise
         except Exception:   # sync_native records its own failures; this is a bug in the loop itself
             log.exception("goose security: periodic check")
+            ok = False
         every = native_check_seconds(c.settings)
         if not every:
             return
-        await asyncio.sleep(every)
+        # independent review 2026-12-08 (A11): a difference that cannot be removed, or an apply that keeps failing,
+        # is retried less and less often (up to 12 intervals: an hour by default), not started again every 5 minutes
+        fails = 0 if ok else min(fails + 1, 4)
+        await asyncio.sleep(every * min(12, 2 ** fails))
 
 
 LIBRARY_REFRESH_SECONDS = 300
@@ -736,6 +743,18 @@ def wire_security_hooks(c: Ctx) -> None:
                 log.exception("restarting %s after a guard bypass", key)
         asyncio.get_running_loop().create_task(run())
     c.hub.on_guard_bypass = on_bypass
+
+    # Spec 043 (independent review A1): the hub stops a chat that uses Code Mode while it is switched off for every
+    # profile. Read from the settings at most every 10 s (it is asked on every tool call notification).
+    from . import goosesec as _gs
+    cm = {"at": -1e9, "v": False}
+
+    def code_mode_blocked() -> bool:
+        now = time.monotonic()
+        if now - cm["at"] > 10.0:
+            cm["v"], cm["at"] = bool(_gs.code_mode_blocked(c.db)), now
+        return cm["v"]
+    c.hub.code_mode_blocked = code_mode_blocked
 
     def member_writable(path: str) -> bool:
         """SD-2: folders members can write: the profiles root (their profiles, the default team folders) and

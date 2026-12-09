@@ -2785,7 +2785,7 @@ did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
 
 | id | What | Evidence | 1.29.0 |
 |---|---|---|---|
-| G1 (High) | Goose's Code Mode (`code_execution`, tool `execute_javascript`) calls other tools - `shell` included - from JavaScript. Those inner calls go to the extension directly and are seen by NONE of Goose's inspectors (prompt-injection detection, adversary reviewer, permission/approval, egress, repetition). | Source: `code_execution.rs` dispatch -> `ToolCallContext::call` -> `ToolSnapshot::call`; inspection only in the tool-approval state. Measured: `tests/test_goosesec_e2e.py::test_code_mode_calls_escape_goose_detection_and_switching_it_off_closes_that` - the same `echo` makes Goose ask the endpoint when called as `shell` and does not when called from `execute_javascript` (1.61.1 and 1.62.0). | Shown as a gap; *Switch Code Mode off for all of Goose* disables it in the administrator's profile through Goose's `config/extensions/set-enabled` and pins it off for members (firewall refuses enabling it). Off by default on upgrade (house rule: upgrades keep everything). |
+| G1 (High) | Goose's Code Mode (`code_execution`, tool `execute_javascript`) calls other tools - `shell` included - from JavaScript. Those inner calls go to the extension directly and are seen by NONE of Goose's inspectors (prompt-injection detection, adversary reviewer, permission/approval, egress, repetition). | Source: `code_execution.rs` dispatch -> `ToolCallContext::call` -> `ToolSnapshot::call`; inspection only in the tool-approval state. Measured: `tests/test_goosesec_e2e.py::test_code_mode_calls_escape_goose_detection_and_switching_it_off_closes_that` - the same `echo` makes Goose ask the endpoint when called as `shell` and does not when called from `execute_javascript` (1.61.1 and 1.62.0). | Shown as a gap; *Switch Code Mode off for all of Goose* disables it in the administrator's profile through Goose's `config/extensions/set-enabled`, pins it off for members together with their Extension Manager (which can switch a disabled extension on for a running session - independent review A1), the firewall refuses enabling either, and a Goose Web chat that uses Code Mode anyway is stopped (`goosesec.code_mode_used`). The administrator's own Extension Manager is left as it is and keeps the row a gap. Off by default on upgrade (house rule: upgrades keep everything). |
 | G2 (High) | A headless `goose run` in Auto mode (every scheduled recipe) auto-allows a finding and only logs it. | Source: `goose-cli session/mod.rs`, the non-interactive confirmation path. | Shown as a gap; only adversary review (a BLOCK is a hard deny) stops it there - off by default because of its cost. |
 | G3 (Medium) | `SECURITY_PROMPT_ENABLED_OVERRIDE` (`true`/`false`) is read before every other source, and any `SECURITY_*` environment variable beats `config.yaml`. | Source: `security/mod.rs`, `config/base.rs`. Measured: `test_goose_honours_the_master_switch_in_the_environment` (both ways, both binaries). | The switch is pinned in every worker's environment and in the Windows user environment of the gateway's account; conflicting variables in the machine, user and gateway environment are named. |
 | G4 (Low) | Goose scans only the tool named exactly `shell`. | Source: `scanner.rs`. | Shown; other command tools rely on the adversary reviewer and, in Goose Web chats, on the gateway guard. |
@@ -2803,15 +2803,19 @@ did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
 - **Code Mode**: switching it off reduces capability; switching it back on happens only when Goose Web was the one
   that switched it off (state `codeMode.was`); a set-enabled that does not read back off is a recorded failure. For
   members `code_mode` is a permission every policy has unless the switch is on - a policy written before 1.29 keeps
-  working (`missing()` treats the key as granted when absent); `extension_needs()` is unchanged.
+  working (`missing()` treats the key as granted when absent); `extension_needs()` is unchanged and
+  `extension_requires()` adds `code_mode` for Code Mode and the Extension Manager. Detection backs it up: the hub
+  cancels a run whose tool call is `execute_javascript` while the switch is on (the first call may already have run).
 - **The periodic check** has no external trigger; without a difference it reads `config.yaml` and one registry value
   and does not start Goose. A difference is put back, audited and shown, as since 1.20.0 at start.
 - **The coverage report** is administrator-only and contains variable NAMES and reasons, never a variable's value
   (except a non-secret override value someone else set, cut to 20 characters), never the classifier token.
 - **Tool-result screening**: the result text goes only to the in-process classifier, never to a log or the audit;
   bounded to 400,000 characters collected and `guard.result_max_pieces` pieces of 8,000 scored (head and tail of a
-  longer one, the rest audited `guard.not_inspected`). A tainted turn blocks only that chat's tool calls; taint blocks
-  do not count towards the user's block limit. Residual: the classifier thread is shared, so a member with this
+  longer one, the rest audited `guard.not_inspected` - or, under fail closed, treated as a hit). Results of FAILED
+  calls are screened too. Under fail closed a check that errors or is still running when the next tool call is asked
+  about blocks that call. Messages queued before a hit are held, so the stopped run's end does not send them on. A
+  tainted turn blocks only that chat's tool calls; taint blocks do not count towards the user's block limit. Residual: the classifier thread is shared, so a member with this
   switch on can occupy it with large results (bounded per result; same class as R-1 of section 14).
 - **Split injection** keeps at most 2 earlier messages (their last 2,000 characters) for at most 2,000 chats, in
   memory only; only messages that passed are kept.
@@ -2821,15 +2825,19 @@ did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
 - **Updating from the browser** (the most sensitive addition: an administrator session can make the gateway run a
   newer version of itself):
   - administrator only, CSRF/Origin checks of the API as for every POST, the administrator's password again (or a
-    current authenticator code for an account without a password here), 5 wrong passwords per 15 minutes lock the
-    start for that administrator, every attempt audited (`update.start` ok or not), the outcome audited at the next
+    current authenticator code for an account without a password here), one start and one password check at a time,
+    5 wrong passwords per 15 minutes lock the start for that administrator (an in-memory counter: a restart resets it;
+    it is not the account lockout), every attempt audited (`update.start` ok or not), the outcome audited at the next
     start;
-  - the repository comes only from `config.yaml` (`update.repository`); the clone's `origin` must be it; tags must be
-    `v<d>.<d>.<d>`; only a version newer than the running one; the start re-checks and requires exactly the commit the
-    page showed, and passes that commit (not the tag) to `upgrade.ps1 -Ref`, which validates it again;
-  - processes are started with argument lists (no shell), `powershell.exe` by its absolute System32 path, git with
-    `GIT_TERMINAL_PROMPT=0` and SSH `BatchMode=yes`, every call with a timeout; a gateway running elevated is refused
-    (upgrade.ps1 refuses too);
+  - the repository comes only from `config.yaml` (`update.repository` on `update.host`, default github.com); the
+    clone's `origin` must be it - owner/name AND host (an SSH alias counts by its `HostName`); a local or UNC path is
+    refused unless `update.host` is `*`; tags must be `v<d>.<d>.<d>`; only a version newer than the running one; the
+    start re-checks and requires exactly the commit the page showed, and passes that commit (not the tag) to
+    `upgrade.ps1 -Ref`, which validates it again; with `update.require_signed_tags` the signed tag object must carry
+    the release's own name and point at exactly that commit;
+  - processes are started with argument lists (no shell), `powershell.exe` by its absolute System32 path, `git.exe`
+    from an absolute PATH folder (never the working directory), git with `GIT_TERMINAL_PROMPT=0` and SSH
+    `BatchMode=yes`, every call with a timeout; a gateway running elevated is refused (upgrade.ps1 refuses too);
   - the check uses `git ls-remote` and writes nothing; `upgrade.ps1` is unchanged and keeps its own guarantees
     (backup first, `goose-web check` before any restart, no restart while anything runs, the old version keeps running
     if a step fails).
@@ -2849,13 +2857,21 @@ did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
 | 27-D | Low | The classification endpoint lives in the gateway: while the gateway is stopped Goose falls back to its patterns (fail open). | `classifyapi.py` | Open: a classifier that runs without the gateway is a follow-up |
 | 27-E | Low | Tool-result screening detects after the model has read the result; it stops the model from acting on it, it does not un-read it. | `hub._screen_result` | Accepted, documented |
 | 27-F | Info | Releases are not signed yet; the update trusts the configured repository like `git pull`. | `selfupdate.start` | Recommended: signed tags + `update.require_signed_tags: true`, tag protection |
-| 27-G | Info | `filelock` 4.2.10 had 30 known vulnerabilities (`pip-audit`); pinned to 4.3.3. | `requirements.lock` | Fixed |
+| 27-G | Info | `filelock` 4.2.10 had 30 known vulnerabilities (`pip-audit`); pinned to 4.3.3 (uploaded four days before it was pinned; the locked hashes are the ones the package index lists). | `requirements.lock` | Fixed |
+| 27-H | Medium | Independent review A1: the agent could switch Code Mode on again through the Extension Manager (it enables a disabled extension for a running session without touching config.yaml), and the coverage row still said ok. | review of the release candidate | Fixed: members' Extension Manager goes with Code Mode, chats that use Code Mode are stopped, the row is a gap while the administrator's Extension Manager is on |
+| 27-I | Medium | Review A2: results of failed calls were not screened; under fail closed an incompletely inspected result was only audited. | `hub.py`, `guard.check_result` | Fixed (also A5: errors and still-running checks block under fail closed) |
+| 27-J | Medium | Review A3: `require_signed_tags` did not bind the verified tag to the installed commit or to its own name. | `selfupdate.start` | Fixed, with tests that lie about the peeled commit and the tag name |
+| 27-K | Low | Review A4, A6-A12: queued messages released a taint; parallel update starts; origin host not checked; the pin removed whatever it held; coverage overclaimed; no back-off; git from PATH; the environment broadcast on the event loop. | review | Fixed |
+| 27-L | Info | Review A13: 1.28.2 (in this release's range) changed two assertions on purpose (a renamed constant, spec 042); the release gate's text-based rule reports them as removed. | `tests/test_edit_and_paths.py`, `tests/test_team_profiles.py` | Accepted; the gate lists such renames for the maintainer's approval |
 
 ### 27.4 Verified
 
 - New tests: `tests/test_goosesec_everywhere.py`, `tests/test_guard_strict.py`, `tests/test_selfupdate.py`; three new
   real-Goose tests in `tests/test_goosesec_e2e.py` - 6 of 6 pass with Goose 1.61.1 and with Goose 1.62.0.
-- Whole suite: see the release's gate record. No existing assertion was changed or removed.
+- Whole suite: see the release's gate record. No existing assertion was changed or removed by 1.29.0 (1.28.2,
+  in the same range, changed two on purpose: 27-L).
+- An independent review of the release candidate (another model, read-only) found A1-A3 (Medium) and A4-A15 (Low,
+  Info); every Medium and the Lows listed in 27-K are fixed in the release, and the fixes were reviewed again.
 - `bandit`: no High finding. `pip-audit -r requirements.lock`: no known vulnerability.
 - Not verified here: a click-through of the new admin card and the Updates section in a browser; an update run end to
   end from a published release tag (no release tag existed before this release).

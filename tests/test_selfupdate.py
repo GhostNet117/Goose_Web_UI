@@ -27,9 +27,12 @@ def git(cwd, *args):
 
 
 @pytest.fixture
-def clone(tmp_path, monkeypatch):
+def clone(env, tmp_path, monkeypatch):
     """origin = <tmp>/GhostNet117/Goose_Web_UI.git (its owner/name is the configured repository) with the release tags
-    v0.0.1 (lightweight), v9.9.9 (annotated), v10.0.0-rc1 and nightly (not releases); the install = a clone of it."""
+    v0.0.1 (lightweight), v9.9.9 (annotated), v10.0.0-rc1 and nightly (not releases); the install = a clone of it.
+    A local path has no host, so these tests set update.host to "*" (the default github.com refuses it: tested
+    below)."""
+    env[0].data["update"]["host"] = "*"
     bare = tmp_path / "GhostNet117" / "Goose_Web_UI.git"
     bare.parent.mkdir(parents=True)
     subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
@@ -91,10 +94,43 @@ def test_command_line_is_the_installed_upgrade_script_with_the_commit(env, tmp_p
     assert "-Force" not in cmd                                       # never interrupts running chats
 
 
+def test_origin_host_only_the_configured_host_counts(tmp_path, monkeypatch):
+    """Independent review 2026-12-08 (A7): the same owner/name elsewhere is not the configured repository."""
+    assert su.origin_host("https://github.com/GhostNet117/Goose_Web_UI.git") == "github.com"
+    assert su.origin_host("ssh://git@github.com/GhostNet117/Goose_Web_UI") == "github.com"
+    assert su.origin_host("git@github.com:GhostNet117/Goose_Web_UI.git") == "github.com"
+    assert su.origin_host("https://evil.example/GhostNet117/Goose_Web_UI") == "evil.example"
+    assert su.origin_host("git@evil.example:GhostNet117/Goose_Web_UI.git") == "evil.example"
+    for local in (r"C:\x\GhostNet117\Goose_Web_UI.git", r"\\fileserver\share\GhostNet117\Goose_Web_UI",
+                  "file:///C:/x/GhostNet117/Goose_Web_UI", "/srv/git/GhostNet117/Goose_Web_UI.git"):
+        assert su.origin_host(local) == "", local
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "config").write_text("Host other\n  HostName evil.example\nHost gw-alias\n  HostName github.com\n",
+                                          encoding="utf-8")
+    monkeypatch.setattr(su.Path, "home", staticmethod(lambda: home))
+    assert su.origin_host("git@gw-alias:GhostNet117/Goose_Web_UI.git") == "github.com"   # an SSH alias of github.com
+    assert su.origin_host("git@other:GhostNet117/Goose_Web_UI.git") == "evil.example"
+
+
+def test_git_is_never_taken_from_the_working_directory(tmp_path, monkeypatch):
+    """Review A12: a git.exe in the working directory or a relative PATH entry is never run."""
+    planted = tmp_path / "work"
+    planted.mkdir()
+    (planted / "git.exe").write_bytes(b"not git")
+    monkeypatch.chdir(planted)
+    monkeypatch.setenv("PATH", "." + os.pathsep + "work" + os.pathsep + os.environ.get("PATH", ""))
+    g = su._git_exe()
+    assert g and os.path.isabs(g) and Path(g).resolve() != (planted / "git.exe").resolve()
+
+
 # ------------------------------------------------------------------ describe / check
 def test_describe_refuses_what_it_cannot_update(env, clone, tmp_path, monkeypatch):
     s, db, pr, c = env
     assert su.describe(s)["supported"] is True
+    s.data["update"]["host"] = "github.com"                           # the default: a local path is refused
+    assert "not on github.com" in su.describe(s)["reason"]
+    s.data["update"]["host"] = "*"
     s.data["update"]["repository"] = "someone/else"
     d = su.describe(s)
     assert d["supported"] is False and "not the configured repository" in d["reason"]
@@ -175,6 +211,34 @@ def test_signed_tags_only_when_asked(env, clone):
         su.start(s, tag="v9.9.9", commit=clone.commit, by="root", launch=lambda cmd: pytest.fail("must not launch"))
 
 
+@pytest.mark.parametrize("lie,match", [("peeled", "points at"), ("name", "is not named v9.9.9")])
+def test_a_signature_must_belong_to_the_installed_commit_and_tag(env, clone, monkeypatch, lie, match):
+    """Review A3: a valid signature on another commit (a remote that lies about the peeled line) or on another tag
+    (an old signed release under a newer ref name) is refused."""
+    s, db, pr, c = env
+    s.data["update"]["require_signed_tags"] = True
+    real = su._git
+
+    def fake(args, cwd, timeout=su.GIT_TIMEOUT):
+        if args[0] == "verify-tag":
+            return 0, "", "Good signature (stand-in)"
+        if lie == "peeled" and args[0] == "rev-parse" and str(args[-1]).endswith("^{commit}"):
+            return 0, "f" * 40 + "\n", ""
+        if lie == "name" and args[0] == "cat-file":
+            rc, out, err = real(args, cwd, timeout)
+            return rc, out.replace("tag v9.9.9", "tag v0.0.1"), err
+        return real(args, cwd, timeout)
+    monkeypatch.setattr(su, "_git", fake)
+    with pytest.raises(su.UpdateError, match=match):
+        su.start(s, tag="v9.9.9", commit=clone.commit, by="root", launch=lambda cmd: pytest.fail("must not launch"))
+    monkeypatch.setattr(su, "_git", lambda args, cwd, timeout=su.GIT_TIMEOUT: (0, "", "") if args[0] == "verify-tag"
+                        else real(args, cwd, timeout))
+    calls = []
+    su.start(s, tag="v9.9.9", commit=clone.commit, by="root",        # the honest case passes the binding
+             launch=lambda cmd: calls.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr=""))
+    assert len(calls) == 1
+
+
 # ------------------------------------------------------------------ status and the outcome audit
 def test_status_reads_the_upgrade_log_and_the_outcome_is_audited_once(env, tmp_path):
     s, db, pr, c = env
@@ -239,8 +303,9 @@ def test_api_refusal_is_a_conflict_with_the_reason(env, monkeypatch):
         assert r.status_code == 409 and "No release newer" in r.json()["message"]
 
 
-def test_cli_update_check_and_status(env, clone, capsys):
+def test_cli_update_check_and_status(env, clone, capsys, monkeypatch):
     s, db, pr, c = env
+    monkeypatch.setenv("GOOSE_WEB__UPDATE__HOST", "*")              # the CLI loads its own settings: a local origin
     cfg = Path(os.environ["GOOSE_WEB_CONFIG"])
     assert cli(["--config", str(cfg), "update", "check"]) == 1      # a newer release exists
     out = capsys.readouterr().out

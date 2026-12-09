@@ -97,8 +97,63 @@ def repository(settings) -> str:
     return str(settings.get("update", "repository", DEFAULT_REPOSITORY) or "").strip()
 
 
+def host(settings) -> str:
+    """update.host: the host the repository must be on (default github.com); "*" = any host or a local path."""
+    return str(settings.get("update", "host", "github.com") or "").strip().lower()
+
+
+def _ssh_alias_hostname(alias: str) -> str:
+    """The HostName an OpenSSH `Host <alias>` block of the current user's ~/.ssh/config maps to ('' if none)."""
+    try:
+        text = (Path.home() / ".ssh" / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    current: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        key, val = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+        if key == "host":
+            current = [p.lower() for p in val.split()]
+        elif key == "hostname" and alias.lower() in current:
+            return val.lower()
+    return ""
+
+
+def origin_host(url: str) -> str:
+    """The host of a git remote URL ('' for a local or UNC path). An scp-like `user@alias:owner/name` whose alias is a
+    Host of ~/.ssh/config gives that block's HostName."""
+    u = str(url or "").strip()
+    m = re.match(r"^[a-z][a-z0-9+.-]*://(?:[^@/]+@)?([^/:]+)", u, re.I)
+    if m:
+        return "" if u.lower().startswith("file:") else m.group(1).lower()
+    m = re.match(r"^(?:[^@/\\:]+@)?([^/\\:]+):(?![\\/])", u)
+    if m and not re.match(r"^[a-z]:[\\/]", u, re.I):   # not a drive letter (C:\...)
+        h = m.group(1).lower()
+        return _ssh_alias_hostname(h) or h
+    return ""
+
+
+def _git_exe() -> str:
+    """git.exe from an ABSOLUTE folder on PATH (never the working directory, never a .cmd/.bat wrapper), else the
+    standard Git for Windows location; '' if none (independent review 2026-12-08, A12)."""
+    for d in str(os.environ.get("PATH") or "").split(os.pathsep):
+        d = d.strip().strip('"')
+        if not d or not os.path.isabs(d):
+            continue
+        p = Path(d) / ("git.exe" if os.name == "nt" else "git")
+        if p.is_file():
+            return str(p)
+    for p in (Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "cmd" / "git.exe",):
+        if p.is_file():
+            return str(p)
+    return "" if os.name == "nt" else (shutil.which("git") or "")
+
+
 def _git(args: list[str], cwd: Path, timeout: float = GIT_TIMEOUT) -> tuple[int, str, str]:
-    git = shutil.which("git")
+    git = _git_exe()
     if not git:
         return 127, "", "git was not found on this computer"
     env = dict(os.environ)
@@ -162,6 +217,12 @@ def describe(settings) -> dict:
     if repo_slug(origin) != repo_slug(repo):
         return no(f"The clone's origin ({repo_slug(origin) or out['origin']}) is not the configured repository "
                   f"({repo}). Updates come only from update.repository.")
+    want_host, got_host = host(settings), origin_host(origin)
+    if want_host != "*" and got_host != want_host:
+        # independent review 2026-12-08 (A7): the same owner/name on another host, a local or a UNC path is not the
+        # configured repository
+        return no(f"The clone's origin is on {got_host or 'a local or network path'}, not on {want_host} "
+                  "(update.host). Updates come only from update.repository on update.host.")
     if elevated():
         return no("The gateway runs elevated, and upgrade.ps1 refuses to run elevated (files created elevated break "
                   "Goose Web). Run scripts\\upgrade.ps1 from a normal PowerShell instead.")
@@ -340,6 +401,18 @@ def start(settings, *, tag: str, commit: str, by: str, launch=None) -> dict:
         if rc:
             raise UpdateError(f"The release tag {tag} has no valid signature (update.require_signed_tags is on): "
                               + (_first_line(e) or f"git exit {rc}"))
+        # independent review 2026-12-08 (A3): the signature must be bound to what is installed - the signed tag
+        # object's own name is this tag, and it points at exactly the commit the check found (a remote that lies about
+        # the peeled commit, or a newer ref name on an old signed tag, is refused)
+        rc, body, _e = _git(["cat-file", "tag", f"refs/tags/{tag}"], d, timeout=30)
+        named = re.search(r"(?m)^tag (\S+)$", body or "") if rc == 0 else None
+        rc2, peeled, _e2 = _git(["rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"], d, timeout=30)
+        if not named or named.group(1) != tag:
+            raise UpdateError(f"The signed tag object is not named {tag} (it says "
+                              f"{named.group(1) if named else 'nothing'}); nothing was started.")
+        if rc2 or peeled.strip().lower() != commit:
+            raise UpdateError(f"The signed tag {tag} points at {peeled.strip()[:12] or '?'}, not at the commit the "
+                              f"check found ({commit[:12]}); nothing was started.")
     logs = Path(settings.system_dir) / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     log_path = logs / f"update-{time.strftime('%Y%m%d-%H%M%S')}.log"

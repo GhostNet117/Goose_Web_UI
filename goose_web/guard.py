@@ -1471,6 +1471,13 @@ class GuardService:
             d.message = ("Prompt Guard 2 could not check a tool result, and this guard is set to block whatever it "
                          "cannot check: the turn was stopped.")
             return d
+        if not complete and ctx.fail_closed:
+            # independent review 2026-12-08 (A2): the middle of a long result was not scored; a guard that fails closed
+            # treats it like a hit instead of only auditing it
+            return Decision(True, "result", TOO_LONG_ID, "prompt guard", best,
+                            f"The result of {str(tool or 'a tool')[:80]} is too long for the prompt guard to check "
+                            "completely, and this guard blocks what it cannot check: the turn was stopped.",
+                            classifier="not_inspected")
         return Decision(False, "result", score=best, classifier=status if complete or status != "ok" else
                         "not_inspected")
 
