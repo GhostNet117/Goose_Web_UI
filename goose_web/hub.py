@@ -440,6 +440,10 @@ class SessionState:
     # The composer queue (spec 019): [{id, blocks, by, at, held?, steer?, note?}]. A tab sends the first item that is
     # not held when the run ends; returned steers come back held (the user decides). Persisted per profile.
     queue: list = field(default_factory=list)
+    # Spec 043: a tool result of this turn scored as a prompt injection (guard.Decision) - every tool call
+    # Goose asks about is refused until the user writes again - and the result checks still running.
+    tainted: Any = None
+    result_checks: set = field(default_factory=set)
 
     def running(self) -> bool:
         return self.prompts > 0 or bool(self.run_id) or self.status in ("working", "needs_you")
@@ -1063,6 +1067,10 @@ class Upstream:
                     pol.check_session_choice(client.policy, s0.load_result)
                 if self.hub.guard is not None and await self._guard_prompt(client, mid, params):
                     return
+                # spec 043: the user wrote again - a turn stopped by a tool result that scored as an injection is over
+                st0 = self.sessions.get(str(params.get("sessionId") or ""))
+                if st0 is not None:
+                    st0.tainted = None
             elif method == STEER:
                 self._check_steer_limits(params)   # SC-4
                 # a steer becomes a user message of the run: the same prompt guard applies (it was not checked < 1.15)
@@ -1332,7 +1340,16 @@ class Upstream:
         tool, ext = guardmod.tool_identity(tc, self.tool_meta.get(str(tc.get("toolCallId") or "")))
         g = self.hub.guard
         try:
-            d = g.burst_decision(ctx.username, "tool") or await g.check_tool(ctx, tool, ext, tc.get("rawInput"), sid=sid)
+            # Spec 043: a result of this turn may still be being scored - wait for it (bounded), then refuse every
+            # call while the turn is tainted by a result that scored as an injection
+            s_t = self.sessions.get(sid)
+            if s_t is not None and s_t.result_checks:
+                await asyncio.wait(list(s_t.result_checks), timeout=g.timeout * max(1, g.result_max_pieces) + 1.0)
+            if s_t is not None and s_t.tainted is not None:
+                d = g.taint_decision(s_t.tainted)
+            else:
+                d = g.burst_decision(ctx.username, "tool") or await g.check_tool(ctx, tool, ext, tc.get("rawInput"),
+                                                                                  sid=sid)
         except Exception:
             # the rules fail closed inside check_tool; this is an unexpected bug: block rather than allow
             log.exception("prompt guard tool check")
@@ -1342,7 +1359,7 @@ class Upstream:
         answer = None
         if d.blocked:
             answer = "reject_once"
-            if d.rule != guardmod.BURST_ID:
+            if d.rule not in (guardmod.BURST_ID, guardmod.TAINT_ID):   # a tainted turn is not the user's doing
                 g.note_block(ctx.username)
         elif d.classifier == "not_inspected":
             # SA-4: too long for the classifier - never auto-allowed; the user decides on the card
@@ -1428,6 +1445,60 @@ class Upstream:
                 self.hub.on_guard_bypass(self.key, self.username)
             except Exception:
                 log.exception("guard bypass handler")
+
+    def _screen_result(self, s: SessionState, u: dict) -> None:
+        """Spec 043 (screening untrusted content before the agent may act on it): the result of a tool
+        call in a profile whose guard has "Check tool results" on is scored by Prompt Guard 2. Goose has already given
+        it to the model, so a hit cannot un-read it; what the guard can do is stop the model from acting on it: the
+        turn is cancelled, and every tool call Goose asks about until the user writes again is refused
+        (_guarded_permission waits for the checks still running). Administrators' Auto chats are unguarded."""
+        ctx = self.hub.guard_ctx(self.username)
+        if ctx is None or not ctx.check_results:
+            return
+        if ctx.kind == "admin" and guardmod.session_mode(s.load_result) == "auto":
+            return
+        text = guardmod.result_text(u)
+        if not text:
+            return
+        tid = str(u.get("toolCallId") or "")
+        tool, ext = guardmod.tool_identity(u, self.tool_meta.get(tid))
+        task = asyncio.create_task(self._guard_result(s, ctx, tool, ext, text))
+        s.result_checks.add(task)
+        task.add_done_callback(s.result_checks.discard)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    async def _guard_result(self, s: SessionState, ctx: Any, tool: str, ext: str, text: str) -> None:
+        g = self.hub.guard
+        mode = guardmod.session_mode(s.load_result)
+        try:
+            d = await g.check_result(ctx, tool, text, sid=s.sid)
+        except Exception:
+            log.exception("prompt guard: checking a tool result")
+            return
+        if not d.blocked:
+            if d.classifier == "not_inspected":
+                self.hub.audit_guard(self, s.sid, ctx, d, tool=tool, ext=ext, mode=mode, action="guard.not_inspected")
+            return
+        first = s.tainted is None
+        s.tainted = d
+        self.hub.audit_guard(self, s.sid, ctx, d, tool=tool, ext=ext, mode=mode)
+        if not first:
+            return
+        log.warning("prompt guard: a result of %s in %s/%s scored as a prompt injection; the turn is stopped", tool,
+                    self.key, s.sid)
+        note = {"jsonrpc": "2.0", "method": "_gw/notice", "params": {
+            "level": "warning", "sessionId": s.sid, "kind": "guard",
+            "message": f"The prompt guard stopped this turn: {d.message} The agent's next tool calls are refused "
+                       "until you send a new message - check that result before you continue."}}
+        for c in list(self.clients):
+            if s.sid in c.watch:
+                c.send(note)
+        s.cancel_requested = True
+        try:
+            await self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": s.sid}})
+        except Exception:
+            pass
 
     def _register_ask(self, msg: dict, raw: str, guarded: bool = False) -> None:
         method = msg.get("method")
@@ -2000,6 +2071,8 @@ class Upstream:
             if not replaying and u0.get("sessionUpdate") in ("tool_call", "tool_call_update") \
                     and u0.get("status") in ("in_progress", "completed") and self.hub.guard_active():
                 self._check_bypass(s, u0)
+                if u0.get("sessionUpdate") == "tool_call_update" and u0.get("status") == "completed":
+                    self._screen_result(s, u0)   # spec 043: only for guards with "Check tool results" on
             if s.loaded or replaying:
                 self._buffer(s, raw, msg)
             if replaying:   # Goose's history goes only to the tabs waiting for this load

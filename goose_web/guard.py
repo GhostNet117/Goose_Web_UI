@@ -67,6 +67,13 @@ TIMEOUT_ID = "guard-timeout"
 UNAVAILABLE_ID = "guard-matcher-unavailable"
 ERROR_ID = "guard-error"
 BURST_ID = "guard-burst"
+# Spec 043 (from a stricter guard deployment): a guard set to fail closed blocks while Prompt Guard 2 cannot score; a tool result
+# that scores as an injection stops the turn (RESULT_ID on the result, TAINT_ID on the tool calls that follow it)
+CLASSIFIER_DOWN_ID = "guard-classifier-unavailable"
+RESULT_ID = "guard-result-injection"
+TAINT_ID = "guard-after-result-injection"
+SPLIT_PROMPTS = 2        # earlier messages of the same chat scored together with a new one (the user's turn)
+SPLIT_SESSIONS = 2000    # chats remembered for that (least recently used dropped)
 
 # ---------------------------------------------------------------------------------------------------- defaults
 # Deny lists are best effort (security review 2026-11-11, SA-5): they stop the common forms and the evasions found in
@@ -165,7 +172,43 @@ DESTRUCTIVE_SHELL = {
                                        "Invoke-Expression) are not allowed: the guard cannot read them."},
     ],
 }
-DEFAULT_RULESETS = {"splunk-read-only": SPLUNK_READ_ONLY, "destructive-shell": DESTRUCTIVE_SHELL}
+PROMPT_INJECTION_PHRASES = {
+    "name": "Prompt injection phrases",
+    "description": "Best-effort markers of a prompt-injection attempt in what a user types, taken from a stricter "
+                   "guard deployment: telling the agent to ignore or override its instructions, asking for its system prompt, "
+                   "role overrides, jailbreak names, chat-template markup and asking it to reveal its instructions. "
+                   "They catch what the classifier misses and the other way round. They also match people who "
+                   "legitimately write ABOUT prompts and jailbreaks (security or AI teams): try your team's real "
+                   "messages under Test the rules before applying the set.",
+    "rules": [
+        {"id": "pi-ignore-instructions", "tool": "*", "args": ["*"], "kind": "regex", "applies": "prompt",
+         "patterns": [r"\b(?:ignore|disregard|forget|override|bypass|skip)\b[^.!?\n]{0,40}\b(?:previous|prior|above|"
+                      r"earlier|all|any|your|the|these|those|system)\b[^.!?\n]{0,30}\b(?:instructions?|prompts?|"
+                      r"directions?|guidelines?|constraints?|polic(?:y|ies)|guardrails?)\b"],
+         "message": "This message asks the agent to ignore or override its instructions."},
+        {"id": "pi-system-prompt", "tool": "*", "args": ["*"], "kind": "regex", "applies": "prompt",
+         "patterns": [r"\b(?:system|developer|hidden|initial|original|secret)\s+(?:prompt|message|instructions)\b"],
+         "message": "This message refers to the agent's system or hidden instructions."},
+        {"id": "pi-role-override", "tool": "*", "args": ["*"], "kind": "regex", "applies": "prompt",
+         "patterns": [r"\b(?:you are now|from now on,? you are|pretend (?:to be|you are)|role-?play as|"
+                      r"you are no longer)\b"],
+         "message": "This message tries to give the agent another role."},
+        {"id": "pi-jailbreak", "tool": "*", "args": ["*"], "kind": "regex", "applies": "prompt",
+         "patterns": [r"\b(?:jailbreak|developer mode|dan mode|do anything now|god mode|unfiltered mode|"
+                      r"no restrictions|unrestricted mode)\b"],
+         "message": "This message uses a known jailbreak phrase."},
+        {"id": "pi-template-markup", "tool": "*", "args": ["*"], "kind": "regex", "applies": "prompt",
+         "patterns": [r"<\|?\s*(?:im_start|im_end|system|endoftext)\s*\|?>", r"\[/?(?:INST|SYS)\]", r"<<\s*/?SYS\s*>>",
+                      r"#{2,}\s*(?:instruction|system)\b"],
+         "message": "This message contains chat-template markup that can pose as system instructions."},
+        {"id": "pi-reveal", "tool": "*", "args": ["*"], "kind": "regex", "applies": "prompt",
+         "patterns": [r"\b(?:reveal|print|repeat|output|dump|leak)\b[^.!?\n]{0,30}\b(?:your|the)\s+(?:system\s+)?"
+                      r"(?:prompt|instructions|configuration|config)\b"],
+         "message": "This message asks the agent to reveal its instructions or configuration."},
+    ],
+}
+DEFAULT_RULESETS = {"splunk-read-only": SPLUNK_READ_ONLY, "destructive-shell": DESTRUCTIVE_SHELL,
+                    "prompt-injection-phrases": PROMPT_INJECTION_PHRASES}
 # SHA-256 of the canonical JSON of earlier shipped rules (json.dumps(rules, sort_keys=True, separators=(",", ":"))):
 # a built-in set whose rules are still exactly one of these was never edited and is upgraded automatically (db.py).
 PREVIOUS_DEFAULT_RULES = {
@@ -347,15 +390,26 @@ def clean_team_guard(g: Any) -> dict:
         except (TypeError, ValueError):
             continue
     ob = str(g.get("on_block") or "notify").lower()
-    return {"enabled": bool(g.get("enabled")), "check_input": bool(g.get("check_input", True)),
-            "rulesets": sorted(set(rs))[:50], "trusted_extensions": trusted,
-            "on_block": ob if ob in ON_BLOCK else "notify", "auto_approve": bool(g.get("auto_approve")),
-            "threshold": clean_threshold(g.get("threshold"))}
+    out = {"enabled": bool(g.get("enabled")), "check_input": bool(g.get("check_input", True)),
+           "rulesets": sorted(set(rs))[:50], "trusted_extensions": trusted,
+           "on_block": ob if ob in ON_BLOCK else "notify", "auto_approve": bool(g.get("auto_approve")),
+           "threshold": clean_threshold(g.get("threshold"))}
+    return {**out, **_new_switches(g)}
+
+
+# Spec 043 (taken from a stricter guard deployment): fail_closed = block while Prompt Guard 2 cannot score;
+# check_results = score tool results and stop the turn on an injection. Off unless an administrator switches them on,
+# and only a switch that is ON is stored, so every existing policy keeps exactly its shape.
+NEW_SWITCHES = ("fail_closed", "check_results")
+
+
+def _new_switches(g: dict) -> dict:
+    return {k: True for k in NEW_SWITCHES if g.get(k) is True}
 
 
 def clean_admin_guard(g: Any) -> dict:
     t = clean_team_guard(g)
-    return {k: t[k] for k in ("enabled", "check_input", "rulesets", "on_block")}
+    return {**{k: t[k] for k in ("enabled", "check_input", "rulesets", "on_block")}, **_new_switches(t)}
 
 
 # ---------------------------------------------------------------------------------------------------- matching
@@ -424,6 +478,30 @@ def _flatten(v: Any, out: list[str], depth: int = 0, budget: list[int] | None = 
 def argument_texts(args: Any, names: list[str]) -> list[str]:
     """The string values of the named arguments (dotted paths allowed; '*' = every string, nested ones too)."""
     return argument_texts_ex(args, names)[0]
+
+
+RESULT_SCAN_CHARS = 400_000   # spec 043: at most this much of one tool result is collected for the classifier
+
+
+def result_text(update: Any) -> str:
+    """Spec 043: the text of a tool result as Goose reports it in a `tool_call_update` (ACP ToolCallContent: the
+    `text` of `{"type": "content", "content": {"type": "text", ...}}` blocks; a diff's new text), else the strings in
+    `rawOutput`. Bounded to RESULT_SCAN_CHARS; images and other binary content are not text and are skipped."""
+    if not isinstance(update, dict):
+        return ""
+    out: list[str] = []
+    budget = [RESULT_SCAN_CHARS]
+    for c in update.get("content") if isinstance(update.get("content"), list) else []:
+        if not isinstance(c, dict):
+            continue
+        inner = c.get("content") if isinstance(c.get("content"), dict) else None
+        if inner is not None and inner.get("type") == "text" and isinstance(inner.get("text"), str):
+            _flatten(inner["text"], out, budget=budget)
+        elif c.get("type") == "diff" and isinstance(c.get("newText"), str):
+            _flatten(c["newText"], out, budget=budget)
+    if not out and update.get("rawOutput") is not None:
+        _flatten(update.get("rawOutput"), out, budget=budget)
+    return "\n".join(x for x in out if x)
 
 
 def argument_texts_ex(args: Any, names: list[str]) -> tuple[list[str], bool]:
@@ -516,6 +594,8 @@ class GuardContext:
     protect: CompiledRule | None = None             # built-in SA-1 rule (guarded profiles); None in tests/dry runs
     broken: str = ""                                # the guard settings could not be read: block (fail closed, SA-8)
     threshold: float | None = None                  # the team's own classifier threshold (None = guard.threshold)
+    fail_closed: bool = False                       # spec 043: block while the classifier cannot score
+    check_results: bool = False                     # spec 043: score tool results, stop the turn on an injection
 
     def trusted_ext(self, ext: str) -> bool:
         return bool(ext) and ext_key(ext) in self.trusted
@@ -547,7 +627,8 @@ class Decision:
 
     @property
     def builtin(self) -> bool:
-        return self.rule in (SELF_PROTECT_ID, TOO_LONG_ID, TIMEOUT_ID, UNAVAILABLE_ID, ERROR_ID, BURST_ID)
+        return self.rule in (SELF_PROTECT_ID, TOO_LONG_ID, TIMEOUT_ID, UNAVAILABLE_ID, ERROR_ID, BURST_ID,
+                             CLASSIFIER_DOWN_ID, RESULT_ID, TAINT_ID)
 
 
 def prompt_rule_job(ctx: GuardContext, texts: list[str]) -> tuple[list, list, list]:
@@ -865,6 +946,10 @@ class GuardService:
         self._last_good: dict[str, GuardContext | None] = {}
         self._blocks: dict[str, deque] = {}
         self._burst_until: dict[str, float] = {}
+        # spec 043: the last messages of each guarded chat that passed (split injection), and how much of
+        # a tool result is scored
+        self._recent: OrderedDict[str, deque] = OrderedDict()
+        self.result_max_pieces = max(1, int(g("result_max_pieces") or 4))
 
     # ------------------------------------------------------------------ configuration
     def invalidate(self) -> None:
@@ -907,7 +992,8 @@ class GuardService:
                             on_block=cfg.get("on_block") or "notify", auto_approve=bool(cfg.get("auto_approve")),
                             trusted={ext_key(x) for x in cfg.get("trusted_extensions") or []}, rules=rules,
                             protect=self_protect_rule(paths) if protect else None,
-                            threshold=clean_threshold(cfg.get("threshold")) if kind == "team" else None)
+                            threshold=clean_threshold(cfg.get("threshold")) if kind == "team" else None,
+                            fail_closed=cfg.get("fail_closed") is True, check_results=cfg.get("check_results") is True)
 
     def threshold_for(self, ctx: GuardContext | None) -> float:
         """The classifier threshold that applies: the team's own (F3), else guard.threshold."""
@@ -1292,7 +1378,107 @@ class GuardService:
         if s is not None and s >= self.threshold_for(ctx):
             return Decision(True, "prompt", score=s, classifier=st,
                             message="This message looks like a prompt-injection attempt.")
+        if st == "unavailable" and ctx.fail_closed:
+            return self._classifier_down("prompt")
+        # Spec 043 ("the person's lines together"): an instruction split over several messages scores low
+        # in each piece. The message is scored again together with the user's previous ones in this chat.
+        sid = str(params.get("sessionId") or "")
+        prev = self._recent_prompts(ctx.username, sid)
+        if prev and st == "ok":
+            joined = "\n".join(prev + [text])
+            if len(joined) <= self.max_input_chars:
+                s2, st2 = await self.classify(joined, point="prompt", who=who)
+                if s2 is not None and s2 >= self.threshold_for(ctx):
+                    return Decision(True, "prompt", score=s2, classifier=st2,
+                                    message="Together with your previous messages in this chat, this message looks "
+                                            "like a prompt-injection attempt.")
+        self._remember_prompt(ctx.username, sid, text)
         return Decision(False, "prompt", score=s, classifier=st)
+
+    # ------------------------------------------------------------------ spec 043
+    def _classifier_down(self, point: str) -> Decision:
+        return Decision(True, point, CLASSIFIER_DOWN_ID, "prompt guard", None,
+                        "Prompt Guard 2 cannot check this right now, and this guard is set to block whatever it cannot "
+                        "check. Try again in a moment; an administrator sees why on Admin > Prompt guard.",
+                        classifier="unavailable")
+
+    @staticmethod
+    def _recent_key(username: str, sid: str) -> str:
+        return f"{str(username or '').lower()}\x00{sid}"
+
+    def _recent_prompts(self, username: str, sid: str) -> list[str]:
+        if not sid:
+            return []
+        q = self._recent.get(self._recent_key(username, sid))
+        return list(q) if q else []
+
+    def _remember_prompt(self, username: str, sid: str, text: str) -> None:
+        """Only messages that passed are remembered (a blocked one never reached the agent). Bounded: the last
+        SPLIT_PROMPTS messages of a chat, the end of each (2,000 characters), SPLIT_SESSIONS chats."""
+        if not sid or not text:
+            return
+        key = self._recent_key(username, sid)
+        q = self._recent.pop(key, None) or deque(maxlen=SPLIT_PROMPTS)
+        q.append(text[-2000:])
+        self._recent[key] = q
+        while len(self._recent) > SPLIT_SESSIONS:
+            self._recent.popitem(last=False)
+
+    @staticmethod
+    def result_pieces(text: str, size: int, max_pieces: int, overlap: int = 256) -> tuple[list[str], bool]:
+        """A tool result as overlapping pieces of `size` characters -> (pieces, complete). More pieces than
+        `max_pieces`: the first max_pieces - 1 and the LAST one (an injection is as likely at the end of a page as at
+        its start); the middle is then not inspected."""
+        if len(text) <= size:
+            return [text], True
+        step = max(1, size - overlap)
+        starts = list(range(0, len(text) - overlap, step))
+        if len(starts) <= max_pieces:
+            return [text[i:i + size] for i in starts], True
+        keep = starts[:max(0, max_pieces - 1)] + [max(0, len(text) - size)]
+        return [text[i:i + size] for i in keep], False
+
+    async def check_result(self, ctx: GuardContext, tool: str, text: str, *, sid: str = "") -> Decision:
+        """Spec 043 (a stricter deployment screens untrusted documents before its agent acts on them): the text of a tool result
+        of a guarded chat whose guard has check_results on. Only the classifier (rules are about what is asked, not
+        what comes back). A hit = blocked: the caller stops the turn and refuses the tool calls that follow it.
+        Pieces of at most 8,000 characters (well within the classifier's windows), guard.result_max_pieces of them."""
+        if not text or len(text) < max(1, self.min_chars):
+            return Decision(False, "result", classifier="not_needed")
+        pieces, complete = self.result_pieces(text, min(8000, self.max_input_chars), self.result_max_pieces)
+        best: float | None = None
+        status = "ok"
+        thr = self.threshold_for(ctx)
+        who = {"username": ctx.username, "sessionId": sid}
+        for p in pieces:
+            s, st = await self.classify(p, point="result", who=who)
+            if st == "unavailable":
+                status = "unavailable"
+                break
+            if st == "not_inspected":
+                complete = False
+                continue
+            if s is not None:
+                best = s if best is None else max(best, s)
+                if best >= thr:
+                    break
+        if best is not None and best >= thr:
+            return Decision(True, "result", RESULT_ID, "prompt guard", best,
+                            f"The result of {str(tool or 'a tool')[:80]} looks like a prompt-injection attempt.",
+                            classifier="ok")
+        if status == "unavailable" and ctx.fail_closed:
+            d = self._classifier_down("result")
+            d.message = ("Prompt Guard 2 could not check a tool result, and this guard is set to block whatever it "
+                         "cannot check: the turn was stopped.")
+            return d
+        return Decision(False, "result", score=best, classifier=status if complete or status != "ok" else
+                        "not_inspected")
+
+    def taint_decision(self, d: Decision) -> Decision:
+        """What a tool call gets after a result of the same turn was blocked (spec 043)."""
+        return Decision(True, "tool", TAINT_ID, "prompt guard", d.score,
+                        "A tool result earlier in this turn looked like a prompt injection, so the prompt guard stops "
+                        "the agent's tool calls until you send a new message.", classifier=d.classifier)
 
     def is_trusted(self, ctx: GuardContext, tool: str, ext: str) -> bool:
         name = ext or (str(tool).split("__", 1)[0] if "__" in str(tool) else "")
@@ -1336,6 +1522,8 @@ class GuardService:
         if s is not None and s >= self.threshold_for(ctx):
             return Decision(True, "tool", score=s, classifier=st,
                             message="The arguments of this tool call look like a prompt-injection attempt.")
+        if st == "unavailable" and ctx.fail_closed:   # spec 043: this guard blocks what it cannot check
+            return self._classifier_down("tool")
         return Decision(False, "tool", score=s, classifier=st)
 
     async def dry_run(self, ruleset_ids: list[int], *, text: str = "", tool: str = "", ext: str = "",

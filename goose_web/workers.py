@@ -36,6 +36,9 @@ IS_WINDOWS = os.name == "nt"
 # Environment variables that would let the gateway's own configuration leak into an isolated profile.
 _ISOLATION_STRIP_PREFIXES = ("GOOSE_",)
 _ISOLATION_KEEP = {"GOOSE_DISABLE_KEYRING", "GOOSE_TELEMETRY_ENABLED"}
+# Spec 043: the only Goose security value a NATIVE worker (the administrator's own profile) gets from Goose Web in its
+# environment: Goose's master switch. Everything else of that profile stays as its own config.yaml says.
+NATIVE_SECURITY_ENV = {"SECURITY_PROMPT_ENABLED_OVERRIDE"}
 # The only variables a SANDBOXED worker gets from the gateway's environment (see WorkerManager._sandbox_env).
 # LOCALAPPDATA must be present (a path, not a secret): CreateProcess fails with error 203 for an AppContainer without
 # it. Windows then REPLACES it, TEMP and TMP for the process by the container's own folder,
@@ -564,8 +567,13 @@ class WorkerManager:
             # Spec 009: Goose loads only the gateway-written hints file (config/.goose-web-hints.md), never an
             # AGENTS.md / .goosehints in a working folder. The env var beats config.yaml and extra_env.
             env["CONTEXT_FILE_NAMES"] = json.dumps([ISOLATED_HINTS_FILENAME])
-            for k, v in (w.security_env or {}).items():   # spec 026: beats config.yaml, secrets.yaml and extra_env
-                env[str(k)] = str(v)
+        # spec 026: beats config.yaml, secrets.yaml and extra_env. Spec 043: the native worker too, but ONLY Goose's
+        # master switch (app.wire_security_hooks puts nothing else there): the administrator's own profile keeps its
+        # classifier settings and never gets a member's values
+        for k, v in (w.security_env or {}).items():
+            if w.native and str(k).upper() not in NATIVE_SECURITY_ENV:
+                continue
+            env[str(k)] = str(v)
         env["GOOSE_SERVER__SECRET_KEY"] = w.secret
         return env
 

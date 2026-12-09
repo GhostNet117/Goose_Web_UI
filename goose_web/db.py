@@ -397,13 +397,27 @@ class Database:
                     "INSERT INTO audit(ts, user_id, username, ip, action, target, detail, ok) VALUES(?,?,?,?,?,?,?,1)",
                     (time.time(), None, "", "", "guard.ruleset.upgrade", key,
                      json.dumps({"reason": "shipped default updated (security review 2026-11-11)"})))
-        if self._conn.execute("SELECT 1 FROM meta WHERE key='guard_seeded'").fetchone():
+        # Each shipped set is inserted ONCE: at the first start, or (1.29.0, spec 043) at the first start of the release
+        # that ships it. An administrator's delete is kept: a key seeded once is never seeded again (the list of keys
+        # is in meta 'guard_seeded_keys'; a database seeded before 1.29.0 had exactly the first two).
+        seeded = self._conn.execute("SELECT 1 FROM meta WHERE key='guard_seeded'").fetchone()
+        row = self._conn.execute("SELECT value FROM meta WHERE key='guard_seeded_keys'").fetchone()
+        try:
+            done = set(json.loads(row[0])) if row else ({"splunk-read-only", "destructive-shell"} if seeded else set())
+        except (ValueError, TypeError):
+            done = {"splunk-read-only", "destructive-shell"} if seeded else set()
+        new = [k for k in DEFAULT_RULESETS if k not in done]
+        if not new and seeded and row:
             return
         now = time.time()
-        for key, rs in DEFAULT_RULESETS.items():
+        for key in new:
+            rs = DEFAULT_RULESETS[key]
             self._conn.execute("INSERT OR IGNORE INTO guard_rulesets(name, description, rules, builtin, updated_at) "
                                "VALUES(?,?,?,?,?)", (rs["name"], rs["description"], json.dumps(rs["rules"]), key, now))
-        self._conn.execute("INSERT INTO meta(key, value) VALUES('guard_seeded', '1')")
+        if not seeded:
+            self._conn.execute("INSERT INTO meta(key, value) VALUES('guard_seeded', '1')")
+        self._conn.execute("INSERT INTO meta(key, value) VALUES('guard_seeded_keys', ?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(sorted(done | set(new))),))
 
     # -- helpers -----------------------------------------------------------------
     @staticmethod

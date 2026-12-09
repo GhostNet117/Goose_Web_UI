@@ -938,6 +938,35 @@ def cmd_guard(args, settings) -> int:
     return 0 if healthy else 1
 
 
+def cmd_update(args, settings) -> int:
+    """Spec 044: the newest release of update.repository (read only), or the last update started from the browser.
+    Exit 0 = nothing to do / done, 1 = a newer release is available or the last update failed, 2 = cannot check."""
+    from . import selfupdate as su
+    if args.action == "status":
+        st = su.status(settings)
+        print(f"last update from the browser: {st['state']}"
+              + (f" ({st.get('from')} -> {st.get('to')}, started by {st.get('by')})" if st["state"] != "idle" else ""))
+        for line in st.get("lines") or []:
+            print("  " + line)
+        return 1 if st["state"] == "failed" else 0
+    res = su.check(settings, force=True)
+    print(f"installed: {res['current']}  repository: {res['repository']}")
+    if not res["supported"]:
+        print(f"cannot update from the browser: {res['reason']}")
+        return 2
+    if not res["checked"]:
+        print(res["error"])
+        return 2
+    latest = res.get("latest")
+    if not latest:
+        print("no release tags (v<major>.<minor>.<patch>) in the repository yet")
+        return 0
+    print(f"newest release: {latest['version']} ({latest['tag']}, commit {latest['commit'][:12]})"
+          + (f"  notes: {latest['notes']}" if latest.get("notes") else ""))
+    print("a newer release is available" if res["available"] else "this is the newest release")
+    return 1 if res["available"] else 0
+
+
 def cmd_security(args, settings) -> int:
     """Spec 026: Goose's own prompt injection detection and adversary mode - status, on, off, rotate-tokens.
 
@@ -965,6 +994,24 @@ def cmd_security(args, settings) -> int:
                 cfg = goosesec.save(db, goosesec.clean(change, goosesec.load(db)))
                 db.audit("goosesec.update", detail={**goosesec.summary(cfg), "via": "cli"})
                 print(f"Goose security is {'ON' if args.action == 'on' else 'OFF'}.")
+                if args.action == "off":
+                    # spec 043: the switch Goose Web pinned in the Windows user environment goes at once (an uninstall
+                    # that follows must not leave it behind); only a value that is still exactly what Goose Web wrote
+                    store = goosesec.user_env_store(settings)
+                    whole = db.get_setting(goosesec.STATE_SETTING)
+                    nat = whole.get("native") if isinstance(whole, dict) and isinstance(whole.get("native"), dict) else {}
+                    pinned = nat.get("envPin") if isinstance(nat.get("envPin"), dict) else {}
+                    removed = []
+                    for name, value in pinned.items():
+                        if store is not None and store.get(name) == value:
+                            store.delete(name)
+                            removed.append(name)
+                            print(f"{name} removed from the Windows user environment.")
+                    if removed:
+                        nat["envPin"] = {k: v for k, v in pinned.items() if k not in removed}
+                        db.set_setting(goosesec.STATE_SETTING, {**whole, "native": nat})
+                        db.audit("goosesec.native", detail={"changed": [f"{n} removed from the user environment"
+                                                                        for n in removed], "via": "cli"})
             print("It takes effect when the gateway starts (members: at their next worker start), or at once with "
                   "Admin > Prompt guard > Apply now.")
         finally:
@@ -977,6 +1024,17 @@ def cmd_security(args, settings) -> int:
     print(f"  classifier (Prompt Guard 2): {'on' if cfg['classifier'] else 'off'}")
     port = goosesec.classifier_port(settings)
     print("  classification endpoint: " + (goosesec.classifier_url(port) if port else "off (guard.classifier_port: 0)"))
+    # spec 043
+    cur = None
+    if os.name == "nt":
+        try:
+            cur = goosesec.UserEnv().get(goosesec.OVERRIDE)   # read only
+        except Exception:
+            cur = None
+    print(f"  pinned in the environment: {'on' if cfg.get('pinEnvironment', True) else 'off'}  (user environment "
+          f"{goosesec.OVERRIDE}: {cur if cur is not None else 'not set'})")
+    print("  Code Mode: " + ("switched off in every profile while detection is on" if goosesec.code_mode_blocked(cfg)
+                             else "left as it is in every profile (its inner tool calls are NOT checked by Goose)"))
     print(f"adversary mode: members {'on' if adv['members'] else 'off'}, native profile "
           f"{'on' if adv['native'] else 'off'}")
     print(f"  reviewed tools: {', '.join(adv['tools'])}")
@@ -990,6 +1048,16 @@ def cmd_security(args, settings) -> int:
               f"{state.get('goose') or '?'}; adversary.md: {state.get('adversary') or 'off'})")
         if state.get("error"):
             print(f"  error: {str(state['error'])[:300]}")
+        pinned = state.get("envPin") if isinstance(state.get("envPin"), dict) else {}
+        if pinned or state.get("envForeign"):
+            print(f"  user environment: pinned by Goose Web: {', '.join(pinned) or 'nothing'}"
+                  + (f"; set by someone else and kept: {', '.join(state['envForeign'])}" if state.get("envForeign")
+                     else ""))
+        if isinstance(state.get("codeMode"), dict) and state["codeMode"].get("off"):
+            print("  Code Mode: switched off by Goose Web")
+    if not cfg["adversary"]["native"] and cfg["enabled"]:
+        print("note: scheduled recipes and other unattended runs in Auto mode only LOG a detection finding and run the "
+              "command; adversary review for the native profile turns it into a block (Admin > Prompt guard)")
     else:
         print("native profile: not applied yet (done when the gateway starts)")
     return 0
@@ -1604,6 +1672,10 @@ def _main(argv: list[str] | None = None) -> int:
     sec = sub.add_parser("security", help="Goose's own prompt injection detection and adversary mode for every "
                                           "profile: status, on, off (also turns adversary mode off), rotate-tokens")
     sec.add_argument("action", choices=["status", "on", "off", "rotate-tokens"])
+    upd = sub.add_parser("update", help="updates from the configured repository (spec 044): check = the newest release "
+                                        "and whether it is newer; status = the last update started from the browser. "
+                                        "To update, use Admin > Settings > Updates or scripts\\upgrade.ps1")
+    upd.add_argument("action", choices=["check", "status"])
     sub.add_parser("check", help="diagnostics")
     sub.add_parser("version")
     args = p.parse_args(argv)
@@ -1617,7 +1689,8 @@ def _main(argv: list[str] | None = None) -> int:
         args.host, args.port = None, None
     return {"serve": cmd_serve, "init": cmd_init, "user": cmd_user, "ip": cmd_ip, "check": cmd_check,
             "native-root": cmd_native_root, "native-hints": cmd_native_hints, "sandbox": cmd_sandbox, "tls": cmd_tls,
-            "guard": cmd_guard, "gateway": cmd_gateway, "security": cmd_security}[cmd](args, settings)
+            "guard": cmd_guard, "gateway": cmd_gateway, "security": cmd_security,
+            "update": cmd_update}[cmd](args, settings)
 
 
 if __name__ == "__main__":

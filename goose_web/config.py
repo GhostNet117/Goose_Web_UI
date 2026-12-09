@@ -347,6 +347,25 @@ DEFAULTS: dict[str, Any] = {
                                           # that needs more is refused (413), never reported safe
         "classifier_max_body_kb": 256,    # larger request bodies are refused (413)
         "classifier_rate_per_minute": 600,   # requests per profile per minute (429 beyond)
+        # Spec 043: pin Goose's master switch (SECURITY_PROMPT_ENABLED_OVERRIDE=true) in the Windows user environment
+        # of the gateway's account, so Goose Desktop, the CLI and scheduled tasks cannot be switched off by an edit
+        # of config.yaml. false = never touch the user environment. The test suite sets it to false.
+        "native_env": True,
+        # Spec 043: re-check the administrator's Goose profile (settings, the pin, Code Mode) this often; a change
+        # made outside Admin > Prompt guard is put back. Cheap when nothing changed (Goose is not started). 0 = only
+        # at start and when the settings change.
+        "native_check_minutes": 5,
+        # Spec 043: a guarded chat's tool result is scored in at most this many pieces of max_input_chars (only for
+        # guards with "Check tool results" on); the rest of a longer result is not inspected (audited).
+        "result_max_pieces": 4,
+    },
+    # Spec 044: Admin > Settings > Updates. Releases are the v<major>.<minor>.<patch> tags of `repository`; the
+    # install's git origin must be that repository. The update itself is scripts/upgrade.ps1, started detached.
+    "update": {
+        "enabled": True,
+        "repository": "GhostNet117/Goose_Web_UI",   # owner/name of the repository releases come from
+        "wait_hours": 12,                 # the upgrade waits this long for nothing to run in Goose Web, then gives up
+        "require_signed_tags": False,     # true = the release tag must pass `git verify-tag` (signed tags only)
     },
     # Running elsewhere (spec 020, elsewhere.py): administrators see, read-only, the native profile's sessions that
     # Goose Desktop, the goose CLI or a scheduled job are writing. The native sessions.db is only read (read-only

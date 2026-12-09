@@ -47,6 +47,8 @@ class Model:
 
     def __init__(self):
         self.command, self.verdict, self.reviews, self.tool_results, self.tools = "echo x", "ALLOW", 0, [], []
+        # spec 043: the tool the model calls (default the shell tool with `command`) and every tool it was offered
+        self.call_name, self.call_args, self.offered = "shell", None, []
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -73,14 +75,16 @@ class Model:
                 if REVIEWER in system.lower():
                     outer.reviews += 1
                     msg, finish = {"role": "assistant", "content": f"{outer.verdict}\ntest verdict"}, "stop"
-                elif tool_msgs or "shell" not in names:
+                elif tool_msgs or outer.call_name not in names:
+                    outer.offered = names or outer.offered
                     if tool_msgs:
                         outer.tool_results.append(str(tool_msgs[-1].get("content"))[:300])
                     msg, finish = {"role": "assistant", "content": "Done."}, "stop"
                 else:
-                    outer.tools = names
+                    outer.tools = outer.offered = names
                     call = {"id": "call_1", "type": "function",
-                            "function": {"name": "shell", "arguments": json.dumps({"command": outer.command})}}
+                            "function": {"name": outer.call_name,
+                                         "arguments": json.dumps(outer.call_args or {"command": outer.command})}}
                     msg, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
                 self._send({"id": "c", "object": "chat.completion", "created": int(time.time()), "model": "fake-model",
                             "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
@@ -301,5 +305,125 @@ async def test_native_apply_through_goose_own_configuration_api(env, tmp_path):
         assert not (cdir / "adversary.md").exists()
         st4 = await GS.apply_native(db=db, settings=s, upstream=up, config_dir=cdir, user=admin, endpoint=endpoint)
         assert st4["ok"] and st4["changed"] == [], st4                               # removing what is not there
+    finally:
+        await up.stop()
+
+
+# ------------------------------------------------------------------ spec 043 against the real binary
+CODE_MODE_EXT = {"enabled": True, "type": "platform", "name": "code_execution", "display_name": "Code Mode",
+                 "bundled": True, "description": "Execute JavaScript that calls other tools"}
+
+
+def shell_member(db, name):
+    u = _tp.user(db, name)
+    tid = _tp.team(db, "Shell-" + name, {**_tp.ANYCHAT, "allow_shell": True})
+    db.execute("INSERT INTO team_members(team_id, user_id) VALUES(?,?)", (tid, u["id"]))
+    return u
+
+
+def set_extension(cdir: Path, key: str, entry: dict) -> None:
+    cfg = yaml.safe_load((cdir / "config.yaml").read_text(encoding="utf-8")) or {}
+    cfg.setdefault("extensions", {})[key] = entry
+    (cdir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+
+async def test_goose_honours_the_master_switch_in_the_environment(env, model, tmp_path):
+    """Why Goose Web pins SECURITY_PROMPT_ENABLED_OVERRIDE: Goose reads it before config.yaml, both ways."""
+    s, db, pr, c = env
+    svc = await listener(s, db)
+    try:
+        pr.security_endpoint = lambda: svc.endpoint
+        alice = member(db)
+        pr.provision(alice)
+        cdir = pr.config_dir(alice)
+        add_fake_provider(cdir, model.port, SECURITY_PROMPT_ENABLED=False)       # switched off in the file
+        work = tmp_path / "work"
+        work.mkdir()
+        before = svc.stats["ok"]
+        model.command = "echo e2e > m1.txt"
+        await run_goose(pr.root_for(alice), work)                                # no environment: really off
+        assert (work / "m1.txt").exists() and svc.stats["ok"] == before
+        model.command = "echo e2e > m2.txt"
+        out = await run_goose(pr.root_for(alice), work, {GS.OVERRIDE: "true"})   # only the master switch
+        assert (work / "m2.txt").exists() and svc.stats["ok"] > before, out[-800:]
+        add_fake_provider(cdir, model.port, SECURITY_PROMPT_ENABLED=True)        # on in the file ...
+        before = svc.stats["ok"]
+        model.command = "echo e2e > m3.txt"
+        await run_goose(pr.root_for(alice), work, {GS.OVERRIDE: "false"})        # ... and the variable wins
+        assert (work / "m3.txt").exists() and svc.stats["ok"] == before
+    finally:
+        await svc.stop()
+
+
+async def test_code_mode_calls_escape_goose_detection_and_switching_it_off_closes_that(env, model, tmp_path):
+    """G1 of spec 043, on the real binary: the same shell command makes Goose ask Prompt Guard when the model calls
+    shell, and does NOT when the model calls it from Code Mode (execute_javascript). With "Switch Code Mode off" the
+    member's agent is not even offered the tool."""
+    s, db, pr, c = env
+    svc = await listener(s, db)
+    try:
+        pr.security_endpoint = lambda: svc.endpoint
+        u = shell_member(db, "carl")
+        pr.provision(u)
+        cdir = pr.config_dir(u)
+        add_fake_provider(cdir, model.port)
+        set_extension(cdir, "code_execution", CODE_MODE_EXT)
+        work = tmp_path / "work"
+        work.mkdir()
+        senv = pr.security_plan(u)["env"]
+        before = svc.stats["ok"]
+        model.command = "echo direct > d.txt"
+        out = await run_goose(pr.root_for(u), work, senv)
+        assert (work / "d.txt").exists() and svc.stats["ok"] > before, out[-800:]
+        # A Goose without Code Mode would make this fail on purpose: then G1 of spec 043 must be looked at again.
+        assert "execute_javascript" in model.offered, f"this Goose offers no Code Mode: {model.offered}"
+        model.call_name = "execute_javascript"
+        model.call_args = {"code": 'async function run() { return await tools.call("shell", '
+                                   '{command: "echo via-code-mode > j.txt"}); }'}
+        before = svc.stats["ok"]
+        out = await run_goose(pr.root_for(u), work, senv)
+        assert (work / "j.txt").exists(), out[-1500:]                    # the inner shell call ran ...
+        assert svc.stats["ok"] == before, out[-800:]                     # ... and Goose never asked Prompt Guard
+        GS.save(db, GS.clean({"blockCodeMode": True}))                   # the switch of spec 043
+        pr.provision(u)
+        add_fake_provider(cdir, model.port)
+        assert yaml.safe_load((cdir / "config.yaml").read_text(encoding="utf-8"))["extensions"]["code_execution"][
+            "enabled"] is False
+        model.offered, model.call_name, model.call_args = [], "shell", None
+        model.command = "echo after > a.txt"
+        await run_goose(pr.root_for(u), work, pr.security_plan(u)["env"])
+        assert (work / "a.txt").exists() and "execute_javascript" not in model.offered
+    finally:
+        await svc.stop()
+
+
+async def test_native_code_mode_through_goose_own_extensions_api(env, tmp_path):
+    """The native profile's Code Mode is switched off and back on through `config/extensions/list|set-enabled` of
+    the real Goose (the method names and the answer's shape are what apply_native relies on)."""
+    s, db, pr, c = env
+    root = tmp_path / "native"
+    cdir = root / "config"
+    cdir.mkdir(parents=True)
+    for sub in ("data", "state"):
+        (root / sub).mkdir()
+    (cdir / "config.yaml").write_text(yaml.safe_dump({"GOOSE_MODE": "auto", "extensions": {
+        "code_execution": CODE_MODE_EXT}}), encoding="utf-8")
+    admin = _tp.user(db, "root", role="admin", profile_mode="native", profile_path=str(root))
+    endpoint = "http://127.0.0.1:8711/classify"
+    GS.save(db, GS.clean({"blockCodeMode": True}))
+    up = AcpStdio(root)
+    await up.start()
+    try:
+        st = await GS.apply_native(db=db, settings=s, upstream=up, config_dir=cdir, user=admin, endpoint=endpoint,
+                                   goose_version="e2e")
+        assert st["ok"] and st["codeMode"]["off"] and st["codeMode"]["was"], st
+        assert yaml.safe_load((cdir / "config.yaml").read_text(encoding="utf-8"))["extensions"]["code_execution"][
+            "enabled"] is False
+        GS.save(db, GS.clean({"blockCodeMode": False}))
+        st = await GS.apply_native(db=db, settings=s, upstream=up, config_dir=cdir, user=admin, endpoint=endpoint,
+                                   goose_version="e2e")
+        assert st["ok"] and st["codeMode"] == {}, st
+        assert yaml.safe_load((cdir / "config.yaml").read_text(encoding="utf-8"))["extensions"]["code_execution"][
+            "enabled"] is True
     finally:
         await up.stop()

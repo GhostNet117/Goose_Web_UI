@@ -179,7 +179,9 @@ def test_provision_resets_mode_and_always_allow(env):
 
 
 # ------------------------------------------------------------------ database
-def test_rulesets_seeded_once_and_schema(tmp_path):
+def test_rulesets_seeded_once_and_schema(tmp_path, monkeypatch):
+    # the seeding rules with the two sets shipped since 1.14 (1.29.0's third set: test_guard_strict.py)
+    monkeypatch.setattr(G, "DEFAULT_RULESETS", {k: G.DEFAULT_RULESETS[k] for k in ("splunk-read-only", "destructive-shell")})
     db = Database(tmp_path / "a.db")
     names = sorted(r["name"] for r in db.query("SELECT name FROM guard_rulesets"))
     assert names == ["Destructive shell", "Splunk read-only"]
@@ -193,7 +195,8 @@ def test_rulesets_seeded_once_and_schema(tmp_path):
     db.close()
 
 
-def test_migration_from_a_113_database_keeps_teams_off(tmp_path):
+def test_migration_from_a_113_database_keeps_teams_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "DEFAULT_RULESETS", {k: G.DEFAULT_RULESETS[k] for k in ("splunk-read-only", "destructive-shell")})
     p = tmp_path / "old.db"
     con = sqlite3.connect(p)
     con.executescript("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);"
@@ -489,11 +492,14 @@ def test_download_uses_the_proxy_environment(monkeypatch, tmp_path):
 
 
 # ------------------------------------------------------------------ API
-def test_api_rulesets_admin_guard_team_guard_and_me(env, tmp_path):
+def test_api_rulesets_admin_guard_team_guard_and_me(env, tmp_path, monkeypatch):
     s, db, pr, c = env
     c.guard = G.GuardService(s, db)
     admin = user(db, "root", role="admin")
     tid = team(db, "Ops", ANYCHAT)
+    # the two sets shipped since 1.14; 1.29.0's third set has its own tests (test_guard_strict.py)
+    monkeypatch.setattr(G, "DEFAULT_RULESETS", {k: G.DEFAULT_RULESETS[k] for k in ("splunk-read-only", "destructive-shell")})
+    db.execute("DELETE FROM guard_rulesets WHERE builtin='prompt-injection-phrases'")
     with client_for(c) as tc:
         h = sign_in(tc, c, admin)
         g = tc.get("/api/admin/guard").json()

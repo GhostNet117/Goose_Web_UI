@@ -20,6 +20,18 @@ What Goose really does with these settings (read in the source of 1.57.0 and 1.5
     in a headless `goose run` in Auto mode, which allows the call and only logs it;
   - adversary mode is on when adversary.md exists; a BLOCK cannot be overridden and also stops headless runs; every
     reviewed call costs one more model call. It is therefore OFF until an administrator turns it on.
+
+Spec 043 (read in the source of 1.61.1 and 1.62.0, whose security modules are identical):
+  - SECURITY_PROMPT_ENABLED_OVERRIDE ("true" / "false" exactly) in the environment wins over every other setting, and
+    any SECURITY_* environment variable wins over config.yaml. Goose Web therefore pins the switch in the environment
+    too: members' and the administrator's Goose Web workers get it in their environment, and the administrator's
+    Windows user environment gets it (pin_env), so Goose Desktop, the CLI and scheduled tasks started afterwards
+    cannot be switched off by editing config.yaml. Ownership as for the configuration keys (D6).
+  - Goose's Code Mode (the code_execution extension, tool execute_javascript) calls other tools - shell included -
+    from JavaScript, and NONE of Goose's inspectors sees those inner calls. "blockCodeMode" turns the extension off in
+    every profile while detection is on (the administrator's through Goose's own extensions API).
+  - The administrator's profile is re-checked every guard.native_check_minutes (app.py), not only at start.
+  - coverage() says, row by row, what Goose really enforces on this computer and what it does not.
 """
 from __future__ import annotations
 
@@ -29,6 +41,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -48,6 +61,11 @@ ENABLED, THRESHOLD = "SECURITY_PROMPT_ENABLED", "SECURITY_PROMPT_THRESHOLD"
 CLS_ENABLED, CLS_ENDPOINT = "SECURITY_PROMPT_CLASSIFIER_ENABLED", "SECURITY_PROMPT_CLASSIFIER_ENDPOINT"
 CLS_TOKEN = "SECURITY_PROMPT_CLASSIFIER_TOKEN"   # a secret (Goose reads it with get_secret)
 CONFIG_KEYS = (ENABLED, THRESHOLD, CLS_ENABLED, CLS_ENDPOINT)
+# Spec 043: Goose 1.61+ reads this environment variable before anything else ("true" / "false", exactly).
+OVERRIDE = "SECURITY_PROMPT_ENABLED_OVERRIDE"
+# Spec 043: Goose's Code Mode. Its inner tool calls are seen by none of Goose's inspectors.
+CODE_MODE_EXT = "code_execution"
+CODE_MODE_TOOL = "execute_javascript"
 # Goose configuration keys only administrators may change (policy.check). The whole family, so the undocumented
 # SECURITY_COMMAND_CLASSIFIER_* and the *_OVERRIDE switches are covered too.
 MANAGED_KEY_PREFIX = "SECURITY_"
@@ -63,6 +81,12 @@ DEFAULTS: dict[str, Any] = {
     "threshold": 0.8,       # Goose's default; lower = stricter
     "classifier": True,     # Prompt Guard 2 through the gateway's classification endpoint
     "adversary": {"members": False, "native": False, "tools": list(DEFAULT_TOOLS), "rules": ""},
+    # Spec 043: pin the switch in the environment (workers, and the administrator's Windows user environment), where
+    # Goose reads it first. Only repeats the choice above; off = the configuration files alone, as before 1.29.
+    "pinEnvironment": True,
+    # Spec 043: turn Goose's Code Mode off in every profile while detection is on (its inner calls are not checked).
+    # Off by default: an upgrade leaves Code Mode as it is and Admin > Prompt guard shows the gap.
+    "blockCodeMode": False,
 }
 
 
@@ -125,6 +149,9 @@ def clean(body: Any, base: dict | None = None) -> dict:
         out["enabled"] = _bool(body["enabled"], "enabled")
     if "classifier" in body:
         out["classifier"] = _bool(body["classifier"], "classifier")
+    for k in ("pinEnvironment", "blockCodeMode"):
+        if k in body:
+            out[k] = _bool(body[k], k)
     if "threshold" in body:
         t = body["threshold"]
         if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0.01 <= float(t) <= 1.0:
@@ -155,7 +182,7 @@ def load(db) -> dict:
         return clean(stored)
     except SettingsError:
         out = copy.deepcopy(DEFAULTS)
-        for k in ("enabled", "classifier", "threshold"):
+        for k in ("enabled", "classifier", "threshold", "pinEnvironment", "blockCodeMode"):
             try:
                 out = clean({k: stored[k]}, out)
             except (SettingsError, KeyError):
@@ -212,8 +239,16 @@ def summary(cfg: dict) -> dict:
     """What an audit row may hold: switches and sizes, never the rules text."""
     a = cfg["adversary"]
     return {"enabled": cfg["enabled"], "threshold": cfg["threshold"], "classifier": cfg["classifier"],
+            "pinEnvironment": bool(cfg.get("pinEnvironment")), "blockCodeMode": bool(cfg.get("blockCodeMode")),
             "adversaryMembers": a["members"], "adversaryNative": a["native"], "adversaryTools": list(a["tools"]),
             "adversaryRulesChars": len(a["rules"])}
+
+
+def code_mode_blocked(cfg_or_db: Any) -> bool:
+    """Spec 043: Code Mode is switched off for every profile (detection on AND blockCodeMode). Takes the settings or
+    a database."""
+    cfg = cfg_or_db if isinstance(cfg_or_db, dict) else load(cfg_or_db)
+    return bool(cfg.get("enabled") and cfg.get("blockCodeMode"))
 
 
 # ---------------------------------------------------------------------------------------------------- tokens
@@ -294,11 +329,15 @@ def profile_plan(cfg: dict, *, native: bool, token: str | None, endpoint: str | 
     detection then runs on patterns only and no chat text is sent anywhere.
 
     -> {config: {key: value}, remove: [config keys], secret: token | None, adversary: text | None,
-        env: {name: value}}. `env` is for isolated workers; Goose ranks the environment above config.yaml and the
-    secret store."""
+        env: {name: value}, pin: {name: value}, codeModeOff: bool}. `env` is for isolated workers; Goose ranks the
+    environment above config.yaml and the secret store. `pin` (spec 043) is Goose's master switch: every worker gets
+    it on top of `env`, and it is all the native profile's processes get in their environment (the administrator's
+    Goose Web worker and the Windows user environment), so a classifier the administrator configured himself is never
+    overridden. `codeModeOff`: Code Mode is switched off in this profile."""
     config: dict[str, Any] = {}
     remove: list[str] = []
     env: dict[str, str] = {}
+    pin: dict[str, str] = {}
     secret = None
     if cfg["enabled"]:
         use_cls = bool(cfg["classifier"] and endpoint and token)
@@ -308,6 +347,10 @@ def profile_plan(cfg: dict, *, native: bool, token: str | None, endpoint: str | 
         env[ENABLED] = "true"
         env[THRESHOLD] = repr(float(cfg["threshold"]))
         env[CLS_ENABLED] = "true" if use_cls else "false"
+        if cfg.get("pinEnvironment", True):
+            # Goose 1.61+: read before config.yaml, the secret store and SECURITY_PROMPT_ENABLED (spec 043). Every
+            # worker gets `pin` on top of `env` (app.wire_security_hooks); the native profile gets only `pin`.
+            pin[OVERRIDE] = "true"
         if use_cls:
             config[CLS_ENDPOINT] = endpoint
             env[CLS_ENDPOINT] = str(endpoint)
@@ -318,7 +361,129 @@ def profile_plan(cfg: dict, *, native: bool, token: str | None, endpoint: str | 
     else:
         remove = list(CONFIG_KEYS)
     adv = adversary_text(cfg) if cfg["adversary"]["native" if native else "members"] else None
-    return {"config": config, "remove": remove, "secret": secret, "adversary": adv, "env": env}
+    return {"config": config, "remove": remove, "secret": secret, "adversary": adv, "env": env, "pin": pin,
+            "codeModeOff": code_mode_blocked(cfg)}
+
+
+# ---------------------------------------------------------------------------------------------------- environment
+class UserEnv:
+    """The Windows user environment of the account the gateway runs as (HKCU\\Environment): what Goose Desktop, the
+    goose CLI and scheduled tasks of that account get in their environment when they START (spec 043). Values are
+    written as REG_SZ and Windows is told (WM_SETTINGCHANGE "Environment", 5 s at most), so Explorer passes them to
+    programs started afterwards; a running program keeps the environment it started with.
+
+    Only the master switch is written here (profile_plan `pin`). Tests never use this class: they pass a fake store,
+    and tests/conftest.py switches guard.native_env off for the whole test session."""
+
+    KEY = r"Environment"
+
+    def get(self, name: str) -> str | None:
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.KEY, 0, winreg.KEY_READ) as k:
+                v, _t = winreg.QueryValueEx(k, name)
+                return None if v is None else str(v)
+        except FileNotFoundError:
+            return None
+
+    def set(self, name: str, value: str) -> None:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, str(value))
+        # the gateway's own environment follows, so the workers it starts from now on agree with the user environment
+        os.environ[name] = str(value)
+        _broadcast_environment()
+
+    def delete(self, name: str) -> None:
+        import winreg
+        old = self.get(name)
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.KEY, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, name)
+        except FileNotFoundError:
+            return
+        if old is not None and os.environ.get(name) == old:
+            # inherited by the gateway when it started; its native workers would otherwise keep the switch
+            os.environ.pop(name, None)
+        _broadcast_environment()
+
+    def names(self, prefix: str) -> dict[str, str]:
+        """Every value of the user environment whose name starts with `prefix` (case-insensitive)."""
+        return _reg_values("HKEY_CURRENT_USER", self.KEY, prefix)
+
+
+def _reg_values(hive: str, path: str, prefix: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        import winreg
+        with winreg.OpenKey(getattr(winreg, hive), path, 0, winreg.KEY_READ) as k:
+            i = 0
+            while True:
+                try:
+                    name, value, _t = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                i += 1
+                if str(name).upper().startswith(prefix.upper()):
+                    out[str(name)] = str(value)
+    except (ImportError, OSError):
+        pass
+    return out
+
+
+def machine_env(prefix: str = MANAGED_KEY_PREFIX) -> dict[str, str]:
+    """SECURITY_* values of the machine environment (read only; changing them needs an administrator)."""
+    return _reg_values("HKEY_LOCAL_MACHINE", r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", prefix)
+
+
+def _broadcast_environment() -> None:
+    try:
+        import ctypes
+        HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG = 0xFFFF, 0x001A, 0x0002
+        result = ctypes.c_ulong()
+        ctypes.windll.user32.SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment",
+                                                 SMTO_ABORTIFHUNG, 5000, ctypes.byref(result))
+    except Exception:   # no desktop (a service), not Windows: new processes of a new logon still get the value
+        log.debug("goose security: the environment change could not be announced", exc_info=True)
+
+
+def native_env_managed(settings) -> bool:
+    """guard.native_env (default true): may Goose Web pin the switch in the administrator's Windows user environment?
+    tests/conftest.py switches it off for the whole test session (like guard.native_profile)."""
+    v = settings.get("guard", "native_env", True)
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def user_env_store(settings):
+    """The real user environment, or None where it must not or cannot be used."""
+    if os.name != "nt" or not native_env_managed(settings):
+        return None
+    if str(os.environ.get("GOOSE_WEB__GUARD__NATIVE_ENV", "")).strip().lower() in ("0", "false", "no", "off"):
+        return None   # the test bootstrap's switch, also for settings built without load_settings
+    return UserEnv()
+
+
+def weakening(name: str, value: Any, plan_threshold: float | None = None) -> str:
+    """'' or why a SECURITY_* environment value weakens Goose's detection (it beats config.yaml)."""
+    n, v = str(name).upper(), str(value if value is not None else "").strip().lower()
+    if n == OVERRIDE:
+        return "" if v == "true" else ("switches detection off for every Goose started with it" if v == "false"
+                                       else "is not 'true' or 'false', so Goose ignores it")
+    if n == ENABLED and v in ("false", "0", "no", "off"):
+        return "switches detection off (unless the override is set to true)"
+    if n == CLS_ENABLED and v in ("false", "0", "no", "off"):
+        return "switches the Prompt Guard 2 classifier off"
+    if n == THRESHOLD and plan_threshold is not None:
+        try:
+            if float(v) > float(plan_threshold):
+                return f"raises the threshold above {plan_threshold} (less strict)"
+        except ValueError:
+            return "is not a number"
+    if n in (CLS_ENDPOINT, CLS_TOKEN, "SECURITY_PROMPT_CLASSIFIER_MODEL", "SECURITY_ML_MODEL_MAPPING"):
+        return "replaces the classifier Goose Web configured"
+    return ""
 
 
 # ---------------------------------------------------------------------------------------------------- native profile
@@ -391,8 +556,98 @@ def _could_not_ask(e: BaseException) -> bool:
     return not isinstance(code, int) or code in (-32000, -32601, -32600, -32700)
 
 
+def _norm(name: Any) -> str:
+    return "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+
+
+async def _code_mode_entry(upstream, timeout: float) -> dict | None:
+    """Goose's own entry for Code Mode in the profile's extension list ({configKey, enabled, extension}) or None."""
+    r = await upstream.request(P + "config/extensions/list", {}, timeout=timeout)
+    for e in (r.get("extensions") if isinstance(r, dict) else None) or []:
+        if not isinstance(e, dict):
+            continue
+        ext = e.get("extension") if isinstance(e.get("extension"), dict) else {}
+        if _norm(e.get("configKey")) == _norm(CODE_MODE_EXT) or _norm(ext.get("name")) == _norm(CODE_MODE_EXT):
+            return e
+    return None
+
+
+async def _apply_code_mode(upstream, plan: dict, state: dict, timeout: float) -> None:
+    """Spec 043: switch the native profile's Code Mode off through Goose's own extensions API while the plan says so,
+    and back on afterwards only if Goose Web was the one that switched it off. Read back after every change."""
+    cm = state.get("codeMode") if isinstance(state.get("codeMode"), dict) else {}
+    want_off = bool(plan.get("codeModeOff"))
+    if not want_off and not cm.get("off"):
+        return
+    entry = await _code_mode_entry(upstream, timeout)
+    key = str((entry or {}).get("configKey") or CODE_MODE_EXT)
+    on_now = bool(entry is not None and entry.get("enabled"))
+    if want_off:
+        was = bool(cm.get("was")) if cm.get("off") else on_now
+        if on_now:
+            await upstream.request(P + "config/extensions/set-enabled", {"configKey": key, "enabled": False},
+                                   timeout=timeout)
+            back = await _code_mode_entry(upstream, timeout)
+            if back is not None and back.get("enabled"):
+                raise RuntimeError(f"{CODE_MODE_EXT} is still enabled after switching it off")
+            if cm.get("off"):   # Goose Web had switched it off and something switched it on again: put back
+                state["reasserted"].append(CODE_MODE_EXT)
+                state["changed"].append(f"{CODE_MODE_EXT} switched off again (it had been switched on outside "
+                                        "Goose Web)")
+            else:
+                state["changed"].append(f"{CODE_MODE_EXT} switched off (Code Mode)")
+        state["codeMode"] = {"off": True, "was": was, "key": key}
+        return
+    # the switch went off: restore only what Goose Web changed
+    if cm.get("was") and entry is not None and not on_now:
+        await upstream.request(P + "config/extensions/set-enabled", {"configKey": key, "enabled": True},
+                               timeout=timeout)
+        state["changed"].append(f"{CODE_MODE_EXT} switched on again (as it was before Goose Web switched it off)")
+    state["codeMode"] = {}
+
+
+def _apply_pin(store, plan: dict, state: dict, adopt: bool) -> None:
+    """Spec 043: the master switch in the Windows user environment, with the ownership rules of the configuration
+    keys (D6): absent -> written; a value Goose Web wrote that was changed or removed outside -> put back; a different
+    value someone else set -> kept and reported (`envForeign`) unless `adopt`; not wanted any more -> only what Goose
+    Web wrote is removed. Every write is read back."""
+    ours: dict[str, str] = dict(state.get("envPin") or {}) if isinstance(state.get("envPin"), dict) else {}
+    want: dict[str, str] = dict(plan.get("pin") or {})
+    foreign: list[str] = []
+    for name, value in want.items():
+        cur = store.get(name)
+        if cur == value:
+            if name in ours or adopt:
+                ours[name] = value
+            continue
+        if cur is not None and name not in ours and not adopt:
+            foreign.append(name)   # someone else's value: kept (coverage shows it as a conflict)
+            continue
+        if cur is not None and name not in ours:
+            state.setdefault("envReplaced", {})[name] = cur
+        store.set(name, value)
+        if store.get(name) != value:
+            raise RuntimeError(f"{name} did not read back from the user environment")
+        outside = name in ours
+        ours[name] = value
+        if outside:
+            state["reasserted"].append(name)
+            state["changed"].append(f"{name} put back in the user environment (it had been "
+                                    f"{'changed' if cur is not None else 'removed'} outside Goose Web)")
+        else:
+            state["changed"].append(f"{name} pinned in the user environment")
+    for name in [n for n in list(ours) if n not in want]:
+        if store.get(name) is not None:
+            store.delete(name)
+            state["changed"].append(f"{name} removed from the user environment")
+        ours.pop(name, None)
+    state["envPin"] = ours
+    state["envForeign"] = foreign
+
+
 async def apply_native(*, db, settings, upstream, config_dir: Path, user: dict, endpoint: str | None,
-                       goose_version: str = "", adopt: bool = False, timeout: float = 30.0) -> dict:
+                       goose_version: str = "", adopt: bool = False, timeout: float = 30.0,
+                       env_store: Any = None) -> dict:
     """Apply the plan to a native profile through Goose's own configuration API and record the outcome.
 
     `upstream` is the profile's hub.Upstream (its request() starts the worker when needed). Nothing here raises:
@@ -435,7 +690,11 @@ async def apply_native(*, db, settings, upstream, config_dir: Path, user: dict, 
                              # apply that fails before that must not forget a write in flight (fourth review, F-2)
                              "changed": [], "foreign": [], "reasserted": [], "pending": dict(pending), "error": "",
                              "written": dict(ours), "tokenFp": pn.get("tokenFp") or "",
-                             "adversary": pn.get("adversary") or "off", "adversaryHash": our_adv}
+                             "adversary": pn.get("adversary") or "off", "adversaryHash": our_adv,
+                             # spec 043: the environment pin and Code Mode, with what Goose Web owns of them
+                             "envPin": dict(pn["envPin"]) if isinstance(pn.get("envPin"), dict) else {},
+                             "envForeign": list(pn["envForeign"]) if isinstance(pn.get("envForeign"), list) else [],
+                             "codeMode": dict(pn["codeMode"]) if isinstance(pn.get("codeMode"), dict) else {}}
     if isinstance(pn.get("putBack"), dict):
         state["putBack"] = pn["putBack"]   # the last time something was put back: shown until it happens again
 
@@ -616,6 +875,24 @@ async def apply_native(*, db, settings, upstream, config_dir: Path, user: dict, 
         if adv["state"] == "error":
             state["ok"] = False
             state["error"] = "adversary.md: " + adv.get("error", "")
+    if state["ok"]:
+        # spec 043: Code Mode through Goose's own extensions API (a failure is recorded like any other)
+        try:
+            await _apply_code_mode(upstream, plan, state, timeout)
+        except Exception as e:
+            state["ok"] = False
+            state["error"] = f"Code Mode: {e.__class__.__name__}: {str(e)[:250]}"
+            log.warning("goose security: Code Mode of %s not changed: %s", user.get("username"), state["error"])
+    if env_store is not None:
+        # spec 043: the environment pin does not depend on Goose answering, so it is applied even when the
+        # configuration could not be: it is what keeps detection on for the next Goose that starts
+        try:
+            _apply_pin(env_store, plan, state, adopt)
+        except Exception as e:
+            state["ok"] = False
+            state["error"] = (state["error"] + "; " if state["error"] else "") + \
+                f"user environment: {e.__class__.__name__}: {str(e)[:200]}"
+            log.warning("goose security: the user environment was not updated: %s", str(e)[:200])
     return record()
 
 
@@ -643,7 +920,42 @@ def token_fingerprint(token: str | None) -> str:
     return hashlib.sha256((token or "").encode()).hexdigest()[:16] if token else ""
 
 
-def native_drift(config_dir: Path, plan: dict, state: dict | None) -> list[str]:
+def _drift_extra(cfg: dict, plan: dict, state: dict, env_store: Any) -> list[str]:
+    """Spec 043: the environment pin and Code Mode, compared without starting Goose."""
+    out: list[str] = []
+    if env_store is not None:
+        try:
+            ours = state.get("envPin") if isinstance(state.get("envPin"), dict) else {}
+            want = plan.get("pin") or {}
+            for name, value in want.items():
+                cur = env_store.get(name)
+                if cur == value:
+                    continue
+                if name in ours:
+                    out.append(f"{name} {'changed' if cur is not None else 'removed'} outside Goose Web "
+                               "(user environment)")
+                elif cur is None:
+                    out.append(f"{name} not pinned in the user environment")
+                # else: someone else's value - kept, shown as a conflict
+            for name in ours:
+                if name not in want and env_store.get(name) is not None:
+                    out.append(f"{name} present in the user environment")
+        except Exception as e:
+            log.warning("goose security: the user environment could not be read (%s)", e.__class__.__name__)
+            out.append("the user environment could not be read")
+    exts = cfg.get("extensions") if isinstance(cfg.get("extensions"), dict) else {}
+    entry = next((e for k, e in exts.items() if isinstance(e, dict) and
+                  (_norm(k) == _norm(CODE_MODE_EXT) or _norm(e.get("name")) == _norm(CODE_MODE_EXT))), None)
+    on = isinstance(entry, dict) and entry.get("enabled") is True
+    cm = state.get("codeMode") if isinstance(state.get("codeMode"), dict) else {}
+    if plan.get("codeModeOff") and on:
+        out.append(f"{CODE_MODE_EXT} on" + (" (switched on outside Goose Web)" if cm.get("off") else ""))
+    elif not plan.get("codeModeOff") and cm.get("off"):
+        out.append(f"{CODE_MODE_EXT}: Goose Web's switch-off to undo")
+    return out
+
+
+def native_drift(config_dir: Path, plan: dict, state: dict | None, env_store: Any = None) -> list[str]:
     """What apply_native would change, found WITHOUT starting Goose: config.yaml is only read. The secret store
     cannot be read from here, so the token is compared with what the last apply recorded. Values someone else set
     (keys Goose Web never wrote) are not drift: apply_native keeps them. A key Goose Web DID write that is gone or
@@ -710,6 +1022,7 @@ def native_drift(config_dir: Path, plan: dict, state: dict | None) -> list[str]:
             out.append(ADVERSARY_FILE)
     elif cur is not None and theirs and cur == theirs:
         out.append(f"{ADVERSARY_FILE} present")
+    out += _drift_extra(cfg, plan, state, env_store)
     return out
 
 
@@ -740,18 +1053,23 @@ async def sync_native(c, *, adopt: bool = False, force: bool = False) -> dict | 
             plan = profile_plan(cfg, native=True, token=token, endpoint=endpoint)
             config_dir = c.profiles.config_dir(admin)
             prev = native_state(c.db)
-            drift = native_drift(config_dir, plan, prev)
+            # spec 043: the administrator's Windows user environment (None in tests and where it must not be used)
+            store = getattr(c, "env_store", None) or user_env_store(c.settings)
+            drift = native_drift(config_dir, plan, prev, env_store=store)
             if not drift and not adopt and not force:
                 return prev
             state = await apply_native(db=c.db, settings=c.settings, upstream=c.upstream_for(admin),
                                        config_dir=config_dir, user=admin, endpoint=endpoint,
-                                       goose_version=c.goose_version, adopt=adopt)
+                                       goose_version=c.goose_version, adopt=adopt, env_store=store)
             was = prev if isinstance(prev, dict) else {}
-            new_foreign = [k for k in (state.get("foreign") or []) if k not in (was.get("foreign") or [])]
+            new_foreign = [k for k in (state.get("foreign") or []) if k not in (was.get("foreign") or [])] + \
+                [k for k in (state.get("envForeign") or []) if k not in (was.get("envForeign") or [])]
             reasserted = state.get("reasserted") or []
             if state["changed"] or not state["ok"] or new_foreign:
                 c.db.audit("goosesec.native", user=admin, target=admin["username"],
                            detail={"changed": state["changed"][:20], "foreign": state.get("foreign") or [],
+                                   "envForeign": state.get("envForeign") or [],
+                                   "codeModeOff": bool((state.get("codeMode") or {}).get("off")),
                                    "reasserted": reasserted, "adversary": state["adversary"],
                                    "error": state["error"][:300], "goose": state["goose"]}, ok=state["ok"])
             # R-3 / T-4: a setting Goose Web wrote was changed or removed by something else and has been put back.
@@ -799,3 +1117,173 @@ async def sync_native(c, *, adopt: bool = False, force: bool = False) -> dict | 
             except Exception:
                 log.exception("goose security: recording a failed native sync")
             return st
+
+
+# ---------------------------------------------------------------------------------------------------- coverage
+def coverage(c) -> dict:
+    """Spec 043 R2: what Goose really enforces on this computer right now, row by row, for Admin > Prompt guard and
+    `goose-web security status`. Reads only (settings, config.yaml, the registry, the listener's state); never starts
+    Goose. -> {overall: on | gaps | off, rows: [{id, state: ok | gap | off | info, title, detail}]}"""
+    cfg = load(c.db)
+    rows: list[dict] = []
+
+    def row(rid: str, state: str, title: str, detail: str) -> None:
+        rows.append({"id": rid, "state": state, "title": title, "detail": detail})
+    on = bool(cfg["enabled"])
+    row("detection", "ok" if on else "off", "Goose's own prompt-injection detection",
+        ("On for every Goose profile Goose Web knows, with Prompt Guard 2 scoring the chat's recent messages."
+         if cfg["classifier"] else "On, with Goose's patterns only (the Prompt Guard 2 classifier is switched off).")
+        if on else "Off: Goose does not check shell commands for prompt injection in any profile.")
+    admin = None
+    try:
+        admin = c.profiles._native_admin()
+    except Exception:
+        log.exception("goose security: finding the native administrator")
+    managed = native_managed(c.settings)
+    state = native_state(c.db) or {}
+    store = getattr(c, "env_store", None) or user_env_store(c.settings)
+    cfg_yaml: dict = {}
+    if admin:
+        try:
+            import yaml
+            cfg_yaml = yaml.safe_load((Path(c.profiles.config_dir(admin)) / "config.yaml")
+                                      .read_text(encoding="utf-8")) or {}
+            cfg_yaml = cfg_yaml if isinstance(cfg_yaml, dict) else {}
+        except Exception:
+            cfg_yaml = {}
+    # the administrator's Goose
+    if not admin:
+        row("native", "info", "The administrator's Goose (Desktop, CLI, scheduled recipes)",
+            "No administrator uses the native Goose profile of this account.")
+    elif not managed:
+        row("native", "gap" if on else "off", "The administrator's Goose (Desktop, CLI, scheduled recipes)",
+            "Not managed: guard.native_profile is false in config.yaml, so Goose Web does not write these settings "
+            "there. Goose Desktop, the CLI and scheduled recipes use whatever that profile says.")
+    else:
+        endpoint = c.classify.endpoint if getattr(c, "classify", None) is not None else None
+        try:
+            plan = profile_plan(cfg, native=True, token=token_for(c.db, admin["id"]) if endpoint else None,
+                                endpoint=endpoint)
+            drift = native_drift(Path(c.profiles.config_dir(admin)), plan, state, env_store=store)
+        except Exception as e:
+            drift = [f"could not be compared ({e.__class__.__name__})"]
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(state["at"])) if state.get("at") else ""
+        if not on and not drift:
+            row("native", "off", "The administrator's Goose (Desktop, CLI, scheduled recipes)",
+                "Detection is off; nothing of Goose Web's is left in that profile.")
+        elif state.get("ok") and not drift:
+            row("native", "ok", "The administrator's Goose (Desktop, CLI, scheduled recipes)",
+                f"Applied through Goose's own configuration API ({when}, Goose {state.get('goose') or '?'}) and "
+                "re-checked every few minutes; a change made outside Admin > Prompt guard is put back.")
+        else:
+            why = state.get("error") if state and not state.get("ok") else ", ".join(drift[:6])
+            row("native", "gap", "The administrator's Goose (Desktop, CLI, scheduled recipes)",
+                f"Not in line yet ({why or 'never applied'}). Use Apply now, or wait for the next check.")
+    # the environment pin
+    want_pin = bool(on and cfg.get("pinEnvironment", True))
+    cur = None
+    if store is not None:
+        try:
+            cur = store.get(OVERRIDE)
+        except Exception:
+            cur = None
+    if not on:
+        row("pin", "off", "Locked in the Windows environment", "Detection is off.")
+    elif not cfg.get("pinEnvironment", True):
+        row("pin", "gap", "Locked in the Windows environment",
+            "Off: an edit of config.yaml (by a person or an agent) switches detection off for every Goose started "
+            "afterwards, until Goose Web's next check puts it back.")
+    elif store is None or not admin or not managed:
+        row("pin", "info", "Locked in the Windows environment",
+            "Members' agents get it in their environment at every start. The administrator's Windows user environment "
+            "is not managed here (guard.native_env or guard.native_profile is false, or no native administrator).")
+    elif cur == "true":
+        row("pin", "ok", "Locked in the Windows environment",
+            f"{OVERRIDE}=true in the user environment (Goose reads it before config.yaml) and in every Goose Web "
+            "worker. Goose Desktop picks it up at its next start.")
+    elif cur is not None:
+        row("pin", "gap", "Locked in the Windows environment",
+            f"{OVERRIDE} is set to '{cur[:20]}' by someone else and is kept. Take it over below, or remove it.")
+    else:
+        row("pin", "gap" if want_pin else "off", "Locked in the Windows environment",
+            "Not pinned yet: done at the next check (or Apply now).")
+    # environment variables that weaken detection
+    found: list[str] = []
+    scopes = [("machine", machine_env())]
+    if store is not None and hasattr(store, "names"):
+        try:
+            scopes.append(("user", store.names(MANAGED_KEY_PREFIX)))
+        except Exception:
+            pass
+    scopes.append(("gateway process", {k: v for k, v in os.environ.items()
+                                       if k.upper().startswith(MANAGED_KEY_PREFIX)}))
+    for scope, values in scopes:
+        for name, value in sorted(values.items()):
+            why = weakening(name, value, float(cfg["threshold"]))
+            if why and not (scope == "user" and name.upper() == OVERRIDE and str(value).strip() == "true"):
+                found.append(f"{name} ({scope} environment) {why}")
+    if on:
+        row("conflicts", "gap" if found else "ok", "Environment variables that override it",
+            "; ".join(found[:6]) + ". Remove them (an environment variable beats config.yaml)." if found else
+            "None found in the machine, user or gateway environment.")
+    # the classifier endpoint
+    listener = c.classify.describe() if getattr(c, "classify", None) is not None else None
+    if not on or not cfg["classifier"]:
+        row("classifier", "off", "Prompt Guard 2 endpoint", "Not used (detection or the classifier is off).")
+    elif not listener or listener.get("state") != "listening":
+        row("classifier", "gap", "Prompt Guard 2 endpoint",
+            ((listener or {}).get("reason") or "Not listening") + ". Goose then falls back to its patterns only "
+            "(fail open), also while the gateway is stopped.")
+    else:
+        last = listener.get("lastRequest")
+        seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "not since the gateway started"
+        row("classifier", "ok", "Prompt Guard 2 endpoint",
+            f"{listener.get('endpoint')} (this computer only, one token per profile). Last request from a Goose: "
+            f"{seen}. While the gateway is stopped Goose uses its patterns only.")
+    # Code Mode (G1)
+    exts = cfg_yaml.get("extensions") if isinstance(cfg_yaml.get("extensions"), dict) else {}
+    cm = next((e for k, e in exts.items() if isinstance(e, dict) and (_norm(k) == _norm(CODE_MODE_EXT) or
+                                                                      _norm(e.get("name")) == _norm(CODE_MODE_EXT))),
+              None)
+    cm_on = isinstance(cm, dict) and cm.get("enabled") is True
+    if not on:
+        row("codeMode", "off", "Code Mode (execute_javascript)", "Detection is off.")
+    elif code_mode_blocked(cfg):
+        row("codeMode", "ok" if not cm_on else "gap", "Code Mode (execute_javascript)",
+            "Switched off in every profile while detection is on: members cannot switch it on, and the "
+            "administrator's profile has it off through Goose's extensions API." if not cm_on else
+            "Should be off but is on in the administrator's profile: put back at the next check.")
+    elif cm_on:
+        row("codeMode", "gap", "Code Mode (execute_javascript)",
+            "ON in the administrator's Goose. Tool calls made from Code Mode (JavaScript calling shell and other "
+            "tools) are NOT seen by Goose's prompt-injection detection, its adversary reviewer or its permission "
+            "checks. Turn Code Mode off below to close this.")
+    else:
+        row("codeMode", "ok", "Code Mode (execute_javascript)",
+            "Not on in the administrator's Goose. (Turn on \"Switch Code Mode off\" below to keep it off for everyone.)")
+    # unattended runs (G2)
+    if not on:
+        row("unattended", "off", "Scheduled recipes and other unattended runs", "Detection is off.")
+    elif cfg["adversary"]["native"]:
+        row("unattended", "ok", "Scheduled recipes and other unattended runs",
+            "Goose logs a detection finding and runs the command anyway in an unattended Auto-mode run, but the "
+            "adversary reviewer is on for the administrator's profile: its BLOCK stops the call in every run.")
+    else:
+        row("unattended", "gap", "Scheduled recipes and other unattended runs",
+            "They use the same settings, but in an unattended run in Auto mode Goose only LOGS a finding and runs "
+            "the command. To stop such calls there, turn on adversary review for the administrator's profile (one "
+            "more model call per reviewed tool call).")
+    # members
+    try:
+        members = [u for u in c.db.users() if not u["disabled"] and not c.profiles.is_native(u)]
+    except Exception:
+        members = []
+    if on:
+        row("members", "ok", "Members' Goose Web chats",
+            f"{len(members)} profile(s): written before every start of their agent and pinned in its environment; "
+            "a member or an agent cannot switch it off.")
+    row("otherTools", "info", "Tools Goose itself does not check",
+        "Goose's detection looks at its shell tool only. Other command tools are checked by the adversary reviewer "
+        "(the tools on its list) and, in Goose Web chats, by the per-team gateway guard below.")
+    gaps = [r for r in rows if r["state"] == "gap"]
+    return {"overall": "off" if not on else ("gaps" if gaps else "on"), "rows": rows, "gaps": len(gaps)}

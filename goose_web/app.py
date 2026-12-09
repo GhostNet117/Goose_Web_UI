@@ -335,6 +335,36 @@ async def _maintenance_loop(c: Ctx) -> None:
         await asyncio.sleep(minutes * 60)
 
 
+def native_check_seconds(settings) -> float:
+    """guard.native_check_minutes as seconds; 0 = no periodic check (only at start and on a settings change)."""
+    try:
+        m = float(settings.get("guard", "native_check_minutes", 5) or 0)
+    except (TypeError, ValueError):
+        m = 5.0
+    return 0.0 if m <= 0 else max(1.0, m) * 60.0
+
+
+async def _native_security_loop(c: Ctx, first_delay: float = 5.0) -> None:
+    """Spec 026: the administrator's own Goose profile (shared with Goose Desktop, the CLI and scheduled recipes) gets
+    the same settings, through Goose's configuration API, only when something differs. Spec 043: not only at start -
+    every guard.native_check_minutes, so a change made outside Admin > Prompt guard (an edit of config.yaml, the
+    environment pin removed, Code Mode switched on again) is put back within minutes. A check that finds nothing to
+    change reads config.yaml and the registry and does not start Goose."""
+    from . import goosesec
+    await asyncio.sleep(first_delay)
+    while True:
+        try:
+            await goosesec.sync_native(c)
+        except asyncio.CancelledError:
+            raise
+        except Exception:   # sync_native records its own failures; this is a bug in the loop itself
+            log.exception("goose security: periodic check")
+        every = native_check_seconds(c.settings)
+        if not every:
+            return
+        await asyncio.sleep(every)
+
+
 LIBRARY_REFRESH_SECONDS = 300
 
 
@@ -622,7 +652,19 @@ def wire_security_hooks(c: Ctx) -> None:
         reset to the team policy before Goose reads them. The native profile is never rewritten (shared with
         Goose Desktop); the bypass detector covers it."""
         u = c.db.user_by_name(w.username)
-        if not u or c.profiles.is_native(u):
+        if not u:
+            return
+        if c.profiles.is_native(u):
+            # Spec 043: the administrator's Goose Web chats get Goose's master switch in their worker's environment,
+            # which Goose reads before config.yaml (only the switch: a classifier the administrator configured in
+            # that profile himself stays his). Nothing else of the native profile is touched here.
+            from . import goosesec
+            w.security_env = {}
+            if goosesec.native_managed(c.settings):
+                try:
+                    w.security_env = dict(c.profiles.security_plan(u).get("pin") or {})
+                except Exception:
+                    log.exception("worker %s: Goose security pin", w.key)
             return
         changes = c.profiles.provision(u)
         if u.get("role") == "admin" and c.guard is not None and c.guard.admin_config()["enabled"]:
@@ -631,7 +673,8 @@ def wire_security_hooks(c: Ctx) -> None:
         # Spec 026: Goose's own security settings also go into the worker's environment, which Goose ranks above
         # the profile's files. (For an AppContainer the worker manager replaces the endpoint's address with the
         # relay forwarder's when it builds the environment.) A failure fails the start, like provisioning.
-        w.security_env = dict(c.profiles.security_plan(u)["env"])
+        plan = c.profiles.security_plan(u)
+        w.security_env = {**plan["env"], **(plan.get("pin") or {})}   # spec 043: plus Goose's master switch
         if changes:
             log.info("worker %s: provisioned before start (%s)", w.key, "; ".join(changes)[:500])
     c.workers.pre_start = pre_start
@@ -879,17 +922,16 @@ def create_app(settings: Settings) -> Starlette:
                 log.exception("register %s", u["username"])
         db.audit("system.start", detail={"version": __version__, "goose": c.goose_version,
                                           "https": tls.ACTIVE.get("mode") if tls.is_active() else "off"})
+        try:   # spec 044: an update started from the browser that finished since is audited once
+            from . import selfupdate
+            selfupdate.report_outcome(settings, db)
+        except Exception:
+            log.exception("update: reporting the outcome of the last update")
         maintenance = asyncio.create_task(_maintenance_loop(c))
         library = asyncio.create_task(_library_loop(c))
         warm = asyncio.create_task(c.guard.warm_up()) if settings.get("guard", "warm_up") else None
 
-        async def native_security() -> None:
-            # Spec 026: the administrator's own Goose profile (shared with Goose Desktop, the CLI and scheduled
-            # recipes) gets the same settings, through Goose's configuration API, only when something differs.
-            from . import goosesec
-            await asyncio.sleep(5)
-            await goosesec.sync_native(c)
-        native_sec = asyncio.create_task(native_security())
+        native_sec = asyncio.create_task(_native_security_loop(c))
         log.info("Goose Web %s ready (goose %s)", __version__, c.goose_version or "?")
         try:
             yield

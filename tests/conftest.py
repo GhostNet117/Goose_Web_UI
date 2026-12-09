@@ -13,6 +13,21 @@ import pytest
 # every gateway the test session starts (child processes inherit it; the environment beats config.yaml). Tests of the
 # native apply itself use temporary profiles and turn it on in their own settings.
 os.environ["GOOSE_WEB__GUARD__NATIVE_PROFILE"] = "false"
+# Spec 043: nor the developer's Windows user environment (where 1.29.0 pins Goose's master switch). goosesec also reads
+# this variable directly, so a test that builds its settings without load_settings is covered too.
+os.environ["GOOSE_WEB__GUARD__NATIVE_ENV"] = "false"
+
+
+@pytest.fixture(autouse=True)
+def _no_user_environment(monkeypatch):
+    """Belt and braces for the line above: the real user environment can never be changed by a test (tests of the pin
+    pass their own fake store)."""
+    from goose_web import goosesec
+
+    def refuse(*_a, **_k):
+        raise AssertionError("a test tried to change the real Windows user environment")
+    monkeypatch.setattr(goosesec.UserEnv, "set", refuse)
+    monkeypatch.setattr(goosesec.UserEnv, "delete", refuse)
 
 
 @pytest.fixture(autouse=True)

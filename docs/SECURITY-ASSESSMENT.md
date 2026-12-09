@@ -2770,3 +2770,92 @@ No High or Medium finding is open.
 - Fail-closed re-verified on the fixed code (RuleTimeout at 645 ms against a 200 ms deadline).
 - Leak scan of the new lines and commit messages for this follow-up: no drive path, account name, public host name,
   LAN address or other project name.
+
+## 27. Addendum: 1.29.0 (2026-12-08) - Prompt Guard for all of Goose, stricter guard checks, updating from the browser
+
+**Scope:** the 1.29.0 changes on top of 1.28.2: `goose_web/goosesec.py`, `guard.py`, `hub.py`, `policy.py`,
+`profiles.py`, `context.py`, `workers.py`, `app.py`, `api.py`, `config.py`, `db.py`, `__main__.py`, the new
+`selfupdate.py`, `static/js/views/admin.js`, `static/sw.js`, `requirements.lock` (filelock), the tests and documents.
+
+### 27.1 What Goose really enforces (read in the source of Goose 1.61.1 and 1.62.0, measured with both binaries)
+
+Goose's security modules are byte-identical in the two tags. The administrator's Goose profile had the four
+`SECURITY_PROMPT_*` settings and the classifier token since 1.20.0, so Goose Desktop, the CLI and scheduled recipes
+did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
+
+| id | What | Evidence | 1.29.0 |
+|---|---|---|---|
+| G1 (High) | Goose's Code Mode (`code_execution`, tool `execute_javascript`) calls other tools - `shell` included - from JavaScript. Those inner calls go to the extension directly and are seen by NONE of Goose's inspectors (prompt-injection detection, adversary reviewer, permission/approval, egress, repetition). | Source: `code_execution.rs` dispatch -> `ToolCallContext::call` -> `ToolSnapshot::call`; inspection only in the tool-approval state. Measured: `tests/test_goosesec_e2e.py::test_code_mode_calls_escape_goose_detection_and_switching_it_off_closes_that` - the same `echo` makes Goose ask the endpoint when called as `shell` and does not when called from `execute_javascript` (1.61.1 and 1.62.0). | Shown as a gap; *Switch Code Mode off for all of Goose* disables it in the administrator's profile through Goose's `config/extensions/set-enabled` and pins it off for members (firewall refuses enabling it). Off by default on upgrade (house rule: upgrades keep everything). |
+| G2 (High) | A headless `goose run` in Auto mode (every scheduled recipe) auto-allows a finding and only logs it. | Source: `goose-cli session/mod.rs`, the non-interactive confirmation path. | Shown as a gap; only adversary review (a BLOCK is a hard deny) stops it there - off by default because of its cost. |
+| G3 (Medium) | `SECURITY_PROMPT_ENABLED_OVERRIDE` (`true`/`false`) is read before every other source, and any `SECURITY_*` environment variable beats `config.yaml`. | Source: `security/mod.rs`, `config/base.rs`. Measured: `test_goose_honours_the_master_switch_in_the_environment` (both ways, both binaries). | The switch is pinned in every worker's environment and in the Windows user environment of the gateway's account; conflicting variables in the machine, user and gateway environment are named. |
+| G4 (Low) | Goose scans only the tool named exactly `shell`. | Source: `scanner.rs`. | Shown; other command tools rely on the adversary reviewer and, in Goose Web chats, on the gateway guard. |
+
+### 27.2 Could the new code open anything? (checked line by line)
+
+- **The environment pin** writes ONE value (`SECURITY_PROMPT_ENABLED_OVERRIDE`) with ONE constant (`true`) into
+  `HKCU\Environment` of the gateway's own account - never a value from a request. Ownership as for the configuration
+  keys: a value someone else set is kept unless an administrator takes it over; only what Goose Web wrote is removed;
+  every write is read back. The gateway's own environment follows, so later workers agree. It can only make
+  detection stricter. `guard.native_env: false` keeps Goose Web out of the registry; the test bootstrap sets it and
+  makes the real store refuse writes, so no test can touch a developer's environment.
+- **The native worker** gets only that switch from Goose Web (`workers.NATIVE_SECURITY_ENV`); a member's values can
+  never reach the administrator's profile (`test_native_worker_gets_only_the_master_switch`).
+- **Code Mode**: switching it off reduces capability; switching it back on happens only when Goose Web was the one
+  that switched it off (state `codeMode.was`); a set-enabled that does not read back off is a recorded failure. For
+  members `code_mode` is a permission every policy has unless the switch is on - a policy written before 1.29 keeps
+  working (`missing()` treats the key as granted when absent); `extension_needs()` is unchanged.
+- **The periodic check** has no external trigger; without a difference it reads `config.yaml` and one registry value
+  and does not start Goose. A difference is put back, audited and shown, as since 1.20.0 at start.
+- **The coverage report** is administrator-only and contains variable NAMES and reasons, never a variable's value
+  (except a non-secret override value someone else set, cut to 20 characters), never the classifier token.
+- **Tool-result screening**: the result text goes only to the in-process classifier, never to a log or the audit;
+  bounded to 400,000 characters collected and `guard.result_max_pieces` pieces of 8,000 scored (head and tail of a
+  longer one, the rest audited `guard.not_inspected`). A tainted turn blocks only that chat's tool calls; taint blocks
+  do not count towards the user's block limit. Residual: the classifier thread is shared, so a member with this
+  switch on can occupy it with large results (bounded per result; same class as R-1 of section 14).
+- **Split injection** keeps at most 2 earlier messages (their last 2,000 characters) for at most 2,000 chats, in
+  memory only; only messages that passed are kept.
+- **Fail closed** changes availability, not confidentiality; it is opt-in per guard.
+- **The shipped rule set** passed `regex_risk` (no nested unbounded repeats) and runs in the matcher children with
+  their deadline, like every rule.
+- **Updating from the browser** (the most sensitive addition: an administrator session can make the gateway run a
+  newer version of itself):
+  - administrator only, CSRF/Origin checks of the API as for every POST, the administrator's password again (or a
+    current authenticator code for an account without a password here), 5 wrong passwords per 15 minutes lock the
+    start for that administrator, every attempt audited (`update.start` ok or not), the outcome audited at the next
+    start;
+  - the repository comes only from `config.yaml` (`update.repository`); the clone's `origin` must be it; tags must be
+    `v<d>.<d>.<d>`; only a version newer than the running one; the start re-checks and requires exactly the commit the
+    page showed, and passes that commit (not the tag) to `upgrade.ps1 -Ref`, which validates it again;
+  - processes are started with argument lists (no shell), `powershell.exe` by its absolute System32 path, git with
+    `GIT_TERMINAL_PROMPT=0` and SSH `BatchMode=yes`, every call with a timeout; a gateway running elevated is refused
+    (upgrade.ps1 refuses too);
+  - the check uses `git ls-remote` and writes nothing; `upgrade.ps1` is unchanged and keeps its own guarantees
+    (backup first, `goose-web check` before any restart, no restart while anything runs, the old version keeps running
+    if a step fails).
+  - Trust: the code is whatever the configured repository's release tag points to, exactly as with `git pull`.
+    `update.require_signed_tags` adds `git verify-tag`. Signed tags and protected tags/branches on the hosting
+    service are the recommended hardening (27-F).
+- **No secret, chat text or private path** is added to a log line, an API answer or the audit by any of the above;
+  the update log lines shown are the upgrade script's own `[HH:MM:SS]` lines.
+
+### 27.3 Findings
+
+| id | Severity | What | Evidence | Status |
+|---|---|---|---|---|
+| 27-A | Medium | Code Mode stays on where it was on: the upgrade does not switch it off (an explicit administrator choice), so G1 remains until an administrator presses the button. | `goosesec.DEFAULTS["blockCodeMode"] = False`; coverage row `codeMode` = gap | Accepted: shown as a gap with a one-click fix |
+| 27-B | Medium | Unattended Auto-mode runs only log a detection finding (Goose behaviour). | G2 | Accepted: shown as a gap; adversary review for the administrator's profile closes it at a model-call cost |
+| 27-C | Low | Anything running as the gateway's account can remove the environment pin or edit `config.yaml`; Goose processes started before the next check (default 5 minutes) run without it. | `guard.native_check_minutes` | Accepted |
+| 27-D | Low | The classification endpoint lives in the gateway: while the gateway is stopped Goose falls back to its patterns (fail open). | `classifyapi.py` | Open: a classifier that runs without the gateway is a follow-up |
+| 27-E | Low | Tool-result screening detects after the model has read the result; it stops the model from acting on it, it does not un-read it. | `hub._screen_result` | Accepted, documented |
+| 27-F | Info | Releases are not signed yet; the update trusts the configured repository like `git pull`. | `selfupdate.start` | Recommended: signed tags + `update.require_signed_tags: true`, tag protection |
+| 27-G | Info | `filelock` 4.2.10 had 30 known vulnerabilities (`pip-audit`); pinned to 4.3.3. | `requirements.lock` | Fixed |
+
+### 27.4 Verified
+
+- New tests: `tests/test_goosesec_everywhere.py`, `tests/test_guard_strict.py`, `tests/test_selfupdate.py`; three new
+  real-Goose tests in `tests/test_goosesec_e2e.py` - 6 of 6 pass with Goose 1.61.1 and with Goose 1.62.0.
+- Whole suite: see the release's gate record. No existing assertion was changed or removed.
+- `bandit`: no High finding. `pip-audit -r requirements.lock`: no known vulnerability.
+- Not verified here: a click-through of the new admin card and the Updates section in a browser; an update run end to
+  end from a published release tag (no release tag existed before this release).

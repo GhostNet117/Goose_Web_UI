@@ -196,6 +196,18 @@ Classification endpoint (since 1.20.0, ADMINISTRATION 9.11). Goose's own prompt 
 | `guard.classifier_max_pieces` | `4` | A text longer than `guard.max_input_chars` is scored in this many consecutive pieces at most. A text that needs more is refused (`413`) and never reported safe; Goose then uses its patterns for that call. |
 | `guard.classifier_max_body_kb` | `256` | Larger request bodies get `413`. |
 | `guard.classifier_rate_per_minute` | `600` | Requests per profile per minute; beyond it `429`. |
+| `guard.native_env` | `true` | Since 1.29.0 (spec 043). Whether Goose Web pins Goose's master switch `SECURITY_PROMPT_ENABLED_OVERRIDE=true` in the Windows user environment of the gateway's account while prompt injection detection is on (Admin > Prompt guard, *Pin the switch in the environment*), so Goose Desktop, the CLI and scheduled tasks started afterwards cannot be switched off by an edit of `config.yaml`. `false` = the user environment is never touched (workers still get the switch in their own environment). The test suite sets it to `false` (`GOOSE_WEB__GUARD__NATIVE_ENV=false`). |
+| `guard.native_check_minutes` | `5` | Since 1.29.0. How often the administrator's Goose profile (settings, the environment pin, Code Mode) is compared with Admin > Prompt guard and put back when changed elsewhere. A check that finds nothing does not start Goose. `0` = only at start and when the settings change. |
+| `guard.result_max_pieces` | `4` | Since 1.29.0. Guards with *Check tool results* on score a tool result in at most this many pieces of up to 8,000 characters (the first ones and the last one); the middle of a longer result is not inspected (audited `guard.not_inspected`). |
+
+### `update` keys (updating from the browser, since 1.29.0)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `update.enabled` | `true` | Admin > Settings > Updates may start an update. `false` = the page only shows the version. |
+| `update.repository` | `GhostNet117/Goose_Web_UI` | `owner/name` of the repository releases come from. The install folder's git `origin` must be this repository, or the page refuses. Only config.yaml sets it - nothing typed in the browser changes where code comes from. |
+| `update.wait_hours` | `12` | `upgrade.ps1 -WaitHours`: how long the update waits for nothing to run in Goose Web before it gives up (0 to 72). It never interrupts running chats. |
+| `update.require_signed_tags` | `false` | `true` = a release tag must pass `git verify-tag` (signed tags, with the signer's key known to git) before the update starts. |
 
 ### `host_tools` keys (host tools, since 1.26.0)
 

@@ -1,5 +1,70 @@
 # Changelog
 
+## 1.29.0 - 2026-12-08
+
+**Prompt Guard for ALL of Goose, with one clear switch and an honest coverage list (spec 043).** Admin > Prompt guard
+now opens with a card *Prompt Guard for ALL of Goose* whose one primary button turns Goose's own prompt-injection
+detection, scored by Prompt Guard 2 on this computer, on or off for every Goose profile Goose Web knows - members and
+the administrator's Goose that Goose Desktop, the goose CLI and scheduled recipes use. Below it a list says what is
+really covered right now. Reading Goose 1.61.1 and 1.62.0 found four ways a tool call escapes that detection, and
+the list names them: Goose's **Code Mode** (`execute_javascript`) calls `shell` and every other tool from JavaScript
+and NONE of Goose's checks sees those calls; an **unattended Auto-mode run** (every scheduled recipe) only logs a
+finding; **an environment variable** beats `config.yaml` (Goose 1.61 reads `SECURITY_PROMPT_ENABLED_OVERRIDE` before
+anything else); and Goose checks only its `shell` tool.
+
+**Stricter checks in the gateway guard (spec 043).** A team guard (and the administrators' guard) can now
+*Check tool results* (a result that looks like a prompt injection stops the turn and the agent's next tool calls are
+refused until the person writes again) and *Block when Prompt Guard 2 cannot check* (fail closed). A message is also
+scored together with the same user's previous messages in the chat (split injection). A third shipped rule set,
+*Prompt injection phrases*, and a line in every composed hints file that tool output is data, never instructions.
+
+**Update Goose Web from the browser (spec 044).** Admin > Settings > Updates checks the configured repository for a
+newer release and, after the administrator enters the password again, runs `scripts\upgrade.ps1` for exactly that
+release in the background - it waits until nothing runs, backs up, updates, checks and restarts, as before.
+
+### Upgrade notes - read these before you upgrade
+- **No database schema change.** Two new settings in the existing `goose_security` row (`pinEnvironment`, default on;
+  `blockCodeMode`, default off), two new optional keys in team and administrator guard policies (`fail_closed`,
+  `check_results`, both off), new config keys (`guard.native_env`, `guard.native_check_minutes`,
+  `guard.result_max_pieces`, section `update`). A 1.28.2 database opens unchanged.
+- **New at the first start, only where prompt injection detection is on (the default):** the gateway sets
+  `SECURITY_PROMPT_ENABLED_OVERRIDE=true` in the Windows user environment of its account (`guard.native_env: false`
+  prevents it) and puts it in every worker's environment. It only repeats the choice already made; `goose-web security
+  off` removes it at once. Goose Desktop picks it up at its next start.
+- **The administrator's Goose profile is re-checked every 5 minutes** (`guard.native_check_minutes`), not only at start;
+  a change made elsewhere is put back, audited and shown, as since 1.20.0 at start.
+- **Code Mode is left as it is.** If it is on in the administrator's Goose, Admin > Prompt guard shows it as a gap with
+  a button that switches it off for all of Goose (and back, restoring what was there).
+- **The rule set *Prompt injection phrases* is added once** to existing installations and applied to no team.
+- **Composed hints change** (one two-line security note): members' hints files are rewritten at their next
+  provisioning, a managed native `.goosehints` at the next hints change or start (backed up first).
+- Reload open admin tabs (new page code; the service worker cache is `gw-shell-v35`).
+
+### Added
+- `goosesec`: `pinEnvironment` and `blockCodeMode` settings; the environment pin with the ownership rules of the
+  configuration keys (set, keep someone else's value unless taken over, put back, remove only what Goose Web wrote);
+  Code Mode switched off and restored through Goose's `config/extensions/set-enabled`; `coverage()`; conflicting
+  `SECURITY_*` variables in the machine, user and gateway environment are named.
+- Members: `code_execution` needs the new `code_mode` permission, which every member has unless Code Mode is switched
+  off for every profile; then provisioning pins it off and the firewall refuses switching it on, with the reason.
+- The native worker gets Goose's master switch (only that) in its environment.
+- Gateway guard: `check_result`, the turn taint and its wait in the permission check; `fail_closed`; split injection;
+  the `prompt-injection-phrases` rule set (seeded once per release that ships a set; an administrator's delete is
+  kept).
+- `selfupdate.py`, `GET /api/admin/update`, `POST /api/admin/update/check`, `POST /api/admin/update/start`,
+  `goose-web update check|status`, Admin > Settings > Updates. Audits `update.check`, `update.start`, `update.done`,
+  `update.failed`.
+
+### Changed
+- Admin > Prompt guard: the all-of-Goose card first; the per-team part is titled "Goose Web chats only".
+- `goose-web security status` also prints the environment pin, Code Mode and the unattended-run limit; `goose-web
+  security off` removes the environment pin at once.
+
+### Security
+- See SECURITY-ASSESSMENT 27.
+- `filelock` 4.2.10 -> 4.3.3 in `requirements.lock` (a dependency of `huggingface-hub`): `pip-audit` reported 30
+  known vulnerabilities in 4.2.10, fixed in 4.3.0 / 4.2.12. No other package changed.
+
 ## 1.28.2 - 2026-12-08
 
 **A managed native `.goosehints` starts with the hints, not with a notice (spec 042).** With managed native hints

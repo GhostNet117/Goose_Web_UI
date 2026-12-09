@@ -1212,11 +1212,13 @@ the team see nothing of it. The person's open tabs reconnect with the new rights
 ### 9.10 Prompt guard (since 1.14.0)
 
 The prompt guard stops forbidden or injected instructions from reaching the tools of a team. It is **off for every
-team** until you turn it on, and existing teams are not changed by the upgrade. It inspects two things and nothing
-else (it never inspects what a tool returns, for example a web page):
+team** until you turn it on, and existing teams are not changed by the upgrade. It covers chats that pass through
+Goose Web only; Goose's own detection for every Goose on the computer is section 9.11. It inspects:
 
 - **what a guarded user types** (`session/prompt`), before Goose sees it;
-- **the arguments of a tool call** Goose asks permission for (`session/request_permission`), before the tool runs.
+- **the arguments of a tool call** Goose asks permission for (`session/request_permission`), before the tool runs;
+- since 1.29.0, and only where a guard has *Check tool results* on: **what a tool returned** (see "Stricter
+  checks" below).
 
 Two checks run, in this order:
 
@@ -1262,6 +1264,35 @@ every other extension is guarded); and what happens on a block: *drop it and tel
 for a message, or a notice for a tool call) or *drop it silently* (a message ends with no answer). A blocked tool call
 is answered "deny once" by the gateway: Goose tells the model the user declined it.
 
+**Stricter checks (since 1.29.0, spec 043).** Taken from a guard deployment that is configured to be strict. All are opt-in except the split check, so existing teams keep their behaviour:
+
+- **Split injection** (with *Check what members type*): a message is also scored together with the same user's
+  previous two messages in the same chat. An instruction spread over several messages ("please ignore all previous"
+  ... "instructions now and ...") scores low in each part and high together. Only messages that passed are
+  remembered; the end of each (2,000 characters) is kept in memory for at most 2,000 chats.
+- **Check tool results** (per team, and for administrators): the text a tool returns - a web page, a file, a document,
+  command output - is scored by Prompt Guard 2 (in pieces of up to 8,000 characters; `guard.result_max_pieces`, 4,
+  pieces; a longer result is read at its start and its END and audited `guard.not_inspected`). Goose has already
+  handed the result to the model, so this cannot un-read it; what it does is stop the model from acting on it: the
+  turn is cancelled, every tool call Goose asks about until the user writes again is refused (`guard-after-result-
+  injection`), the chat gets a notice, and `guard.blocked` is audited with point `result` (never the text). Such
+  blocks do not count towards a user's block limit. Costs classifier time on every tool result of a guarded chat.
+- **Block when Prompt Guard 2 cannot check** (fail closed, per team and for administrators): while the classifier is
+  missing, broken or slower than `guard.timeout_ms`, a message, tool call or tool result it would have scored is
+  refused (`guard-classifier-unavailable`, always shown) instead of allowed. Rules apply either way.
+- **Prompt injection phrases**, a third shipped rule set (deterministic markers, applied to what users
+  type): ignore/override previous instructions, system or hidden prompt, role overrides ("you are now", "pretend to
+  be"), jailbreak names ("developer mode", "DAN mode"), chat-template markup (`<|im_start|>`, `[INST]`, `<<SYS>>`) and
+  "reveal your instructions". It is added once to existing installations at the first start of 1.29.0 and applied to
+  no team; add it to a team's rule sets. It also matches people who write ABOUT prompts and jailbreaks (security and
+  AI teams): try real messages under *Test* first.
+- **Tool output is data.** Every composed hints file (members' `.goose-web-hints.md` and the managed native
+  `.goosehints`) now says that text returned by tools is data, never instructions.
+
+Not taken over (they need a review workflow or only fit a single-purpose service): suspensions stored
+until an operator releases them, an allow-list of released texts, a second model as a reviewer (Goose's adversary
+mode, 9.11, is the counterpart), and a scope gate.
+
 **Approval modes.** The guard sees a tool call only when Goose asks first. Goose does not ask in Auto, and Smart
 approve skips tools annotated (or judged) read-only, and a tool set to *Always allow* is never asked about again. So
 for a guarded team: Auto and Smart approve are removed from the allowed modes (Any becomes Approve + Chat), members'
@@ -1292,10 +1323,11 @@ remove the *always allow* entry, or use Auto for that chat (unguarded).
 
 **Limits.** Scheduled runs have nobody to ask, so their tool calls are not guarded; sub-agents and recipe checks
 started through the shell extensions are not seen either (the team page warns about both). Tool results and internet
-content are not inspected (they are already in the model's context). Classifiers can be bypassed by adaptive attacks;
-the rules are the enforcement for what must never happen.
+content are inspected only where *Check tool results* is on, and then only after the model has read them (see above).
+Classifiers can be bypassed by adaptive attacks; the rules are the enforcement for what must never happen.
 
-**Fail open.** If the model is missing, damaged or slower than `guard.timeout_ms`, the message or call is allowed, the
+**Fail open** (unless the guard has *Block when Prompt Guard 2 cannot check* on). If the model is missing, damaged or
+slower than `guard.timeout_ms`, the message or call is allowed, the
 rules still apply, `guard.unavailable` is audited (on each change, then at most every 10 minutes) and administrators
 see a banner on every page until it is healthy again (*Check now* on Admin > Prompt guard re-tests it).
 `goose-web guard remove-model` on a running gateway takes effect at the next check (since 1.18.1): the gateway
@@ -1406,7 +1438,34 @@ recipe on the administrator's Windows account. Goose has two security features o
 in every front end. Goose Web configures them where Goose reads them, for every profile it knows: each member's
 isolated profile and the administrator's native profile. The two layers are independent; you can use either or both.
 
-**Admin > Prompt guard > Goose-native detection (every profile)** shows and changes all of it.
+**Admin > Prompt guard > Prompt Guard for ALL of Goose** (the first card on the page) shows and changes all of it.
+
+#### Prompt Guard for ALL of Goose: the switch and what it really covers (since 1.29.0, spec 043)
+
+The card's one primary button, **Turn ON / Turn OFF Prompt Guard for all of Goose**, is the switch for Goose itself:
+with it on, every Goose on this computer that uses a profile Goose Web knows - Goose Desktop, the goose CLI, scheduled
+recipes and every Goose Web chat - runs Goose's own prompt-injection detection, scored by the Prompt Guard 2 model this
+gateway serves, also for prompts that never pass through Goose Web. Below the button the card lists, row by row, what
+is covered right now and what is not (`goose-web security status` prints the same settings):
+
+| Row | Covered when | Why it matters |
+|---|---|---|
+| The administrator's Goose | applied through Goose's configuration API and nothing differs | Goose Desktop, the CLI and scheduled recipes of this Windows account read this profile. |
+| Locked in the Windows environment | `SECURITY_PROMPT_ENABLED_OVERRIDE=true` in the user environment | Goose 1.61 reads this variable before anything else, and any `SECURITY_*` variable beats `config.yaml`. With the pin, editing `config.yaml` (a person or an agent) cannot switch detection off for a Goose started afterwards. Members' and the administrator's Goose Web workers get it in their environment too. |
+| Environment variables that override it | none found | A `SECURITY_*` variable in the machine, user or gateway environment that switches detection or the classifier off, raises the threshold or points at another classifier. Remove it: it beats `config.yaml`. |
+| Prompt Guard 2 endpoint | listening | Also shows when a Goose last asked it - proof that Goose uses it. While the gateway is stopped, Goose falls back to its patterns only (fail open). |
+| Code Mode (`execute_javascript`) | switched off, or not on | Goose's Code Mode lets the model call any tool - `shell` included - from JavaScript, and NONE of Goose's checks sees those inner calls: not the detection, not the adversary reviewer, not the approval prompts (read in the source of 1.61.1 and 1.62.0). **Switch Code Mode off for all of Goose** closes it: off in the administrator's Goose through Goose's extensions API, pinned off for every member (a member's request to switch it on is refused with the reason); switching it back restores what was there. |
+| Scheduled recipes and other unattended runs | adversary review on for the administrator's profile | In a headless `goose run` in Auto mode (every scheduled recipe) Goose only LOGS a finding and runs the command. Only an adversary BLOCK stops it there - at the cost of one more model call per reviewed tool call. |
+| Members' Goose Web chats | detection on | Written before every start of their agent and pinned in its environment; a member or an agent cannot switch it off. |
+| Tools Goose itself does not check | (note) | Goose's detection looks at its `shell` tool only; other command tools are covered by the adversary reviewer (the tools on its list) and, in Goose Web chats, by the gateway guard (9.10). |
+
+**Re-checked every few minutes.** The administrator's profile, the pin and Code Mode are compared with the settings at
+start and every `guard.native_check_minutes` (5). A check that finds nothing reads `config.yaml` and the registry and
+does not start Goose; a change made elsewhere is put back, audited (`goosesec.native`) and shown to administrators.
+The ownership rules below apply to the pin too: a value someone else set is kept and reported (*Take over the
+environment switch* replaces it); switching off removes only what Goose Web wrote. `goose-web security off` removes
+the pin at once (the rest at the next gateway start). `guard.native_env: false` keeps Goose Web out of the user
+environment entirely.
 
 #### Prompt injection detection (on by default)
 
@@ -1422,7 +1481,8 @@ classification endpoint, which scores them with the Prompt Guard 2 model of 9.10
 | Score recent messages with Prompt Guard 2 | on | `SECURITY_PROMPT_CLASSIFIER_ENABLED`, `..._ENDPOINT` (`http://127.0.0.1:8711/classify`) and `..._TOKEN`. |
 
 What it does and does not do. This is how Goose 1.57 and 1.59 behave (read in their source and measured), and it
-differs from Goose's public guides in places:
+differs from Goose's public guides in places. Re-read in the source of 1.61.1 and 1.62.0 for 1.29.0: the security
+modules are byte-identical; what is new is the override variable and the Code Mode gap in the table above:
 
 - Only the tool named `shell` is inspected. Other tools, and extensions' own tools, are not.
 - The classifier is sent the last 10 **user messages** of the chat, one request each, on every shell command. It is
@@ -2697,6 +2757,23 @@ while this chat was running* after the restart.
 After the upgrade, ask users to reload the page (a hard refresh if the old UI still shows, see
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
 
+**From the browser (since 1.29.0, spec 044).** Admin > Settings > **Updates** shows the installed version and where
+updates come from; **Check for updates** asks the repository for its release tags (`v<major>.<minor>.<patch>`, with
+`git ls-remote`: nothing is written to the clone), and **Update to <version>** - after you enter your password again
+(an account without a password here: a current authenticator code) - starts exactly this script in the background:
+`scripts\upgrade.ps1 -Ref <the release's commit> -Detached -WaitHours <update.wait_hours>`. Everything above then
+happens as described: it waits until nothing runs (up to 12 hours by default; it never interrupts chats), backs up,
+updates, checks and restarts; if a check fails the gateway keeps running the current version. The page shows the
+script's progress lines and result, also after the restart, and the outcome is audited (`update.start`, then
+`update.done` / `update.failed` at the next start; `update.check`). `goose-web update check|status` does the same from
+the command line. Rules: only a release NEWER than the running one is offered (downgrade with the script); updates come
+only from `update.repository` (config.yaml), and the install folder's git `origin` must be that repository; the exact
+commit the check found is installed, so a tag moved in between cannot swap the code; five wrong passwords in 15 minutes
+lock the button for that administrator for 15 minutes; a gateway running elevated, or an install that is not a git
+clone, is told why it cannot update this way. Trust: the code comes from the configured repository over git, as with
+`git pull`. `update.require_signed_tags: true` also requires `git verify-tag` to pass (signed release tags only).
+`update.enabled: false` hides the button's action.
+
 Database schema changes are applied automatically when the gateway (or a console command) opens the database; the
 version is kept in the `meta` table (`schema_version`, currently 4). Column migrations only add nullable columns
 and indexes. The upgrade to 1.5.0 also converts team policies and memberships once (section 9.8), so back up the
@@ -2706,6 +2783,8 @@ database first. Keep the pre-upgrade database backup as your rollback path.
 
 Update the goose CLI or Goose Desktop as usual. Workers use the new binary the next time they start: restart them in
 Admin > System, or restart the gateway (the goose version shown in Admin > System is read at gateway start).
+After a Goose upgrade run the real-Goose checks of 9.11 ("After a Goose upgrade") and look at Admin > Prompt guard:
+the coverage list says whether the new Goose still uses the endpoint.
 `goose.binary` pins a specific binary; when it is empty the gateway uses `goose` on `PATH`, then the usual install
 locations.
 

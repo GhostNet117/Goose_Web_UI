@@ -2054,11 +2054,17 @@ def _goosesec_view(c: Ctx) -> dict:
     """Goose's own prompt injection detection and adversary mode: the settings, where they apply and their state."""
     from . import goosesec
     members = [u for u in c.db.users() if not u["disabled"] and not c.profiles.is_native(u)]
+    try:   # spec 043: what Goose really enforces on this computer, row by row (reads only)
+        cov = goosesec.coverage(c)
+    except Exception as e:
+        log.exception("goose security: coverage")
+        cov = {"overall": "unknown", "rows": [], "gaps": 0, "error": f"{e.__class__.__name__}"}
     return {"settings": goosesec.load(c.db), "chosen": goosesec.chosen(c.db), "defaults": goosesec.DEFAULTS,
             "listener": c.classify.describe() if c.classify is not None else None,
             "native": goosesec.native_state(c.db), "hasNative": bool(c.profiles._native_admin()),
             "nativeManaged": goosesec.native_managed(c.settings),
-            "members": len(members), "gooseVersion": c.goose_version,
+            "members": len(members), "gooseVersion": c.goose_version, "coverage": cov,
+            "checkMinutes": c.settings.get("guard", "native_check_minutes", 5),
             "limits": {"rulesChars": goosesec.MAX_RULES_CHARS, "tools": goosesec.MAX_TOOLS}}
 
 
@@ -2114,6 +2120,59 @@ async def admin_goose_security_rotate(request: Request):
     c.audit(request, "goosesec.rotate", admin)
     applied = await _goosesec_apply(c)
     return ok({**_goosesec_view(c), "applied": applied})
+
+
+# ====================================================================== admin: update from the browser (spec 044)
+def _update_view(c: Ctx) -> dict:
+    from . import selfupdate as su
+    return {"describe": su.describe(c.settings), "check": su.last_check(), "status": su.status(c.settings)}
+
+
+async def admin_update(request: Request):
+    c = ctx(request)
+    c.require(request, admin=True)
+    return ok(await asyncio.to_thread(_update_view, c))
+
+
+async def admin_update_check(request: Request):
+    """Ask the configured repository for its newest release (git ls-remote: nothing is written)."""
+    from . import selfupdate as su
+    c = ctx(request)
+    admin = c.require(request, admin=True).user
+    res = await asyncio.to_thread(su.check, c.settings, True)
+    c.audit(request, "update.check", admin, detail={
+        "supported": res.get("supported"), "available": res.get("available"),
+        "latest": (res.get("latest") or {}).get("version"), "error": str(res.get("error") or "")[:200]},
+        ok=bool(res.get("checked")) or not res.get("supported"))
+    return ok({**await asyncio.to_thread(_update_view, c), "check": res})
+
+
+async def admin_update_start(request: Request):
+    """Start the upgrade to the newest release: the administrator's password again (or a current authenticator code
+    for an account without a password here), then scripts/upgrade.ps1 detached with the checked commit."""
+    from . import selfupdate as su
+    c = ctx(request)
+    admin = c.require(request, admin=True).user
+    b = await body_json(request, 16 * 1024)
+    if not su.reauth_allowed(admin["username"]):
+        c.audit(request, "update.start", admin, ok=False, detail={"reason": "too many wrong passwords"})
+        raise HTTPError(429, "too_many", "Too many wrong passwords. Try again in 15 minutes.")
+    if not await asyncio.to_thread(c.auth.reauthenticate, admin, str(b.get("password") or ""),
+                                   str(b.get("code") or "")):
+        su.note_failed_reauth(admin["username"])
+        c.audit(request, "update.start", admin, ok=False, detail={"reason": "re-authentication failed"})
+        if admin["auth_source"] in ("local", "ldap"):
+            raise HTTPError(400, "wrong_password", "Password is not correct")
+        raise HTTPError(400, "totp_invalid", "Enter a current code from your authenticator app")
+    try:
+        st = await asyncio.to_thread(su.start, c.settings, tag=str(b.get("tag") or ""),
+                                     commit=str(b.get("commit") or ""), by=str(admin["username"]))
+    except su.UpdateError as e:
+        c.audit(request, "update.start", admin, ok=False, detail={"reason": str(e)[:300]})
+        raise HTTPError(409, "update_refused", str(e))
+    c.audit(request, "update.start", admin, target=st["tag"],
+            detail={"from": st["from"], "to": st["to"], "commit": st["commit"]})
+    return ok(await asyncio.to_thread(_update_view, c))
 
 
 # ====================================================================== admin: prompt guard (spec 018)
@@ -2645,6 +2704,9 @@ routes = [
     Route("/api/admin/goose-security", admin_goose_security, methods=["GET", "PUT"]),
     Route("/api/admin/goose-security/check", admin_goose_security_check, methods=["POST"]),
     Route("/api/admin/goose-security/rotate", admin_goose_security_rotate, methods=["POST"]),
+    Route("/api/admin/update", admin_update, methods=["GET"]),
+    Route("/api/admin/update/check", admin_update_check, methods=["POST"]),
+    Route("/api/admin/update/start", admin_update_start, methods=["POST"]),
     Route("/api/admin/guard", admin_guard, methods=["GET", "PUT"]),
     Route("/api/admin/guard/check", admin_guard_check, methods=["POST"]),
     Route("/api/admin/guard/test", admin_guard_test, methods=["POST"]),

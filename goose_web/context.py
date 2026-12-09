@@ -155,10 +155,12 @@ class Ctx:
 
     # ---------------------------------------------------------- users / profiles / policy
     def policy_for(self, user: dict) -> dict:
-        from . import useritems
+        from . import goosesec, useritems
         teams = self.db.user_teams(user["id"])
         # spec 038: plus the providers given to this person alone (in the socket's rights fingerprint too)
-        p = pol.effective_policy(user, teams, grants=useritems.grants(self.db, user["id"]))
+        # spec 043: without Code Mode while an administrator has switched it off for every profile
+        p = pol.effective_policy(user, teams, grants=useritems.grants(self.db, user["id"]),
+                                 code_mode=not goosesec.code_mode_blocked(self.db))
         if teams and user.get("role") != "admin":
             folder = self.profiles.ensure_team_folder(teams[0])
             p["team_folder"] = str(folder or self.profiles.team_folder(teams[0]))

@@ -1,5 +1,5 @@
 // Admin console: users, teams (+policy, items), hints library, auth providers, settings, system, ownership, host tasks, audit, logs.
-import { h, btn, iconBtn, pageHeader, toast, toastError, confirmDialog, modal, empty, skeleton, banner, errMsg, input, textarea, field, tabs, toggle, select, checkbox, table, section, debounce, prettyJson, relTime, fmtDateTime, copyBtn, spinner, actionBtn, menu, badge } from '../ui.js';
+import { h, btn, iconBtn, pageHeader, toast, toastError, confirmDialog, promptDialog, modal, empty, skeleton, banner, errMsg, input, textarea, field, tabs, toggle, select, checkbox, table, section, debounce, prettyJson, relTime, fmtDateTime, copyBtn, spinner, actionBtn, menu, badge } from '../ui.js';
 import { icon } from '../icons.js';
 import { GET, POST, PUT, PATCH, DEL, qs } from '../api.js';
 import { rpc, G } from '../rpc.js';
@@ -190,7 +190,10 @@ const EXPERIENCE = [
   { id: 'other', title: 'Other', flags: ['prompts_edit', 'config_edit', 'notify_webhook', 'require_totp'] },
   { id: 'guard', title: 'Prompt guard', flags: [] },
 ];
-const GUARD_DEFAULT = { enabled: false, check_input: true, rulesets: [], trusted_extensions: [], on_block: 'notify', auto_approve: false, threshold: null };
+const GUARD_DEFAULT = { enabled: false, check_input: true, rulesets: [], trusted_extensions: [], on_block: 'notify', auto_approve: false, threshold: null, fail_closed: false, check_results: false };
+// Spec 043 (taken from a stricter guard deployment): the two switches a team guard and the administrators' guard share.
+const GUARD_FAIL_CLOSED = ['Block when Prompt Guard 2 cannot check', 'Fail closed: while the classifier is down or too slow, a message or tool call it would have scored is refused instead of allowed. Off = allowed, audited as guard.unavailable, admins see a banner.'];
+const GUARD_RESULTS = ['Check tool results', 'Score what tools return (web pages, files, documents, command output). A result that looks like a prompt injection stops the turn, and the agent\'s next tool calls are refused until the person writes again. Costs classifier time on every tool result of a guarded chat.'];
 const ON_BLOCK = [{ value: 'notify', label: 'Drop it and tell the user' }, { value: 'silent', label: 'Drop it silently' }];
 async function loadGuardSets() { return arr(await GET('/api/admin/guard/rulesets'), 'rulesets'); }
 
@@ -204,9 +207,11 @@ function teamGuardEditor(g0, sets) {
   // closeout 2026-11-11 F3: the team's own classifier threshold (empty = the global guard.threshold)
   const thr = input({ type: 'number', min: '0.5', max: '0.99', step: '0.01', class: 'inp inp-sm', value: g.threshold != null ? String(g.threshold) : '', placeholder: 'global', 'aria-label': 'Classifier threshold', 'data-guard-threshold': '1' });
   const el = h('div', { class: 'stack-sm' },
-    h('div', { class: 'muted small' }, 'Checks what members type and the arguments of the tool calls Goose asks permission for (never tool results). Rules run first; the local Prompt Guard 2 22M classifier (Built with Llama) checks the free text. Members of a guarded team use Approve: Auto and Smart approve are switched off, and tools cannot be set to "always allow".'),
+    h('div', { class: 'muted small' }, 'Goose Web chats of this team only (Goose\'s own detection for all of Goose is switched on in Admin > Prompt guard). Checks what members type, the arguments of the tool calls Goose asks permission for and, if switched on below, what tools return. Rules run first; the local Prompt Guard 2 22M classifier (Built with Llama) checks the free text. Members of a guarded team use Approve: Auto and Smart approve are switched off, and tools cannot be set to "always allow".'),
     row('Prompt guard on', 'Off by default. Applies to every member of this team.', 'enabled'),
-    row('Check what members type', 'Block a message the classifier flags as prompt injection.', 'check_input'),
+    row('Check what members type', 'Block a message the classifier flags as prompt injection - also when it is split over several messages of the same chat.', 'check_input'),
+    row(GUARD_RESULTS[0], GUARD_RESULTS[1], 'check_results'),
+    row(GUARD_FAIL_CLOSED[0], GUARD_FAIL_CLOSED[1], 'fail_closed'),
     field('Classifier threshold', thr, 'Block when the classifier scores at least this, 0.5 to 0.99 (prompts and tool-call arguments of this team). Empty = the global threshold (config.yaml guard.threshold, 0.5 by default). Raise it only for a team whose normal wording scores high (security-operations prompts can): try real prompts in Admin > Prompt guard > Test first.'),
     row('Guarded auto', 'Approve tool calls that pass the guard automatically (members do not see a card for them).', 'auto_approve'),
     field('Rule sets', rs.el, 'Deterministic rules on tool-call arguments (and prompts, if a rule says so). Edit them in Admin > Prompt guard.'),
@@ -826,8 +831,10 @@ function guardTab(body) {
   const testEl = h('div');
   const nativeSecEl = h('div', null, skeleton(3));
   body.replaceChildren(
-    h('div', { class: 'row' }, h('p', { class: 'muted grow' }, 'Checks what guarded users type and the arguments of the tool calls Goose asks permission for - never tool results. Deterministic rule sets run first; the local Prompt Guard 2 22M classifier checks the free text. Turn it on per team in Teams & policy > Experience > Prompt guard.')),
-    section('Goose-native detection (every profile)', null, nativeSecEl),
+    // Spec 043: the card that switches Prompt Guard on or off for ALL of Goose comes first
+    nativeSecEl,
+    h('h2', { class: 'exp-title', 'data-guard-gateway-title': '1' }, 'Goose Web chats only: the gateway guard (per team)'),
+    h('div', { class: 'row' }, h('p', { class: 'muted grow' }, 'An extra layer for chats that pass through Goose Web: it checks what guarded users type, the arguments of the tool calls Goose asks permission for and - where a guard says so - what tools return. Deterministic rule sets run first; the local Prompt Guard 2 22M classifier checks the free text. Turn it on per team in Teams & policy > Experience > Prompt guard. It does not cover Goose Desktop, the goose CLI or scheduled recipes: the card above does.')),
     section('Classifier', null, statusEl),
     section('Administrators', null, adminEl),
     h('div', { class: 'row' }, h('h3', { class: 'exp-title grow' }, 'Rule sets'),
@@ -859,7 +866,7 @@ function guardTab(body) {
   const fmtScore = (x) => x ? (x.score == null ? x.status : x.score + (x.latencyMs != null ? ' (' + x.latencyMs + ' ms)' : '')) : '-';
 
   const drawAdmin = () => {
-    const a = { enabled: false, check_input: true, rulesets: [], on_block: 'notify', ...(data.admin || {}) };
+    const a = { enabled: false, check_input: true, rulesets: [], on_block: 'notify', fail_closed: false, check_results: false, ...(data.admin || {}) };
     const row = (label, sub, key) => h('div', { class: 'set-row' }, h('div', { class: 'grow' }, h('div', null, label), h('div', { class: 'muted small' }, sub)), toggle(!!a[key], (v) => { a[key] = v; }));
     const rs = multiPick(data.rulesets.map((s) => ({ value: s.id, label: s.name, sub: s.ruleCount + ' rules' })), a.rulesets, { empty: 'No rule sets' });
     const ob = select(ON_BLOCK, a.on_block, { class: 'inp' });
@@ -867,6 +874,8 @@ function guardTab(body) {
       h('div', { class: 'muted small' }, 'Administrators are not in a team. In Auto mode they bypass the guard (Goose does not ask before tool calls); in Approve they get the same controls as a guarded team; a Smart approve chat is refused while this is on. Tools an administrator set to "always allow" earlier are not asked about, so the guard does not see them.'),
       row('Prompt guard for administrators', 'Off by default.', 'enabled'),
       row('Check what administrators type', 'Block a message the classifier flags as prompt injection (not in Auto mode).', 'check_input'),
+      row(GUARD_RESULTS[0], GUARD_RESULTS[1] + ' Not in Auto mode.', 'check_results'),
+      row(GUARD_FAIL_CLOSED[0], GUARD_FAIL_CLOSED[1], 'fail_closed'),
       field('Rule sets', rs.el), field('When something is blocked', ob),
       h('div', { class: 'row' }, actionBtn('Save', async () => { const r = await PUT('/api/admin/guard', { admin: { ...a, rulesets: rs.get(), on_block: ob.value } }); data = r; drawAll(); }, { variant: 'primary', size: 'sm', success: 'Saved' }))));
   };
@@ -952,9 +961,13 @@ const LISTENER_STATE = { listening: ['ok', 'Endpoint listening'], off: ['accent'
 function gooseSecurity(el) {
   let data = null;
   const fmt = (x) => x ? (x.status === 200 ? x.score + ' (' + x.latencyMs + ' ms)' : 'HTTP ' + x.status) : '-';
+  // Spec 043: what Goose really enforces, row by row (goosesec.coverage)
+  const COVERAGE_STATE = { ok: ['ok', 'covered'], gap: ['warn', 'gap'], off: ['accent', 'off'], info: ['info', 'note'] };
+  const OVERALL = { on: ['ok', 'ON for all of Goose'], gaps: ['warn', 'ON for all of Goose - with gaps'], off: ['err', 'OFF for all of Goose'], unknown: ['info', 'Unknown'] };
   const draw = () => {
     const s = JSON.parse(JSON.stringify(data.settings)); const adv = s.adversary;
     const l = data.listener || {}; const n = data.native;
+    const cov = data.coverage || { overall: 'unknown', rows: [] };
     const [lk, ll] = LISTENER_STATE[l.state] || ['info', l.state || 'unknown'];
     const row = (label, sub, obj, key) => h('div', { class: 'set-row' }, h('div', { class: 'grow' }, h('div', null, label), h('div', { class: 'muted small' }, sub)), toggle(!!obj[key], (v) => { obj[key] = v; }, { label }));
     const thr = input({ type: 'number', min: '0.01', max: '1', step: '0.01', class: 'inp inp-sm', value: String(s.threshold), 'aria-label': 'Detection threshold', 'data-goosesec-threshold': '1' });
@@ -963,49 +976,87 @@ function gooseSecurity(el) {
     const res = h('div');
     const save = async (extra) => {
       const t = parseFloat(thr.value);
-      data = await PUT('/api/admin/goose-security', { settings: { enabled: s.enabled, classifier: s.classifier, threshold: Number.isFinite(t) ? t : s.threshold, adversary: { members: adv.members, native: adv.native, tools: tools.value, rules: rules.value } }, ...(extra || {}) });
+      data = await PUT('/api/admin/goose-security', { settings: { enabled: s.enabled, classifier: s.classifier, threshold: Number.isFinite(t) ? t : s.threshold, pinEnvironment: s.pinEnvironment !== false, blockCodeMode: !!s.blockCodeMode, adversary: { members: adv.members, native: adv.native, tools: tools.value, rules: rules.value } }, ...(extra || {}) });
       draw();
     };
     const nativeLine = !data.hasNative ? 'No administrator uses a native Goose profile.'
       : data.nativeManaged === false ? 'Not managed: guard.native_profile is false in config.yaml, so Goose Web does not change that profile.'
       : !n ? 'Not applied yet (done when the gateway starts, or with Apply now).'
         : (n.ok ? 'Applied ' : 'NOT applied ') + fmtDateTime(n.at * 1000) + ' (Goose ' + (n.goose || '?') + ')' + (n.error ? ': ' + n.error : '');
-    el.replaceChildren(h('div', { class: 'stack-sm' },
-      h('div', { class: 'muted small' }, 'These are Goose\'s own checks. They run inside the agent, so they also cover chats that never pass through Goose Web: Goose Desktop, the goose CLI and scheduled recipes on the administrator\'s Windows account. Goose Web writes the settings for every member\'s profile and for the administrator\'s Goose profile. They are separate from the rule sets below.'),
+    // ---- THE switch (R1): one primary button that says what it does
+    const [ok_, ol] = OVERALL[cov.overall] || ['info', cov.overall || '?'];
+    const master = s.enabled
+      ? actionBtn('Turn OFF Prompt Guard for all of Goose', async () => {
+        if (!(await confirmDialog({ title: 'Turn off Prompt Guard for all of Goose?', message: 'Goose Web removes the prompt-injection settings it wrote from every Goose profile - every member and the administrator\'s Goose (Goose Desktop, the goose CLI, scheduled recipes) - removes the switch it pinned in the Windows environment and turns adversary review off. Goose Desktop and running CLI sessions pick this up at their next start.', confirmText: 'Turn off', danger: true }))) return;
+        s.enabled = false; adv.members = false; adv.native = false; await save();
+      }, { variant: 'danger-soft', success: 'Prompt Guard is off for all of Goose' })
+      : actionBtn('Turn ON Prompt Guard for all of Goose', async () => {
+        if (!(await confirmDialog({ title: 'Turn on Prompt Guard for all of Goose?', message: 'Goose Web writes Goose\'s own prompt-injection detection, scored by Prompt Guard 2 on this computer, into EVERY Goose profile it knows: every member, and the administrator\'s Goose - the one Goose Desktop, the goose CLI and scheduled recipes on this Windows account use (through Goose\'s own configuration API). It pins the switch in the Windows user environment, where Goose reads it first, and re-checks it every few minutes, putting back a change made anywhere else. Goose Desktop picks it up at its next start.', confirmText: 'Turn on' }))) return;
+        s.enabled = true; s.classifier = true; await save();
+      }, { variant: 'primary', success: 'Prompt Guard is on for all of Goose' });
+    const rowsOf = (cov.rows || []).map((r) => {
+      const [k, t] = COVERAGE_STATE[r.state] || ['info', r.state];
+      return h('div', { class: 'set-row', 'data-coverage': r.id }, badge(t, k), h('div', { class: 'grow' }, h('div', null, r.title), h('div', { class: 'muted small' }, r.detail)));
+    });
+    const byId = Object.fromEntries((cov.rows || []).map((r) => [r.id, r]));
+    const fixes = [];
+    if (s.enabled && byId.codeMode && byId.codeMode.state === 'gap' && !s.blockCodeMode) {
+      fixes.push(actionBtn('Switch Code Mode off for all of Goose', async () => {
+        if (!(await confirmDialog({ title: 'Switch Code Mode off?', message: 'Code Mode (execute_javascript) lets the model call shell and every other tool from JavaScript, and none of those calls is checked by Goose\'s prompt-injection detection, its adversary reviewer or its approval prompts. Goose Web switches it off in the administrator\'s Goose through Goose\'s extensions API and pins it off for every member while Prompt Guard is on. Switching this off again restores it as it was.', confirmText: 'Switch it off' }))) return;
+        s.blockCodeMode = true; await save();
+      }, { size: 'sm', variant: 'primary', success: 'Code Mode is off' }));
+    }
+    if (s.enabled && byId.pin && byId.pin.state === 'gap' && n && Array.isArray(n.envForeign) && n.envForeign.length) {
+      fixes.push(actionBtn('Take over the environment switch', async () => {
+        if (await confirmDialog({ title: 'Replace the value someone else set?', message: 'Goose Web sets ' + n.envForeign.join(', ') + ' to true in the Windows user environment and keeps it there. The previous value is recorded in the activity log.', confirmText: 'Replace', danger: true })) await save({ adoptNative: true });
+      }, { size: 'sm' }));
+    }
+    const hero = h('div', { class: 'card stack-sm', 'data-goosesec-hero': '1' },
+      h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Prompt Guard for ALL of Goose'), badge(ol, ok_)),
+      h('div', { class: 'muted small' }, 'This is the switch for Goose itself. With it on, Goose Desktop, the goose CLI, scheduled recipes and every Goose Web chat on this computer use Goose\'s own prompt-injection detection, scored by the Prompt Guard 2 model this gateway serves - also for prompts that never pass through Goose Web. The list below says what is covered right now and what is not.'),
+      h('div', { class: 'row' }, master, actionBtn('Apply now', () => save(), { size: 'sm', success: 'Applied' }),
+        h('span', { class: 'muted small grow' }, (data.chosen ? '' : 'Running on the defaults. ') + 'Re-checked every ' + (data.checkMinutes || 5) + ' min; changes made elsewhere are put back.')),
+      cov.error ? banner('warn', 'The coverage could not be worked out (' + cov.error + ').') : null,
+      h('div', { class: 'stack-sm', 'data-goosesec-coverage': '1' }, ...rowsOf),
+      fixes.length ? h('div', { class: 'row' }, ...fixes) : null);
+    // ---- the details, as before (spec 026) plus the two spec 043 switches
+    const advanced = h('details', { class: 'card stack-sm', 'data-goosesec-settings': '1' },
+      h('summary', null, 'Settings: classifier, threshold, environment pin, Code Mode, adversary review'),
       h('div', { class: 'row' }, badge(ll, lk), h('span', { class: 'muted small grow' }, l.endpoint ? l.endpoint + ' - this computer only, one token per profile' : (l.reason || 'No classification endpoint: Goose uses its patterns only.')),
         actionBtn('Check now', async () => {
           const r = await POST('/api/admin/goose-security/check', {});
           res.replaceChildren(r.ok ? h('div', { class: 'muted small' }, 'Asked the way Goose asks. Benign sample: ' + fmt(r.benign) + ' - injection sample: ' + fmt(r.injection) + ' - without a token: HTTP ' + r.withoutToken)
             : banner('error', 'The endpoint did not answer as expected: ' + (r.error || '') + ' (benign ' + fmt(r.benign) + ', injection ' + fmt(r.injection) + ')'));
         }, { size: 'sm', icon: 'activity' })),
+      res,
       l.state === 'unavailable' ? banner('warn', (l.reason || 'The classification endpoint is not available.') + ' Goose still checks shell commands against its patterns; no chat text is sent anywhere.') : null,
-      row('Prompt injection detection', 'Goose checks every shell command against its threat patterns and asks before running a match, also in Auto mode. In an unattended run (a scheduled recipe in Auto mode) Goose allows the command and only logs the finding.', s, 'enabled'),
+      row('Prompt injection detection', 'Goose checks every shell command against its threat patterns and asks before running a match, also in Auto mode. In an unattended run (a scheduled recipe in Auto mode) Goose allows the command and only logs the finding - adversary review below turns that into a block.', s, 'enabled'),
       row('Score recent messages with Prompt Guard 2', 'On every shell command Goose sends the chat\'s recent user messages (never the command) to the endpoint above. A high score can only raise a pattern finding; it never lowers one.', s, 'classifier'),
       field('Threshold', thr, 'A finding at or above this asks for approval. 0.01 to 1.0, lower is stricter. Goose\'s default is 0.8.'),
+      row('Pin the switch in the environment', 'SECURITY_PROMPT_ENABLED_OVERRIDE=true in every Goose Web worker and in the administrator\'s Windows user environment, where Goose reads it before config.yaml: editing config.yaml cannot switch detection off. Goose Desktop picks it up at its next start.', s, 'pinEnvironment'),
+      row('Switch Code Mode off while Prompt Guard is on', 'Code Mode (execute_javascript) calls other tools - shell included - from JavaScript, and Goose checks none of those calls. On: switched off in the administrator\'s Goose and pinned off for every member; off again restores it as it was.', s, 'blockCodeMode'),
       h('div', { class: 'muted small' }, 'Members: ' + data.members + ' profile(s), written before every start of their agent; a member cannot change these settings. Administrator\'s Goose profile: ' + nativeLine),
-      n && n.ok === false ? banner('warn', 'The administrator\'s Goose profile was not updated. Goose keeps running with its previous settings; the gateway tries again at its next start.') : null,
+      n && n.ok === false ? banner('warn', 'The administrator\'s Goose profile was not updated. Goose keeps running with its previous settings; the gateway tries again at its next check.') : null,
       n && Array.isArray(n.foreign) && n.foreign.length ? banner('info', 'Kept as you set them in the administrator\'s Goose profile (Goose Web did not write these): ' + n.foreign.join(', ') + '. ', actionBtn('Take them over', async () => {
         if (await confirmDialog({ title: 'Replace your own Goose settings?', message: 'Goose Web replaces these values with the ones on this page. The previous values are saved to the backups folder first (a token is not).', confirmText: 'Replace', danger: true })) await save({ adoptNative: true });
       }, { size: 'sm' })) : null,
       n && n.putBack && Array.isArray(n.putBack.keys) && n.putBack.keys.length ? banner('warn', 'Put back on ' + fmtDateTime(n.putBack.at * 1000) + ' after a change made outside this page: ' + n.putBack.keys.join(', ') + '. Goose Web keeps the settings it wrote in the administrator\'s Goose profile; the values it replaced are in the backups folder (native-security). To turn the protection down for that profile, do it here.') : null,
       h('h3', { class: 'exp-title' }, 'Adversary mode'),
-      h('div', { class: 'muted small' }, 'A second model call reviews a tool call against the rules below before it runs, knowing what the user asked for. Think before turning it on: a BLOCK cannot be overridden by anyone, it also stops unattended runs such as scheduled recipes, and every reviewed call costs one more model call on the chat\'s own provider. If the reviewer fails the call is allowed.'),
+      h('div', { class: 'muted small' }, 'A second model call reviews a tool call against the rules below before it runs, knowing what the user asked for. It is the only check that BLOCKS in unattended runs such as scheduled recipes. Think before turning it on: a BLOCK cannot be overridden by anyone, and every reviewed call costs one more model call on the chat\'s own provider. If the reviewer fails the call is allowed. While Code Mode stays on, add execute_javascript to the reviewed tools: the reviewer then reads the JavaScript.'),
       row('Review members\' tool calls', 'Writes adversary.md into every member\'s Goose profile.', adv, 'members'),
       data.hasNative ? row('Review the administrator\'s tool calls', 'Writes adversary.md into the administrator\'s Goose profile: Goose Web, Goose Desktop, the CLI and scheduled recipes on that Windows account.', adv, 'native') : null,
       n && n.adversary === 'foreign' ? banner('warn', 'The administrator\'s Goose profile has an adversary.md that Goose Web did not write. It is kept as it is, and adversary mode is on with that file\'s rules. ', actionBtn('Replace it with the rules below', async () => {
         if (await confirmDialog({ title: 'Replace adversary.md?', message: 'The existing file is copied to the backups folder first.', confirmText: 'Replace', danger: true })) { adv.native = true; await save({ adoptNative: true }); }
       }, { size: 'sm' })) : null,
-      field('Reviewed tools', tools, 'Exact tool names, separated by commas. Goose reviews only these; the default is shell. An extension\'s tool is named <extension>__<tool>.'),
+      field('Reviewed tools', tools, 'Exact tool names, separated by commas. Goose reviews only these; the default is shell. An extension\'s tool is named <extension>__<tool>; Code Mode\'s is execute_javascript.'),
       field('Rules', rules, 'Plain language. Say what to BLOCK and what to ALLOW; vague rules block normal work.'),
       h('div', { class: 'row' },
         actionBtn('Save and apply', () => save(), { variant: 'primary', size: 'sm', success: 'Saved and applied' }),
-        actionBtn('Apply now', () => save(), { size: 'sm', success: 'Applied' }),
         actionBtn('Replace all tokens', async () => {
           if (await confirmDialog({ title: 'Replace every classifier token?', message: 'Every profile gets a new token at once. Use this if a token may have been seen by someone else.', confirmText: 'Replace' })) { data = await POST('/api/admin/goose-security/rotate', {}); draw(); toast('Tokens replaced', { kind: 'success' }); }
-        }, { size: 'sm' }),
-        h('span', { class: 'muted small grow' }, data.chosen ? '' : 'Running on the defaults (nothing saved yet).')),
-      h('div', { class: 'muted small' }, 'Goose reads the classifier settings and adversary.md when it starts. Members\' agents restart on their own when they are idle; Goose Desktop and running CLI sessions pick them up at their next start.'),
-      res));
+        }, { size: 'sm' })),
+      h('div', { class: 'muted small' }, 'Goose reads the classifier settings and adversary.md when it starts. Members\' agents restart on their own when they are idle; Goose Desktop and running CLI sessions pick them up at their next start.'));
+    el.replaceChildren(h('div', { class: 'stack' }, hero, advanced));
   };
   (async () => {
     try { data = await GET('/api/admin/goose-security'); draw(); } catch (e) { el.replaceChildren(banner('error', errMsg(e))); }
@@ -1059,6 +1110,59 @@ function authTab(body) {
 }
 
 // ===================================================================== Settings
+// Spec 044: update Goose Web from the browser. The server finds the newest release of the configured repository and
+// starts scripts\upgrade.ps1 (detached) with its commit after the administrator re-enters the password.
+const UPDATE_STATE = { idle: ['info', 'No update started from here'], starting: ['accent', 'Starting'], running: ['accent', 'Running - waits until nothing runs in Goose Web'], done: ['ok', 'Done'], failed: ['err', 'Failed'], unknown: ['warn', 'Unknown'] };
+
+function updatesSection() {
+  const box = h('div', { class: 'card stack-sm', 'data-updates': '1' }, skeleton(2));
+  let data = null, timer = null;
+  const poll = () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      if (!box.isConnected) return;
+      try { data = await GET('/api/admin/update'); draw(); } catch { /* the gateway is restarting: try again */ }
+      const st = data && data.status ? data.status.state : '';
+      if (st === 'starting' || st === 'running') poll();
+    }, 10000);
+  };
+  const draw = () => {
+    const d = data.describe || {}; const c = data.check; const st = data.status || { state: 'idle' };
+    const [sk, sl] = UPDATE_STATE[st.state] || ['info', st.state];
+    const latest = c && c.latest;
+    const out = [h('div', { class: 'row' }, h('div', { class: 'grow' }, h('strong', null, 'Goose Web ' + (d.current || '')),
+      h('div', { class: 'muted small' }, 'Updates come from ' + (d.repository || '?') + (d.origin ? ' (this installation\'s git origin: ' + d.origin + ')' : '') + '. Only a newer release is offered; the update keeps every chat, setting, team and user.')),
+    d.supported ? actionBtn('Check for updates', async () => { data = await POST('/api/admin/update/check', {}); draw(); }, { size: 'sm', icon: 'refresh' }) : null)];
+    if (!d.supported) out.push(banner('info', d.reason || 'This installation cannot update itself from the browser.'));
+    if (c && c.error) out.push(banner('warn', c.error));
+    if (c && c.checked && !latest) out.push(h('div', { class: 'muted small' }, 'The repository has no release yet.'));
+    if (latest && !c.available) out.push(h('div', { class: 'muted small' }, 'This is the newest release (' + latest.version + '; checked ' + fmtDateTime(c.at * 1000) + ').'));
+    if (latest && c.available) {
+      out.push(h('div', { class: 'row' }, badge('Goose Web ' + latest.version + ' is available', 'accent'),
+        latest.notes ? h('a', { href: latest.notes, target: '_blank', rel: 'noopener noreferrer' }, 'Release notes') : null,
+        h('span', { class: 'grow' }),
+        actionBtn('Update to ' + latest.version, async () => {
+          const pw = await promptDialog({ title: 'Update Goose Web to ' + latest.version, label: 'Confirm with your password (an account without a password here: a current authenticator code)', confirmText: 'Update', type: 'password', autocomplete: 'current-password',
+            hint: 'Runs scripts\\upgrade.ps1 in the background: it waits up to ' + (d.waitHours || 12) + ' h until nothing runs in Goose Web, backs up the database and config.yaml, installs ' + latest.tag + ' (commit ' + String(latest.commit).slice(0, 12) + '), runs its checks and restarts the gateway. If a check fails the gateway keeps running the current version.',
+            validate: (v) => v ? '' : 'Required' });
+          if (pw === null) return;
+          data = await POST('/api/admin/update/start', { tag: latest.tag, commit: latest.commit, password: pw, code: pw });
+          draw(); poll();
+        }, { variant: 'primary', size: 'sm' })));
+    }
+    if (st.state !== 'idle') {
+      out.push(h('div', { class: 'stack-sm' }, h('div', { class: 'row' }, badge(sl, sk), h('span', { class: 'muted small grow' }, (st.from || '?') + ' -> ' + (st.to || '?') + (st.by ? ', started by ' + st.by : '') + (st.startedAt ? ' at ' + fmtDateTime(st.startedAt * 1000) : '') + (st.result ? ': ' + st.result : ''))),
+        st.lines && st.lines.length ? h('pre', { class: 'mono small' }, st.lines.join('\n')) : null));
+    }
+    box.replaceChildren(...out.filter(Boolean));
+  };
+  (async () => {
+    try { data = await GET('/api/admin/update'); draw(); if (['starting', 'running'].includes(data.status.state)) poll(); }
+    catch (e) { box.replaceChildren(banner('error', errMsg(e))); }
+  })();
+  return section('Updates', null, box);
+}
+
 function settingsTab(body) {
   body.replaceChildren(skeleton(5));
   (async () => {
@@ -1084,6 +1188,7 @@ function settingsTab(body) {
     drawPeers();
     const files = filesAndChatsSection(s);   // specs 039, 040: largest upload, chat retention
     body.replaceChildren(
+      updatesSection(),   // spec 044
       section('Branding', null, h('div', { class: 'card grid2' }, field('Name', bn), field('Tagline', bt))),
       section('Accounts', null, h('div', { class: 'card stack' }, h('div', { class: 'grid2' }, field('Default team for new users', dt), field('Sign-in lifetime (hours)', hrs, 'From 1 to ' + hrsMax + '. Counted from signing in and never extended: after it, everyone signs in again. The browser does not keep this sign-in: closing it signs you out.'),
           field('Keep me signed in lasts (hours)', rem, '0 = off: the sign-in page has no "Keep me signed in". From 1 to ' + remMax + ': a sign-in with the box ticked survives closing the browser and lasts this long, counted from signing in and never extended. A stolen device or cookie works that long. Lowering it, or 0, shortens or ends the ones that exist.'),

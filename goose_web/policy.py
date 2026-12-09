@@ -164,7 +164,8 @@ LEGACY_DEFAULT_POLICY: dict[str, Any] = {
 }
 
 ADMIN_POLICY: dict[str, Any] = {**{k: True for k in BOOL_KEYS}, **{k: [ANY] for k in CHAT_LISTS},
-                                "allowed_roots": [], "read_roots": [], "max_concurrent_runs": 0, "chat_blocked": ""}
+                                "allowed_roots": [], "read_roots": [], "max_concurrent_runs": 0, "chat_blocked": "",
+                                "code_mode": True}
 
 NO_TEAM_REASON = "You are not in a team yet, so you cannot chat. Ask your administrator to add you to a team."
 _LIST_LABELS = {"allowed_providers": "providers", "allowed_models": "models", "allowed_modes": "approval modes"}
@@ -177,6 +178,7 @@ _PERMISSION_LABELS = {"allow_shell": "the Shell permission", "extensions_edit": 
 # its command), and `scheduler` creates scheduled recipe runs. Goose ENABLES bundled platform extensions that are
 # missing from config.yaml (developer, scheduler, ...), so profiles pin these as `enabled: false` (profiles.py).
 SHELL_EXTENSIONS = {"developer", "computercontroller", "code_execution", "orchestrator", "summon", "scheduler"}
+CODE_MODE = "code_execution"   # Goose's Code Mode (tool execute_javascript), spec 043
 # extensionmanager turns any configured or bundled extension on from a tool call (developer included -> shell).
 EXTENSION_MANAGER = "extensionmanager"
 GUARDED_EXTENSIONS = SHELL_EXTENSIONS | {EXTENSION_MANAGER}
@@ -211,8 +213,31 @@ def extension_needs(name: Any) -> list[str]:
     return []
 
 
+def extension_requires(name: Any) -> list[str]:
+    """What a member's policy must grant to turn the named extension on: the team permissions (extension_needs) and,
+    for Goose's Code Mode, `code_mode` (1.29.0, spec 043), which every member has unless an administrator switched
+    Code Mode off for every profile in Admin > Prompt guard (its inner tool calls are seen by none of Goose's
+    inspectors). Used wherever a decision is made; extension_needs stays the list of team permissions."""
+    need = extension_needs(name)
+    return need + ["code_mode"] if ext_key(name) == ext_key(CODE_MODE) else need
+
+
+# Spec 043: permissions a policy has unless it says otherwise (a policy built before 1.29 has no such key).
+GRANTED_UNLESS_SET = {"code_mode"}
+CODE_MODE_OFF_REASON = ("Code Mode is switched off for every profile by an administrator (Admin > Prompt guard): the "
+                        "tool calls it makes are not checked by Goose's prompt-injection detection")
+
+
 def missing(policy: dict, perms: list[str]) -> list[str]:
-    return [p for p in perms if not policy.get(p)]
+    return [p for p in perms if not policy.get(p, p in GRANTED_UNLESS_SET)]
+
+
+def lack_reason(lack: list[str]) -> str:
+    """The end of a refusal for missing permissions, after the thing refused: " needs the X permission", or ": " and
+    why Code Mode is off."""
+    if "code_mode" in lack:
+        return ": " + CODE_MODE_OFF_REASON
+    return f" needs the {' and '.join(lack)} permission"
 
 
 def is_command_extension(ext: Any) -> bool:
@@ -340,10 +365,12 @@ def chat_block(policy: dict) -> str:
     return ""
 
 
-def effective_policy(user: dict, teams: list[dict], grants: dict | None = None) -> dict:
+def effective_policy(user: dict, teams: list[dict], grants: dict | None = None, code_mode: bool = True) -> dict:
     """The policy of a user. Admins: ADMIN_POLICY. Everyone else: their ONE team over the least-privilege base
     (spec 009; a second team, which the database no longer allows, is ignored), then the user's overrides, then what
-    an administrator gave this person alone (`grants`, spec 038: {provider id: [models]}, see add_user_grants)."""
+    an administrator gave this person alone (`grants`, spec 038: {provider id: [models]}, see add_user_grants).
+    `code_mode` (spec 043): False while an administrator has switched Goose's Code Mode off for every profile; no
+    team setting or override can turn it back on."""
     if user.get("role") == "admin":
         return dict(ADMIN_POLICY)
     pol: dict[str, Any] = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_POLICY.items()}
@@ -376,6 +403,7 @@ def effective_policy(user: dict, teams: list[dict], grants: dict | None = None) 
     add_user_grants(pol, grants)
     if (pol.get("guard") or {}).get("enabled"):
         pol["allowed_modes"] = guarded_modes(pol.get("allowed_modes") or [])
+    pol["code_mode"] = bool(code_mode)
     pol["chat_blocked"] = chat_block(pol)
     return pol
 
@@ -447,7 +475,7 @@ def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set
     # A shell-capable or extension-starting extension (Code Mode among them) is delivered only when the team gives
     # the permission it needs. Found in use, 2026-11-16: the item was accepted and silently never delivered.
     for name in sorted(extension_items or ()):
-        lack = missing(p, extension_needs(name))
+        lack = missing(p, extension_requires(name))
         if lack:
             out.append({"level": "warn", "text": (
                 f"Members do not get the extension '{name}' although it is a library item of this team: it needs "
@@ -955,7 +983,7 @@ def recipe_problems(recipe: Any, policy: dict, enabled: dict[str, dict] | None) 
             need = ["allow_shell"] + ([] if _same_command(e, current) else ["extensions_edit"])
             label = f"command extension '{name[:80]}'"
         elif extension_needs(name):
-            need = extension_needs(name) + ([] if current is not None else ["extensions_edit"])
+            need = extension_requires(name) + ([] if current is not None else ["extensions_edit"])
         elif str(e.get("type") or "").lower() in ("platform", "builtin") and current is not None:
             need = []
         elif current is not None and _same_command(e, current):
@@ -1010,12 +1038,12 @@ def check_enabled_extensions(value: Any, policy: dict, configured: dict[str, dic
         if not policy.get("allow_shell"):
             raise Denied("command-running extensions need the allow_shell permission")
     for n in enabled_extensions_names(value):
-        lack = missing(policy, extension_needs(n))
+        lack = missing(policy, extension_requires(n))
         entry = (configured or {}).get(ext_key(n))
         if not lack and entry is not None and is_command_extension(entry):
             lack = missing(policy, ["allow_shell"])
         if lack:
-            raise Denied(f"the extension '{n[:80]}' needs the {' and '.join(lack)} permission")
+            raise Denied(f"the extension '{n[:80]}'{lack_reason(lack)}")
 
 
 IMPORT_DROP_FOR_MEMBERS = ("container",)
@@ -1177,18 +1205,20 @@ def check(method: str, params: Any, *, is_admin: bool, policy: dict, roots: list
                 name = _ext_name(ext)
                 if (extension_needs(name) or is_command_extension(ext)) and not policy.get("allow_shell"):
                     raise Denied("command-running extensions need the allow_shell permission")
+                if "code_mode" in missing(policy, extension_requires(name)):   # spec 043
+                    raise Denied(f"this extension: {CODE_MODE_OFF_REASON}")
             if method == P + "config/extensions/set-enabled" and params.get("enabled"):
-                lack = missing(policy, extension_needs(params.get("configKey") or params.get("name")))
+                lack = missing(policy, extension_requires(params.get("configKey") or params.get("name")))
                 if lack:
-                    raise Denied(f"this extension needs the {' and '.join(lack)} permission")
+                    raise Denied(f"this extension{lack_reason(lack)}")
             if method == P + "config/extensions/remove":
                 # Goose enables a bundled platform extension that is missing from config.yaml (developer, scheduler,
                 # ...): removing the pinned `enabled: false` entry would turn it on (B-2).
                 key = params.get("configKey") or params.get("name") or params.get("key")
-                lack = missing(policy, extension_needs(key))
+                lack = missing(policy, extension_requires(key))
                 if lack:
-                    raise Denied(f"removing this extension would turn it on; it needs the {' and '.join(lack)} "
-                                 "permission")
+                    raise Denied(f"removing this extension would turn it on{lack_reason(lack)}" if "code_mode" in lack
+                                 else f"removing this extension would turn it on; it{lack_reason(lack)}")
             if method == P + "tools/call":
                 tool_ext = ext_key(params.get("extensionName"))
                 name = str(params.get("name") or params.get("toolName") or "")
@@ -1196,9 +1226,11 @@ def check(method: str, params: Any, *, is_admin: bool, policy: dict, roots: list
                 if not tool_ext and not tool_prefix:
                     raise Denied("a direct tool call must name its extension (extensionName)")
                 for k in {tool_ext, tool_prefix} - {""}:
-                    lack = missing(policy, extension_needs(k))
+                    lack = missing(policy, extension_requires(k))
                     if lack:   # B-3: extensionmanager enables developer; summon / scheduler run recipes
-                        raise Denied(f"direct calls to the {_GUARDED_KEYS.get(k, k)} extension need the "
+                        raise Denied(f"direct calls to the {_GUARDED_KEYS.get(k, k)} extension: {CODE_MODE_OFF_REASON}"
+                                     if "code_mode" in lack else
+                                     f"direct calls to the {_GUARDED_KEYS.get(k, k)} extension need the "
                                      f"{' and '.join(lack)} permission")
             if method in (P + "config/upsert", P + "config/remove") and \
                     str(params.get("key") or "").lower().split(".", 1)[0] == "extensions":

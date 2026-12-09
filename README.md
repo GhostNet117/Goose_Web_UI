@@ -39,9 +39,16 @@ contain the Linux/macOS installer and the Docker files, but they are unsupported
   all your tabs). Recipe parameters and elicitation forms. Mode, provider, model and thinking-effort switching, also
   on the New chat screen before the first message. File upload into your
   workspace.
+- **Prompt Guard for ALL of Goose**: one switch (Admin > Prompt guard) turns Goose's own prompt-injection detection,
+  scored by Prompt Guard 2 on this computer, on for every Goose profile - Goose Desktop, the goose CLI, scheduled
+  recipes and every Goose Web chat - pins it in the environment, re-checks it every few minutes, and lists what is and
+  is not covered (Code Mode, unattended runs) with a button for each gap.
 - **Prompt guard** (optional, per team): editable rule sets on tool-call arguments (shipped: *Splunk read-only*,
-  *Destructive shell*) and Meta's Llama Prompt Guard 2 22M classifier on what users type, run locally on the CPU;
-  blocks are audited without content. The installers download the model (about 117 MB, SHA-256 checked) from this
+  *Destructive shell*, *Prompt injection phrases*) and Meta's Llama Prompt Guard 2 22M classifier on what users type -
+  also split over several messages - and, optionally, on what tools return (a poisoned result stops the turn); it can
+  fail closed. Run locally on the CPU; blocks are audited without content.
+- **Update from the browser**: Admin > Settings > Updates finds the newest release and, after the administrator's
+  password, runs the installer's own upgrade script for it in the background (backup, checks, restart). The installers download the model (about 117 MB, SHA-256 checked) from this
   project's [release `prompt-guard-2-22m-onnx-1`](https://github.com/GhostNet117/Goose_Web_UI/releases/tag/prompt-guard-2-22m-onnx-1);
   offline: `goose-web guard install-model --file <zip>`. Built with Llama (Llama 4 Community License, see
   [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).
