@@ -1552,7 +1552,8 @@ For each isolated profile the gateway composes `config/.goose-web-hints.md`. Its
 highest precedence:
 
 1. a header saying the file is managed by Goose Web, and a note telling the model that the hints are listed from
-   lowest to highest precedence and that team hints are final
+   lowest to highest precedence and that team hints are final (the native file of 10.1 has no header: it starts
+   with this note)
 2. the user's personal hints, under "personal hints (lowest precedence)", but only if the team allows "Members may
    add personal hints" (`hints_edit`, off for new teams). Otherwise they are left out (they stay saved), and the
    user sees a warning in Settings > Goose hints
@@ -1586,9 +1587,9 @@ hints** are on (section 10.1).
 
 ### 10.1 Managed native hints (the admin's hints from the library)
 
-With managed native hints, Goose Web composes the native admin's hints exactly like an isolated user's (personal
-hints, then documents assigned to the admin, then the admin's team documents last) and writes them into the native
-profile's own `config/.goosehints`. Because that is Goose's normal global hints file, **Goose Desktop, the goose CLI
+With managed native hints, Goose Web composes the native admin's hints like an isolated user's, without the header
+(the precedence note, personal hints, then documents assigned to the admin, then the admin's team documents last)
+and writes them into the native profile's own `config/.goosehints`. Because that is Goose's normal global hints file, **Goose Desktop, the goose CLI
 and scheduled runs on that Windows account load the same text as the web chats**: you manage your hints in one place,
 in the browser. Typical setup: an "Admins" team that holds your hints document.
 
@@ -1603,11 +1604,21 @@ cd C:\GooseWeb
 
 - `enable` writes the composed text at once; the previous file goes to `<system_dir>/backups/native-hints/`. From
   then on, saving a hints document, a team change, or the admin's personal hints (Settings > Goose hints) rewrites
-  the file; it is only written when the text changes. The file starts with a header that says it is managed and that
-  direct edits are overwritten.
+  the file; it is only written when the text changes.
+- The file starts directly with the precedence note (`# How to use these hints: ...`). It has no header: Goose
+  hands this file to the model in every session on the account, so it holds nothing meant for people (since 1.28.2;
+  1.7.0 - 1.28.1 put a four-line "Managed by Goose Web" notice first). That the file is managed, and that direct
+  edits are overwritten, is said in Settings > Goose hints and in Admin > Users > View effective hints.
+- **At every gateway start** (since 1.28.2) Goose Web brings the file up to date for the managed user: it is
+  rewritten only when its text differs from what Goose Web composes now (for example a file an earlier version wrote
+  with the header), and the previous file is backed up first. One line in `gateway.log` says which: `native hints:
+  <file> rewritten for <user> ...` or `native hints: <file> is current for <user>: not rewritten`. A failure is
+  logged as a warning (`native hints: not refreshed at start-up ...`) and never stops the gateway; the next hints
+  change rewrites the file. Hand edits to the file are therefore gone after the next change **or** restart.
 - `--adopt` turns the current `.goosehints` into a library document named "<admin> goose hints" (`--doc-name` to
   choose), assigned to `--team` or, without it, to the admin directly. Without `--adopt`, the old text is only in the
-  backup.
+  backup. A file Goose Web wrote itself (it starts with the precedence note, or with the header of 1.28.1 and
+  earlier) is never adopted, and replacing it prints no "replaced, not adopted" warning.
 - Administrators are not restricted by team policies, so the Admins team needs no providers or modes for them; a
   non-admin you later put in that team gets nothing until you allow it on the team's Experience page.
 - `disable` stops the rewriting; the file keeps its last text and you edit it directly again.

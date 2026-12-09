@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.28.2 - 2026-12-08
+
+**A managed native `.goosehints` starts with the hints, not with a notice (spec 042).** With managed native hints
+on, Goose Web writes the administrator's composed hints into the native profile's global `.goosehints`. Goose hands
+that file to the model in every session on the account: Goose Web chats, Goose Desktop, the goose CLI and scheduled
+runs. Its first four lines were a notice for people ("Managed by Goose Web ... Changes made directly in this file
+are overwritten ..."), so every session spent 377 characters of context on text the model has no use for. The
+file now starts with the precedence note (`# How to use these hints: ...`). The notice lives in the screens where
+people edit the hints.
+
+### Upgrade notes - read these before you upgrade
+- **The file is rewritten at the first start of 1.28.2** if managed native hints are on. From now on the gateway
+  brings the file up to date at every start. It writes only when the text differs, and backs up the previous file
+  to `<system_dir>/backups/native-hints/` first. One line in `gateway.log` says what happened: `native hints: ...
+  rewritten ...` or `native hints: ... is current ...`. A failure is logged as a warning and never stops the
+  gateway.
+- **Direct edits to the managed file are now also overwritten at a restart**, not only at the next hints change.
+  Edit the hints in Goose Web; `native-hints disable` hands the file back to you.
+- No database, configuration or dependency change. Members' isolated profiles are unchanged: their
+  `.goose-web-hints.md` keeps its short header. Reload open tabs to see the new Settings text.
+
+### Changed
+- `compose_hints`: a native profile's text starts with the precedence note, with no blank line before it.
+- `goose-web native-hints enable --adopt` recognises Goose Web's own file by either start, the header of
+  1.7.0 - 1.28.1 or the precedence note, and never adopts it. The "replaced, not adopted" warning is not printed for
+  such a file either.
+- Settings > Goose hints (managed mode) and Admin > Users > View effective hints now also say that changes made
+  directly in the file are overwritten. Until now only the header said that.
+
 ## 1.28.1 - 2026-11-30
 
 **The "Chat only" approval mode is gone.** Goose removed its `chat` mode in 1.60.0. It does not refuse the value:

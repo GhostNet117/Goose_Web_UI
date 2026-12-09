@@ -722,6 +722,18 @@ def make_audit_handler(c: Ctx):
     return handler
 
 
+def _refresh_native_hints(profiles: Profiles) -> None:
+    """Spec 042: at start-up, a managed native .goosehints follows this version's text (one written by 1.28.1 or
+    earlier still starts with the header). One log line; never stops the start-up."""
+    try:
+        said = profiles.refresh_native_hints()
+        if said:
+            log.info("native hints: %s", said)
+    except Exception as e:
+        log.warning("native hints: not refreshed at start-up (%s: %s); the next hints change rewrites the file",
+                    type(e).__name__, e)
+
+
 # ---------------------------------------------------------------------- app factory
 def create_app(settings: Settings) -> Starlette:
     @contextlib.asynccontextmanager
@@ -754,6 +766,7 @@ def create_app(settings: Settings) -> Starlette:
                          cut, c.auth.session_hours(), c.auth.remember_hours())
         except Exception:
             log.exception("cutting stored sign-ins to the lifetime limit")
+        _refresh_native_hints(profiles)   # spec 042: before the native worker starts
         hub.on_audit = make_audit_handler(c)
         hub.on_event = make_event_handler(c)
         hub.db = db   # spec 019: composer queues and herd marks survive a restart

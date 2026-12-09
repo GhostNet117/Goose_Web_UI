@@ -1354,8 +1354,9 @@ async def admin_user_hints(request: Request):
                    "personalDropped": False,
                    "note": "Native profile with managed native hints: Goose Web writes this text to the native "
                            ".goosehints, which Goose Desktop, the goose CLI and scheduled runs on this account load "
-                           "too. Goose also loads AGENTS.md and .goosehints from the chat's working folder up to its "
-                           "git root."})
+                           "too; changes made directly in that file are overwritten (earlier versions are in "
+                           f"{c.settings.system_dir / 'backups' / 'native-hints'}). Goose also loads AGENTS.md and "
+                           ".goosehints from the chat's working folder up to its git root."})
     if c.profiles.is_native(u):
         text = await asyncio.to_thread(c.profiles.read_native_hints, u)
         return ok({"username": u["username"], "native": True, "effective": text,

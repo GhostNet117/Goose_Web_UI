@@ -312,7 +312,7 @@ def test_api_one_team_move_hints_view_and_upload_refusal(env, tmp_path):
 
 def test_api_managed_native_hints(env, tmp_path):
     """Spec 011: /api/me/hints and the admin hints view for a native admin with managed native hints."""
-    from goose_web.profiles import NATIVE_HINTS_HEADER, NATIVE_HINTS_SETTING
+    from goose_web.profiles import NATIVE_HINTS_SETTING, NATIVE_HINTS_START
     s, db, pr, c = env
     native = tmp_path / "appdata"
     (native / "config").mkdir(parents=True)
@@ -333,7 +333,8 @@ def test_api_managed_native_hints(env, tmp_path):
         db.set_setting(NATIVE_HINTS_SETTING, admin["id"])
         assert tc.put("/api/me/hints", json={"personal": "- mine"}, headers=h).status_code == 200
         text = (native / "config" / ".goosehints").read_text(encoding="utf-8")
-        assert text.startswith(NATIVE_HINTS_HEADER) and text.index("- mine") < text.index("- rule A")
+        assert text.startswith(NATIVE_HINTS_START) and text.index("- mine") < text.index("- rule A")
+        assert "Managed by Goose Web" not in text   # spec 042
         r = tc.get("/api/me/hints").json()
         assert r["managed"] is True and r["personal"] == "- mine" and r["team"]["name"] == "Admins"
         r = tc.get(f"/api/admin/users/{admin['id']}/hints").json()

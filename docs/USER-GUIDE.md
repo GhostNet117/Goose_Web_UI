@@ -546,7 +546,10 @@ of two modes is on:
 
 - **Managed native hints:** Goose Web writes your effective hints (your personal hints, documents assigned to you,
   your team's documents last) into the native `.goosehints`, so Goose Desktop and your scheduled runs use the same
-  text. Edit your personal part here and the documents in Admin > Hints.
+  text. Edit your personal part here and the documents in Admin > Hints. The file starts directly with the note on
+  precedence, because the model reads it in every session; it carries no "managed by Goose Web" lines (since 1.28.2).
+  This page says that it is managed. Changes made directly in the file are overwritten at the next hints change or
+  gateway restart; earlier versions are kept in the backups folder.
 - Otherwise you edit the native `.goosehints` file directly here, and library documents are not applied to it.
 
 ### What your agent can reach

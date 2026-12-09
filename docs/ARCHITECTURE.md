@@ -1622,8 +1622,9 @@ It also removes the `config/.goosehints` that 1.4 composed, if the file
 starts with the Goose Web header (`_drop_legacy_hints`).
 
 **Hints composition** (`hint_sections`, `compose_hints`). The file lists its
-parts from lowest to highest precedence: the header and a precedence note,
-the personal hints (only for admins or when the policy has `hints_edit`;
+parts from lowest to highest precedence: the header and a precedence note
+(a managed native `.goosehints` has no header and starts with the note, see
+11.4), the personal hints (only for admins or when the policy has `hints_edit`;
 otherwise `personalDropped` is reported), the documents assigned to the user
 (minus any that are also team documents), and the team's documents last
 under `Team: <name> (final: these take precedence)`. `write_hints` rewrites
@@ -1641,6 +1642,19 @@ writes `.goosehints`. The previous file is first backed up to
 `<system_dir>/backups/native-hints/.goosehints.<timestamp>`. A native profile
 must belong to an admin. Its worker gets no `CONTEXT_FILE_NAMES`, so Goose
 loads `AGENTS.md` and `.goosehints` as usual.
+
+With managed native hints (setting `native_hints_owner`, ADMINISTRATION 10.1)
+`write_hints` also writes the owner's composed hints into that `.goosehints`,
+only when the text changed and after the same backup. Since 1.28.2 (spec 042)
+that text has no header: Goose hands the file to the model in every session
+on the account, so it starts with the precedence note
+(`NATIVE_HINTS_START`), and the UI says that the file is managed. The
+lifespan calls `Profiles.refresh_native_hints` once, before the workers
+start (`app._refresh_native_hints`: one log line, any error only a warning),
+so a file an earlier version wrote with its header is rewritten without a
+manual step. `written_by_goose_web` recognises both starts (the header of
+1.7.0 - 1.28.1, kept as `LEGACY_NATIVE_HINTS_HEADER`, and the note) for
+`native-hints enable --adopt` and its "replaced, not adopted" warning.
 
 ### 11.5 Library and export
 

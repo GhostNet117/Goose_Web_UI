@@ -332,7 +332,7 @@ def cmd_native_hints(args, settings) -> int:
     documents) into the native profile's config/.goosehints, which Goose Desktop, the CLI and schedules load too."""
     import time
     from .db import Database
-    from .profiles import NATIVE_HINTS_HEADER, NATIVE_HINTS_SETTING, Profiles
+    from .profiles import NATIVE_HINTS_SETTING, Profiles, written_by_goose_web
     db = Database(settings.system_dir / "goose-web.db")
     prof = Profiles(settings, db)
     owner = db.get_setting(NATIVE_HINTS_SETTING)
@@ -376,7 +376,7 @@ def cmd_native_hints(args, settings) -> int:
         text = prof.read_native_hints(u)
         if not text.strip():
             print("Nothing to adopt: the native .goosehints is empty or missing.")
-        elif text.startswith(NATIVE_HINTS_HEADER[:40]):
+        elif written_by_goose_web(text):   # the header of 1.7.0 - 1.28.1 or, since spec 042, the precedence note
             print("Not adopted: the native .goosehints is already written by Goose Web.")
         else:
             name = args.doc_name or f"{u['username']} goose hints"
@@ -402,7 +402,7 @@ def cmd_native_hints(args, settings) -> int:
                                                                    "adopted": adopted, "rewritten": changed})
     print(f"Managed native hints: ON for {u['username']}. {prof.native_hints_path(u)} "
           f"{'rewritten (previous version backed up to ' + str(settings.system_dir / 'backups' / 'native-hints') + ')' if changed else 'unchanged'}.")
-    if not adopted and not args.adopt and before.strip() and not before.startswith(NATIVE_HINTS_HEADER[:40]):
+    if not adopted and not args.adopt and before.strip() and not written_by_goose_web(before):
         print("warning: the previous text was replaced, not adopted (use --adopt to keep it as a document). "
               "It is in the backup folder above.")
     return 0

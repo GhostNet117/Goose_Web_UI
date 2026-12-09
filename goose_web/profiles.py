@@ -49,11 +49,17 @@ PRECEDENCE_NOTE = ("\n# How to use these hints: they are listed from lowest to h
                    "# last and are final: if a personal hint conflicts with a team hint, follow the team hint.\n")
 # The only hints file name Goose loads for isolated profiles (CONTEXT_FILE_NAMES, set by workers.py).
 GW_HINTS_FILENAME = ".goose-web-hints.md"
-# Header of a native profile's .goosehints when Goose Web manages it (spec 011).
-NATIVE_HINTS_HEADER = ("# Managed by Goose Web (managed native hints). Goose Desktop, the goose CLI and scheduled runs on\n"
-                       "# this Windows account load this file too. Edit the documents in Goose Web: Admin > Hints (team\n"
-                       "# and assigned documents) or Settings > Goose hints (personal). Changes made directly in this\n"
-                       "# file are overwritten; the previous versions are in <system_dir>/backups/native-hints.\n")
+# Spec 042: a managed native .goosehints starts with the precedence note itself. That file is handed to the model in
+# every session on the account (Goose Web, Goose Desktop, the CLI, scheduled runs), so it carries no notice for
+# people; Settings > Goose hints and View effective hints say that it is managed and that direct edits are overwritten.
+NATIVE_HINTS_START = PRECEDENCE_NOTE.lstrip("\n")
+# The header Goose Web 1.7.0 - 1.28.1 put at the top of a managed native .goosehints (spec 011). It is no longer
+# written; it is kept only to recognise a file an earlier version wrote (written_by_goose_web).
+LEGACY_NATIVE_HINTS_HEADER = (
+    "# Managed by Goose Web (managed native hints). Goose Desktop, the goose CLI and scheduled runs on\n"
+    "# this Windows account load this file too. Edit the documents in Goose Web: Admin > Hints (team\n"
+    "# and assigned documents) or Settings > Goose hints (personal). Changes made directly in this\n"
+    "# file are overwritten; the previous versions are in <system_dir>/backups/native-hints.\n")
 NATIVE_HINTS_SETTING = "native_hints_owner"
 LEGACY_HINTS_FILENAME = ".goosehints"
 # File names a non-admin may not upload or create: Goose's default context files and ours (lower case).
@@ -84,6 +90,13 @@ HOME_AGENT_DIRS = ((".agents", "agents"), (".goose", "agents"), (".claude", "age
 # FIX team-skills-not-loadable-via-load: first line of a skill bridge (config/agents/<skill>.md) Goose Web wrote
 SKILL_BRIDGE_MARK = "<!-- skill-bridge: managed by Goose Web"
 log = logging.getLogger("goose_web")
+
+
+def written_by_goose_web(text: str) -> bool:
+    """True when a native .goosehints text is one Goose Web wrote: it starts with the header of 1.7.0 - 1.28.1 (the
+    same 40-character prefix those versions checked) or, since spec 042, with the whole first line of the
+    precedence note."""
+    return text.startswith(LEGACY_NATIVE_HINTS_HEADER[:40]) or text.startswith(NATIVE_HINTS_START.partition("\n")[0])
 
 
 def _split_skill(text: str) -> tuple[dict, str] | None:
@@ -572,9 +585,10 @@ class Profiles:
 
     def compose_hints(self, user: dict) -> str:
         """Header, precedence rule, personal hints (if the team allows them), documents an admin assigned to
-        this user, then the team's documents LAST, so team hints are final (spec 009)."""
+        this user, then the team's documents LAST, so team hints are final (spec 009). A native profile's text has
+        no header: it starts with the precedence rule (spec 042)."""
         s = self.hint_sections(user)
-        parts = [NATIVE_HINTS_HEADER if self.is_native(user) else HINTS_HEADER, PRECEDENCE_NOTE]
+        parts = [NATIVE_HINTS_START] if self.is_native(user) else [HINTS_HEADER, PRECEDENCE_NOTE]
         if s["personal"]:
             parts.append(f"\n# ---- personal hints (lowest precedence) ----\n{s['personal'].rstrip()}\n")
         for h in s["user"]:
@@ -640,6 +654,25 @@ class Profiles:
         self.ensure_layout(user)
         _atomic_write(self.hints_path(user), self.compose_hints(user))
         self._drop_legacy_hints(user)
+
+    def refresh_native_hints(self) -> str:
+        """Spec 042, at gateway start: when managed native hints are on, write_hints for their owner, so a file an
+        earlier version composed (with the header this version no longer writes) follows this version's text without
+        a manual step. write_hints writes only when the text differs and backs the previous file up first. Returns
+        one sentence for the log; "" when managed native hints are off."""
+        owner = self.db.get_setting(NATIVE_HINTS_SETTING)
+        if owner in (None, ""):
+            return ""
+        user = self.db.user_by_id(int(owner))
+        if not user or not self.native_hints_managed(user):
+            return f"managed native hints name user id {owner}, which is not a native-profile user: nothing written"
+        path = self.native_hints_path(user)
+        before = self.read_native_hints(user)
+        self.write_hints(user)
+        if self.read_native_hints(user) == before:
+            return f"{path} is current for {user['username']}: not rewritten"
+        return (f"{path} rewritten for {user['username']} with this version's text (previous version in "
+                f"{self.s.system_dir / 'backups' / 'native-hints'})")
 
     # ------------------------------------------------------------ provisioning
     def manifest_path(self, user: dict) -> Path:

@@ -114,7 +114,7 @@ def test_managed_native_hints(tmp_path, capsys):
     from goose_web.__main__ import main
     from goose_web.config import load_settings
     from goose_web.db import Database
-    from goose_web.profiles import NATIVE_HINTS_HEADER, Profiles
+    from goose_web.profiles import NATIVE_HINTS_START, Profiles
     cfg = tmp_path / "config.yaml"
     cfg.write_text(f"paths:\n  profiles_root: \"{tmp_path.as_posix()}\"\n", encoding="utf-8")
     native = tmp_path / "Goose_appdata"
@@ -127,7 +127,8 @@ def test_managed_native_hints(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "Created team 'Admins'" in out and "Adopted the current .goosehints as hints document 'boss goose hints'" in out
     text = hints.read_text(encoding="utf-8")
-    assert text.startswith(NATIVE_HINTS_HEADER) and "- always use the graph" in text and "# ==== Team: Admins (final" in text
+    assert text.startswith(NATIVE_HINTS_START) and "- always use the graph" in text and "# ==== Team: Admins (final" in text
+    assert "Managed by Goose Web" not in text   # spec 042: no notice for people in a file the model reads
     backups = list((tmp_path / "_system" / "backups" / "native-hints").glob(".goosehints.*"))
     assert len(backups) == 1 and backups[0].read_text(encoding="utf-8").startswith("# my old hints")
     settings = load_settings(str(cfg))
