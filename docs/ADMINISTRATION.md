@@ -1471,7 +1471,9 @@ does not start Goose; a change made elsewhere is put back, audited (`goosesec.na
 The ownership rules below apply to the pin too: a value someone else set is kept and reported (*Take over the
 environment switch* replaces it); switching off removes only what Goose Web wrote. `goose-web security off` removes
 the pin at once (the rest at the next gateway start). `guard.native_env: false` keeps Goose Web out of the user
-environment entirely.
+environment entirely - use it for a gateway whose native profile is not the account's own Goose profile (a custom
+native root, a throwaway or test gateway): the pin always goes to the gateway account's user environment and would
+force detection on for every Goose that account starts.
 
 #### Prompt injection detection (on by default)
 

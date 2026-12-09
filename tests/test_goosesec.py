@@ -1188,3 +1188,25 @@ def test_cli_security_status_on_off_rotate(env, capsys, monkeypatch):
     monkeypatch.setenv("GOOSE_WEB__GUARD__NATIVE_PROFILE", "false")
     assert cli(["security", "status"]) == 0
     assert "native profile: not managed (guard.native_profile is false)" in capsys.readouterr().out
+
+
+def test_cli_security_status_names_the_native_state_whatever_the_reviewer_switch(env, capsys, monkeypatch):
+    """Release gate 2026-12-09 (its throwaway-gateway check): the 1.29.0 unattended-runs note had taken the `else` of
+    the native-state lines - 'not applied yet' was missing before the first start, and shown after an apply whenever
+    adversary review was on for the native profile."""
+    s, db, pr, c = env
+    monkeypatch.setenv("GOOSE_WEB__GUARD__NATIVE_PROFILE", "true")
+    s.system_dir.mkdir(parents=True, exist_ok=True)
+    from goose_web.db import Database
+    Database(s.system_dir / "goose-web.db").close()
+    assert cli(["security", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "native profile: not applied yet" in out and "only LOG a detection finding" in out
+    live = Database(s.system_dir / "goose-web.db")
+    GS.save(live, GS.clean({"adversary": {"native": True}}))
+    live.set_setting(GS.STATE_SETTING, {"native": {"ok": True, "at": 1794500000.0, "goose": "1.61.1", "adversary": "on",
+                                                   "error": "", "changed": []}})
+    live.close()
+    assert cli(["security", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "native profile: applied 20" in out and "not applied yet" not in out and "only LOG" not in out

@@ -1057,11 +1057,13 @@ def cmd_security(args, settings) -> int:
                      else ""))
         if isinstance(state.get("codeMode"), dict) and state["codeMode"].get("off"):
             print("  Code Mode: switched off by Goose Web")
+    else:
+        print("native profile: not applied yet (done when the gateway starts)")
+    # release gate 2026-12-09: this note sat between `elif state:` and its `else:` - the native-state line went missing
+    # before the first start and said "not applied yet" after an apply with adversary review on
     if not cfg["adversary"]["native"] and cfg["enabled"]:
         print("note: scheduled recipes and other unattended runs in Auto mode only LOG a detection finding and run the "
               "command; adversary review for the native profile turns it into a block (Admin > Prompt guard)")
-    else:
-        print("native profile: not applied yet (done when the gateway starts)")
     return 0
 
 
