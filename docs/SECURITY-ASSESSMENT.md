@@ -2864,6 +2864,7 @@ did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
 | 27-K | Low | Review A4, A6-A12: queued messages released a taint; parallel update starts; origin host not checked; the pin removed whatever it held; coverage overclaimed; no back-off; git from PATH; the environment broadcast on the event loop. | review | Fixed (A7, the host check, was completed after the second review: 27-M, R6) |
 | 27-L | Info | Review A13: 1.28.2 (in this release's range) changed two assertions on purpose (a renamed constant, spec 042); the release gate's text-based rule reports them as removed. | `tests/test_edit_and_paths.py`, `tests/test_team_profiles.py` | Accepted; the gate lists such renames for the maintainer's approval |
 | 27-M | Low | Second review of the fixed candidate (passed; no High or Medium), R1-R10: the Code Mode row read a missing Extension Manager entry as off (Goose's default is on); an administrator's isolated profile was not pinned; three texts overclaimed; results' embedded resources were skipped and a result cut at the 400,000-character collection limit counted as complete; a message queued after a poisoned result was not held; `https://host#@github.com/...` (also `?`, whitespace, a backslash) passed the origin host check; any extension's `execute_javascript` tool stopped a chat; `verify-tag` took the bare tag name; a rooted `\dir` PATH entry counted as absolute before Python 3.13; a private host alias in a test. | second review | Fixed, each with a test (R3, R10: texts) |
+| 27-N | Low | Third review of those fixes (passed; no High or Medium), F1-F4: four of the 27-M fixes (R1, R4's cut rule, R8, R9) had no test that fails when the fix is undone; a cut result with no or too little collected text was "not needed" instead of not inspected; the Code Mode stop missed `code_execution__execute_javascript` reported with the extension's display name and still fired for a bare `execute_javascript` of another extension; `host::path` (git's remote-helper form) and `ssh://` URLs whose host `~/.ssh/config` maps elsewhere read as github.com. | third review | Fixed; every code fix of 27-M and 27-N was undone once on purpose and a test failed each time (R3 and R10 are texts) |
 
 ### 27.4 Verified
 
@@ -2873,8 +2874,9 @@ did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
   in the same range, changed two on purpose: 27-L).
 - An independent review of the release candidate (another model, read-only) found A1-A3 (Medium) and A4-A15 (Low,
   Info); every Medium and the Lows listed in 27-K are fixed in the release. A second review, of the fixed candidate,
-  passed it with Low and Info findings only (27-M); those are fixed in the release too, and the release commit itself
-  has an independent review in the release's gate record.
+  passed it with Low and Info findings only (27-M), and a third review, of those fixes, passed with Low and Info
+  findings only (27-N); both sets are fixed in the release, and the release commit itself has an independent review
+  in the release's gate record.
 - `bandit`: no High finding. `pip-audit -r requirements.lock`: no known vulnerability.
 - Not verified here: a click-through of the new admin card and the Updates section in a browser; an update run end to
   end from a published release tag (no release tag existed before this release).

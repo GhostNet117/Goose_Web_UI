@@ -165,6 +165,7 @@ class ResultAgent:
     def __init__(self):
         self.answers, self.cancels, self.prompts = [], [], []
         self.result = INJECTION
+        self.raw = None                    # set: the result is reported as this rawOutput, with no content block
         self.tool, self.ext, self.result_status = "fetch__fetch", "fetch", "completed"
 
     async def handler(self, ws):
@@ -208,9 +209,10 @@ class ResultAgent:
     async def run(self, ws, mid, sid, pending):
         n = len(self.prompts)
         await self.ask(ws, sid, f"t{n}a", pending)
+        body = {"rawOutput": self.raw} if self.raw is not None else {
+            "content": [{"type": "content", "content": {"type": "text", "text": self.result}}]}
         await ws.send(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
-            "sessionUpdate": "tool_call_update", "toolCallId": f"t{n}a", "status": self.result_status,
-            "content": [{"type": "content", "content": {"type": "text", "text": self.result}}]}}}))
+            "sessionUpdate": "tool_call_update", "toolCallId": f"t{n}a", "status": self.result_status, **body}}}))
         await self.ask(ws, sid, f"t{n}b", pending)
         await ws.send(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}))
 
@@ -303,6 +305,17 @@ async def test_a_chat_that_uses_code_mode_while_it_is_switched_off_is_stopped(re
     await up.from_client(c, prompt("and once more as a script", 5))
     await s.wait_for(lambda m: m.get("id") == 5)
     assert "s1" in agent.cancels
+    # third review (F3): every shape, old and new rule compared - (tool, extension) -> stopped?
+    shapes = [("execute_javascript", "code_execution", True), ("execute_javascript", "", True),
+              ("code_execution__execute_javascript", "Code Mode", True), ("list_functions", "code_execution", True),
+              ("execute_javascript", "browser", False), ("browser__execute_javascript", "", False),
+              ("shell", "developer", False)]
+    for i, (tool, ext, stopped) in enumerate(shapes):
+        agent.cancels.clear()
+        agent.tool, agent.ext = tool, ext
+        await up.from_client(c, prompt(f"shape number {i} please", 10 + i))
+        await s.wait_for(lambda m, i=i: m.get("id") == 10 + i)
+        assert ("s1" in agent.cancels) is stopped, (tool, ext)
 
 
 async def test_fail_closed_blocks_a_result_it_could_not_read_to_the_end(env):
@@ -316,6 +329,42 @@ async def test_fail_closed_blocks_a_result_it_could_not_read_to_the_end(env):
         assert d.blocked and d.rule == G.TOO_LONG_ID and d.classifier == "not_inspected"
     finally:
         g.shutdown()
+
+
+async def test_a_result_cut_while_it_was_collected_counts_as_not_read_to_the_end(env):
+    """Third review F1/F2 (re-review R4): the collector's cut flag makes a result incomplete - also when what was
+    collected is short or empty (strings nested too deep): never 'not needed'."""
+    s, db, pr, c = env
+    g = G.GuardService(s, db, classifier=FakeClassifier())
+    try:
+        benign = "The report lists 42 hosts and their event counts for the last day. " * 3
+        for text in (benign, "ok", ""):
+            d = await g.check_result(ctx(g, check_results=True), "t", text, cut=True)
+            assert not d.blocked and d.classifier == "not_inspected", text
+            d = await g.check_result(ctx(g, check_results=True, fail_closed=True), "t", text, cut=True)
+            assert d.blocked and d.rule == G.TOO_LONG_ID, text
+            d = await g.check_result(ctx(g, check_results=True, fail_closed=True), "t", text)   # not cut: as before
+            assert not d.blocked, text
+    finally:
+        g.shutdown()
+
+
+async def test_a_deeply_nested_result_with_no_text_left_stops_a_fail_closed_turn(renv):
+    """Third review F2: rawOutput whose strings all sit deeper than the collector reads gives ('', cut)."""
+    agent, hub, db, audits, tid = renv
+    db.execute("UPDATE teams SET policy=? WHERE id=?", (json.dumps({**ANYCHAT, "guard": {
+        "enabled": True, "auto_approve": True, "check_results": True, "fail_closed": True}}), tid))
+    hub.guard.invalidate()
+    deep = INJECTION
+    for _ in range(10):
+        deep = {"d": deep}
+    agent.raw = deep
+    assert G.result_text_ex({"rawOutput": deep}) == ("", True)
+    up, c, s = await start(hub, "alice")
+    await up.from_client(c, prompt("fetch the page and summarise it for me"))
+    await s.wait_for(lambda m: m.get("id") == 2)
+    assert agent.answers == ["allow_once", "reject_once"] and agent.cancels == ["s1"]
+    assert [a[2]["rule"] for a in audits if a[0] == "guard.blocked"][0] == G.TOO_LONG_ID
 
 
 async def test_results_are_not_checked_unless_the_guard_says_so(renv):

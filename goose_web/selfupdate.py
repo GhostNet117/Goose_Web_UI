@@ -19,6 +19,7 @@ Trust: the code comes from the configured repository over git, exactly as `git p
 `update.require_signed_tags: true` additionally requires `git verify-tag` to pass (signed tags only)."""
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import os
@@ -103,36 +104,47 @@ def host(settings) -> str:
 
 
 def _ssh_alias_hostname(alias: str) -> str:
-    """The HostName an OpenSSH `Host <alias>` block of the current user's ~/.ssh/config maps to ('' if none)."""
+    """The HostName OpenSSH would use for `alias` from the current user's ~/.ssh/config ('' if none): the first `Host`
+    block whose patterns match it (`*` and `?` wildcards, `!` negation; OpenSSH keeps the first value it obtains),
+    `%h` expanded. `Match` blocks and `Include` files are not evaluated (third review F4; documented)."""
     try:
         text = (Path.home() / ".ssh" / "config").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    current: list[str] = []
+    a, applies = alias.lower(), False
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split(None, 1)
+        parts = re.split(r"\s*=\s*|\s+", line, maxsplit=1)
         key, val = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
         if key == "host":
-            current = [p.lower() for p in val.split()]
-        elif key == "hostname" and alias.lower() in current:
-            return val.lower()
+            pats = [p.lower() for p in val.split()]
+            applies = any(fnmatch.fnmatchcase(a, p) for p in pats if not p.startswith("!")) and \
+                not any(fnmatch.fnmatchcase(a, p[1:]) for p in pats if p.startswith("!"))
+        elif key == "match":
+            applies = False
+        elif key == "hostname" and applies:
+            return val.strip('"').replace("%h", a).replace("%%", "%").lower()
     return ""
 
 
 def origin_host(url: str) -> str:
-    """The host of a git remote URL ('' for a local or UNC path). An scp-like `user@alias:owner/name` whose alias is a
-    Host of ~/.ssh/config gives that block's HostName."""
+    """The host of a git remote URL ('' for a local or UNC path). An scp-like `user@alias:owner/name` or an
+    `ssh://user@alias/...` whose alias matches a Host block of ~/.ssh/config gives that block's HostName."""
     u = str(url or "").strip()
-    if re.search(r"[#?\s]", u) or ("://" in u and "\\" in u):
+    if re.search(r"[#?\s]", u) or "::" in u or ("://" in u and "\\" in u):
         # re-review 2026-12-08 (R6): `https://evil.example#@github.com/...` (or `?`) connects to evil.example while a
-        # naive parser reads github.com - a URL with such characters names no host Goose Web trusts
+        # naive parser reads github.com - a URL with such characters names no host Goose Web trusts. Third review
+        # (F4): `<helper>::<address>` makes git start the program git-remote-<helper>, whatever host it names.
         return ""
-    m = re.match(r"^[a-z][a-z0-9+.-]*://(?:[^@/]+@)?([^/:]+)", u, re.I)
+    m = re.match(r"^([a-z][a-z0-9+.-]*)://(?:[^@/]+@)?([^/:]+)", u, re.I)
     if m:
-        return "" if u.lower().startswith("file:") else m.group(1).lower()
+        scheme, h = m.group(1).lower(), m.group(2).lower()
+        if scheme == "file":
+            return ""
+        # third review (F4): ssh:// goes through ~/.ssh/config like the scp-like form below
+        return (_ssh_alias_hostname(h) or h) if "ssh" in scheme.split("+") else h
     m = re.match(r"^(?:[^@/\\:]+@)?([^/\\:]+):(?![\\/])", u)
     if m and not re.match(r"^[a-z]:[\\/]", u, re.I):   # not a drive letter (C:\...)
         h = m.group(1).lower()

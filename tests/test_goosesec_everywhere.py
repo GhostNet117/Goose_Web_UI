@@ -412,6 +412,30 @@ async def test_coverage_is_a_gap_while_the_extension_manager_can_undo_the_switch
     assert r["pin"]["state"] == "gap"
 
 
+async def test_coverage_counts_a_missing_extension_manager_entry_as_on(env, tmp_path, monkeypatch):
+    """Third review (F1, re-review R1): Goose turns its bundled Extension Manager on when config.yaml has no entry for
+    it (or one without a literal `enabled: false`), so Code Mode switched off is still a gap there."""
+    s, db, pr, c = env
+    monkeypatch.setattr(GS, "machine_env", lambda prefix="SECURITY_": {})
+    monkeypatch.delenv(OVR, raising=False)
+    admin, cdir = native_admin(db, tmp_path)
+    with_code_mode(cdir, True)
+    p = cdir / "config.yaml"
+    assert "extensionmanager" not in (yaml.safe_load(p.read_text(encoding="utf-8")).get("extensions") or {})
+    store = FakeEnv()
+    GS.save(db, GS.clean({"blockCodeMode": True}))
+    await apply(s, db, ExtUp(cdir), admin, cdir, env_store=store)
+    r = rows(GS.coverage(cov_ctx(s, db, pr, store=store)))
+    assert r["codeMode"]["state"] == "gap" and "Extension Manager" in r["codeMode"]["detail"]
+    for entry, state in (({"type": "platform", "name": "extensionmanager"}, "gap"),          # no `enabled` key
+                         ({"enabled": "false", "type": "platform"}, "gap"),                     # not a literal false
+                         ({"enabled": False, "type": "platform", "name": "extensionmanager"}, "ok")):
+        cfg = yaml.safe_load(p.read_text(encoding="utf-8"))
+        cfg["extensions"]["extensionmanager"] = entry
+        p.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        assert rows(GS.coverage(cov_ctx(s, db, pr, store=store)))["codeMode"]["state"] == state, entry
+
+
 def test_coverage_without_listener_says_goose_falls_back_to_patterns(env, tmp_path, monkeypatch):
     s, db, pr, c = env
     monkeypatch.setattr(GS, "machine_env", lambda prefix="SECURITY_": {"SECURITY_PROMPT_ENABLED": "false"})

@@ -1452,9 +1452,13 @@ class GuardService:
         of a guarded chat whose guard has check_results on. Only the classifier (rules are about what is asked, not
         what comes back). A hit = blocked: the caller stops the turn and refuses the tool calls that follow it.
         Pieces of at most 8,000 characters (well within the classifier's windows), guard.result_max_pieces of them."""
-        if not text or len(text) < max(1, self.min_chars):
+        if not cut and (not text or len(text) < max(1, self.min_chars)):
             return Decision(False, "result", classifier="not_needed")
-        pieces, complete = self.result_pieces(text, min(8000, self.max_input_chars), self.result_max_pieces)
+        if text.strip():
+            pieces, complete = self.result_pieces(text, min(8000, self.max_input_chars), self.result_max_pieces)
+        else:
+            # third review (F2): the result was cut and nothing readable was collected - nothing was inspected
+            pieces, complete = [], False
         complete = complete and not cut     # re-review (R4): a result cut at the collection limit was not read to the end
         best: float | None = None
         status = "ok"

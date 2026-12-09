@@ -160,6 +160,8 @@ GUARDED_TEXT_METHODS = {SYSTEM_PROMPT_SET, "_goose/unstable/config/prompts/save"
 # SD-2: an administrator's session/new in a member-writable folder with Goose plugins must name the plugins it accepts
 ALLOW_PLUGINS_META = "goose-web.allowPlugins"
 BYPASS_ID = "guard-bypass"
+# Spec 043: Goose's Code Mode extension, by its config key and its display name (guard.ext_key form)
+CODE_MODE_EXT_KEYS = frozenset({"codeexecution", "codemode"})
 RESULT_HELD_NOTE = ("Held: a tool result in this chat looked like a prompt injection, and the prompt guard stopped the "
                     "run. Check that result, then send, edit or drop this message.")
 # Recipes the gateway resolves and checks before Goose runs them (B-1, security assessment 2026-11-09).
@@ -1469,7 +1471,7 @@ class Upstream:
         if ctx.kind == "admin" and guardmod.session_mode(s.load_result) == "auto":
             return
         text, cut = guardmod.result_text_ex(u)
-        if not text:
+        if not text and not cut:            # third review (F2): a cut result with no text left is NOT inspected
             return
         tid = str(u.get("toolCallId") or "")
         tool, ext = guardmod.tool_identity(u, self.tool_meta.get(tid))
@@ -1536,11 +1538,14 @@ class Upstream:
         if fn is None or not tid or tid in self.code_mode_seen:
             return
         tool, ext = guardmod.tool_identity(u, self.tool_meta.get(tid))
-        # re-review (R7): Goose's own Code Mode only - its unprefixed tool, or a tool of the code_execution extension
-        # (named by the call, else by the `<extension>__` prefix of the tool name); another extension's tool that
-        # happens to be called execute_javascript is not it
-        prefix = str(tool).rsplit("__", 1)[0] if "__" in str(tool) else ""
-        if guardmod.ext_key(ext or prefix) != "codeexecution" and guardmod.ext_key(tool) != "executejavascript":
+        # re-review (R7), third review (F3): Goose's own Code Mode only - a tool of its extension (code_execution,
+        # shown as "Code Mode") named by the call OR by the tool's `<extension>__` prefix, or the bare
+        # execute_javascript tool reported without another extension; another extension's tool that happens to be
+        # called execute_javascript is not it
+        t = str(tool)
+        ek, pk = guardmod.ext_key(ext), guardmod.ext_key(t.rsplit("__", 1)[0] if "__" in t else "")
+        if not (ek in CODE_MODE_EXT_KEYS or pk in CODE_MODE_EXT_KEYS or
+                (guardmod.ext_key(t) == "executejavascript" and (not ek or ek in CODE_MODE_EXT_KEYS))):
             return
         try:
             if not fn():

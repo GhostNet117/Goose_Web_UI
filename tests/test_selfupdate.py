@@ -117,6 +117,28 @@ def test_origin_host_only_the_configured_host_counts(tmp_path, monkeypatch):
     monkeypatch.setattr(su.Path, "home", staticmethod(lambda: home))
     assert su.origin_host("git@gw-alias:GhostNet117/Goose_Web_UI.git") == "github.com"   # an SSH alias of github.com
     assert su.origin_host("git@other:GhostNet117/Goose_Web_UI.git") == "evil.example"
+    # third review (F4): ssh:// goes through ~/.ssh/config too; git's remote-helper form names no host
+    assert su.origin_host("ssh://git@other/GhostNet117/Goose_Web_UI") == "evil.example"
+    assert su.origin_host("ssh://git@gw-alias/GhostNet117/Goose_Web_UI") == "github.com"
+    assert su.origin_host("git+ssh://git@other/GhostNet117/Goose_Web_UI") == "evil.example"
+    assert su.origin_host("https://other/GhostNet117/Goose_Web_UI") == "other"        # https never reads ssh's config
+    assert su.origin_host("github.com::GhostNet117/Goose_Web_UI") == ""
+    assert su.origin_host("ext::ssh -i key github.com %S GhostNet117/Goose_Web_UI") == ""
+
+
+def test_ssh_config_host_patterns_are_read_like_openssh(tmp_path, monkeypatch):
+    """Third review (F4): wildcards, negation, the first matching block wins, %h; Match blocks are not evaluated."""
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "config").write_text(
+        "# comment\nHost *.internal !safe.internal\n  HostName mirror.example\nHost gh\n  HostName=%h.example\n"
+        "Match host weird\n  HostName nowhere.example\nHost github.com\n  User git\nHost *\n  HostName catchall.example\n",
+        encoding="utf-8")
+    monkeypatch.setattr(su.Path, "home", staticmethod(lambda: home))
+    assert su.origin_host("git@x.internal:GhostNet117/Goose_Web_UI.git") == "mirror.example"
+    assert su.origin_host("git@safe.internal:GhostNet117/Goose_Web_UI.git") == "catchall.example"
+    assert su.origin_host("ssh://git@gh/GhostNet117/Goose_Web_UI") == "gh.example"
+    assert su.origin_host("git@github.com:GhostNet117/Goose_Web_UI.git") == "catchall.example"   # Host * applies too
 
 
 def test_git_is_never_taken_from_the_working_directory(tmp_path, monkeypatch):
@@ -129,6 +151,27 @@ def test_git_is_never_taken_from_the_working_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", os.pathsep.join([".", "work", rooted, os.environ.get("PATH", "")]))
     g = su._git_exe()
     assert g and os.path.isabs(g) and Path(g).resolve() != (planted / "git.exe").resolve()
+
+
+@pytest.mark.parametrize("kind", ["rooted", "rooted-slash", "dot", "relative", "drive-relative"])
+def test_git_path_entries_need_a_drive_or_unc_prefix(tmp_path, monkeypatch, kind):
+    """Third review (F1, re-review R9): before Python 3.13 os.path.isabs says yes to a rooted `\\dir` - simulated here
+    by an isabs that says yes to everything. Each spelling below really reaches the planted git.exe; only entries
+    that start with `X:\\` (or `\\\\server`) are used."""
+    planted = tmp_path / "work"
+    planted.mkdir()
+    (planted / "git.exe").write_bytes(b"not git")
+    monkeypatch.chdir(planted if kind == "dot" else tmp_path)
+    p = str(planted)
+    entry = {"rooted": p[2:], "rooted-slash": p[2:].replace("\\", "/"), "dot": ".", "relative": "work",
+             "drive-relative": p[:2] + "work"}[kind]
+    assert (Path(entry) / "git.exe").is_file()                 # the spelling does lead to the planted file
+    monkeypatch.setattr(su.os.path, "isabs", lambda x: True)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "no-program-files"))
+    monkeypatch.setenv("PATH", entry)
+    assert su._git_exe() == ""                                 # never through that spelling
+    monkeypatch.setenv("PATH", os.pathsep.join([entry, p]))
+    assert su._git_exe() == str(planted / "git.exe")           # the drive-qualified entry is used
 
 
 # ------------------------------------------------------------------ describe / check
@@ -238,12 +281,14 @@ def test_a_signature_must_belong_to_the_installed_commit_and_tag(env, clone, mon
     monkeypatch.setattr(su, "_git", fake)
     with pytest.raises(su.UpdateError, match=match):
         su.start(s, tag="v9.9.9", commit=clone.commit, by="root", launch=lambda cmd: pytest.fail("must not launch"))
-    monkeypatch.setattr(su, "_git", lambda args, cwd, timeout=su.GIT_TIMEOUT: (0, "", "") if args[0] == "verify-tag"
-                        else real(args, cwd, timeout))
+    verified = []
+    monkeypatch.setattr(su, "_git", lambda args, cwd, timeout=su.GIT_TIMEOUT: (verified.append(list(args)) or (0, "", ""))
+                        if args[0] == "verify-tag" else real(args, cwd, timeout))
     calls = []
     su.start(s, tag="v9.9.9", commit=clone.commit, by="root",        # the honest case passes the binding
              launch=lambda cmd: calls.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr=""))
     assert len(calls) == 1
+    assert verified == [["verify-tag", "refs/tags/v9.9.9"]]           # third review (F1, R8): the tag ref, not a branch
 
 
 # ------------------------------------------------------------------ status and the outcome audit

@@ -72,7 +72,10 @@ release in the background - it waits until nothing runs, backs up, updates, chec
   Mode switch too, embedded resources in tool results are screened and a result cut at the collection limit counts as
   incomplete, messages queued after a poisoned result are held, a remote URL with `#`, `?`, whitespace or a backslash
   names no trusted host, only Goose's own Code Mode stops a chat, the signature check names the tag ref, and git is
-  taken only from PATH entries with a drive or UNC prefix.
+  taken only from PATH entries with a drive or UNC prefix. A third review, of those fixes, passed too; also fixed: a
+  cut result with no text left counts as not inspected, the Code Mode stop reads the extension from the tool's prefix
+  as well, `host::path` URLs name no host, `ssh://` URLs go through `~/.ssh/config` (Host patterns read like
+  OpenSSH), and every fix of the last two reviews has a test that fails when the fix is undone.
 - `filelock` 4.2.10 -> 4.3.3 in `requirements.lock` (a dependency of `huggingface-hub`): `pip-audit` reported 30
   known vulnerabilities in 4.2.10, fixed in 4.3.0 / 4.2.12. No other package changed.
 

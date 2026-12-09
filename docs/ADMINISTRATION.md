@@ -2779,8 +2779,10 @@ commit the check found is installed, so a tag moved in between cannot swap the c
 check) runs at a time; five wrong passwords in 15 minutes lock the button for that administrator for 15 minutes (in
 memory: a restart resets it); a gateway running elevated, or an install that is not a git clone, is told why it
 cannot update this way. Git is run from an absolute folder on PATH (one with a drive letter or a UNC path), never from
-the working directory. An origin URL with `#`, `?`, whitespace or a backslash is refused: git may connect to another
-host than the one it seems to name. Trust: the code comes from the configured repository over git, as with `git
+the working directory. An origin URL with `#`, `?`, whitespace, a backslash or `::` (git's remote-helper form) is
+refused: git may connect to another host - or start another program - than the one it seems to name. For `ssh://`
+and `user@host:path` URLs the host is the `HostName` your `~/.ssh/config` gives it (Host patterns with `*`, `?` and
+`!` are read like OpenSSH; `Match` blocks and `Include` files are not evaluated). Trust: the code comes from the configured repository over git, as with `git
 pull`. `update.require_signed_tags: true` also requires `git verify-tag` on the tag ref to pass AND the signed tag
 object to carry exactly the release's name and point at exactly the commit that is installed. Any key in the gateway
 account's GnuPG keyring counts as a valid signer, so keep only the release signer's key there.
