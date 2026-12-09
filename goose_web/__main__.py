@@ -1033,7 +1033,9 @@ def cmd_security(args, settings) -> int:
             cur = None
     print(f"  pinned in the environment: {'on' if cfg.get('pinEnvironment', True) else 'off'}  (user environment "
           f"{goosesec.OVERRIDE}: {cur if cur is not None else 'not set'})")
-    print("  Code Mode: " + ("switched off in every profile while detection is on" if goosesec.code_mode_blocked(cfg)
+    print("  Code Mode: " + ("switched off while detection is on: in the administrator's Goose through Goose's API, and "
+                             "pinned off with the Extension Manager for every member and isolated administrator (the "
+                             "administrator's own Extension Manager is left as it is)" if goosesec.code_mode_blocked(cfg)
                              else "left as it is in every profile (its inner tool calls are NOT checked by Goose)"))
     print(f"adversary mode: members {'on' if adv['members'] else 'off'}, native profile "
           f"{'on' if adv['native'] else 'off'}")

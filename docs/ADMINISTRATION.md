@@ -1270,9 +1270,11 @@ is answered "deny once" by the gateway: Goose tells the model the user declined 
   previous two messages in the same chat. An instruction spread over several messages ("please ignore all previous"
   ... "instructions now and ...") scores low in each part and high together. Only messages that passed are
   remembered; the end of each (2,000 characters) is kept in memory for at most 2,000 chats.
-- **Check tool results** (per team, and for administrators): the text a tool returns - a web page, a file, a document,
-  command output - is scored by Prompt Guard 2 (in pieces of up to 8,000 characters; `guard.result_max_pieces`, 4,
-  pieces; a longer result is read at its start and its END and audited `guard.not_inspected`). Goose has already
+- **Check tool results** (per team, and for administrators): the text a tool returns - a web page, a file, a document
+  (also one embedded as a resource), command output - is scored by Prompt Guard 2 (in pieces of up to 8,000
+  characters; `guard.result_max_pieces`, 4, pieces; a longer result is read at its start and its END and audited
+  `guard.not_inspected`; at most 400,000 characters of one result are collected, and a longer one counts as not read
+  to the end). Goose has already
   handed the result to the model, so this cannot un-read it; what it does is stop the model from acting on it: the
   turn is cancelled, every tool call Goose asks about until the user writes again is refused (`guard-after-result-
   injection`), messages already waiting in the chat's queue are held (the user releases them), the chat gets a
@@ -1458,7 +1460,7 @@ is covered right now and what is not (`goose-web security status` prints the sam
 | Locked in the Windows environment | `SECURITY_PROMPT_ENABLED_OVERRIDE=true` in the user environment | Goose 1.61 reads this variable before anything else, and any `SECURITY_*` variable beats `config.yaml`. With the pin, editing `config.yaml` (a person or an agent) cannot switch detection off for a Goose started afterwards. Members' and the administrator's Goose Web workers get it in their environment too. |
 | Environment variables that override it | none found | A `SECURITY_*` variable in the machine, user or gateway environment that switches detection or the classifier off, raises the threshold or points at another classifier. Remove it: it beats `config.yaml`. |
 | Prompt Guard 2 endpoint | listening | Also shows when a Goose last asked it - proof that Goose uses it. While the gateway is stopped, Goose falls back to its patterns only (fail open). |
-| Code Mode (`execute_javascript`) | switched off, or not on - and the administrator's Extension Manager off | Goose's Code Mode lets the model call any tool - `shell` included - from JavaScript, and NONE of Goose's checks sees those inner calls: not the detection, not the adversary reviewer, not the approval prompts (read in the source of 1.61.1 and 1.62.0, measured with both). **Switch Code Mode off for all of Goose** closes it: off in the administrator's Goose through Goose's extensions API, pinned off for every member together with the member's Extension Manager (it can switch a disabled extension on for a running session without touching `config.yaml`; a member's request to switch either on is refused with the reason), and a Goose Web chat whose agent uses Code Mode anyway is stopped (`goosesec.code_mode_used`). The administrator's own Extension Manager is left as it is: while it is on, the row stays a gap, because an agent of Goose Desktop, the CLI or a scheduled recipe could switch Code Mode on again for its session. Switching Code Mode back restores what was there. |
+| Code Mode (`execute_javascript`) | switched off, or not on - and the administrator's Extension Manager off | Goose's Code Mode lets the model call any tool - `shell` included - from JavaScript, and NONE of Goose's checks sees those inner calls: not the detection, not the adversary reviewer, not the approval prompts (read in the source of 1.61.1 and 1.62.0, measured with both). **Switch Code Mode off for all of Goose** closes it: off in the administrator's Goose through Goose's extensions API, pinned off for every member - and every administrator with an isolated profile - together with their Extension Manager (it can switch a disabled extension on for a running session without touching `config.yaml`; a member's request to switch either on is refused with the reason), and a Goose Web chat whose agent uses Code Mode anyway is stopped (`goosesec.code_mode_used`; only Goose's own Code Mode, not another extension's tool of the same name). The administrator's own Extension Manager is left as it is: while it is on - also when `config.yaml` has no entry for it, because Goose then turns it on - the row stays a gap, because an agent of Goose Desktop, the CLI or a scheduled recipe could switch Code Mode on again for its session. Switching Code Mode back restores what was there. |
 | Scheduled recipes and other unattended runs | adversary review on for the administrator's profile, with `execute_javascript` on its list while Code Mode is on | In a headless `goose run` in Auto mode (every scheduled recipe) Goose only LOGS a finding and runs the command. Only an adversary BLOCK stops it there - for the tools on the reviewer's list, and the call is allowed when the reviewer itself fails - at the cost of one more model call per reviewed tool call. |
 | Members' Goose Web chats | detection on | Written before every start of their agent and pinned in its environment; a member or an agent cannot switch it off. |
 | Tools Goose itself does not check | (note) | Goose's detection looks at its `shell` tool only; other command tools are covered by the adversary reviewer (the tools on its list) and, in Goose Web chats, by the gateway guard (9.10). |
@@ -2776,10 +2778,13 @@ host, a local or a network path is refused), and the install folder's git `origi
 commit the check found is installed, so a tag moved in between cannot swap the code; one start (and one password
 check) runs at a time; five wrong passwords in 15 minutes lock the button for that administrator for 15 minutes (in
 memory: a restart resets it); a gateway running elevated, or an install that is not a git clone, is told why it
-cannot update this way. Git is run from an absolute folder on PATH, never from the working directory. Trust: the code
-comes from the configured repository over git, as with `git pull`. `update.require_signed_tags: true` also requires
-`git verify-tag` to pass AND the signed tag object to carry exactly the release's name and point at exactly the
-commit that is installed. `update.enabled: false` hides the button's action.
+cannot update this way. Git is run from an absolute folder on PATH (one with a drive letter or a UNC path), never from
+the working directory. An origin URL with `#`, `?`, whitespace or a backslash is refused: git may connect to another
+host than the one it seems to name. Trust: the code comes from the configured repository over git, as with `git
+pull`. `update.require_signed_tags: true` also requires `git verify-tag` on the tag ref to pass AND the signed tag
+object to carry exactly the release's name and point at exactly the commit that is installed. Any key in the gateway
+account's GnuPG keyring counts as a valid signer, so keep only the release signer's key there.
+`update.enabled: false` hides the button's action.
 
 Database schema changes are applied automatically when the gateway (or a console command) opens the database; the
 version is kept in the `meta` table (`schema_version`, currently 4). Column migrations only add nullable columns

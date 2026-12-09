@@ -310,6 +310,17 @@ def test_members_get_code_mode_pinned_off_and_cannot_switch_it_on(env):
     assert c.policy_for(u)["code_mode"] is True
 
 
+def test_an_isolated_administrator_profile_is_pinned_too(env):
+    """Re-review R2: an administrator with an isolated profile is provisioned from ADMIN_POLICY; the switch reaches it."""
+    s, db, pr, c = env
+    adm = user(db, "iso-admin", role="admin")
+    assert pol.effective_policy(adm, [], code_mode=False)["code_mode"] is False
+    GS.save(db, GS.clean({"blockCodeMode": True}))
+    pr.provision(adm)
+    cfg, _sec = T.read(pr, adm)
+    assert cfg["extensions"]["code_execution"]["enabled"] is False
+
+
 def test_a_policy_built_before_1_29_still_allows_code_mode():
     old = {"allow_shell": True, "extensions_edit": True}               # no code_mode key at all
     assert pol.missing(old, pol.extension_requires("code_execution")) == []
@@ -354,8 +365,13 @@ async def test_coverage_names_every_gap_and_closes_them(env, tmp_path, monkeypat
     assert r["codeMode"]["state"] == "gap" and "NOT seen" in r["codeMode"]["detail"]
     assert r["unattended"]["state"] == "gap" and "only LOGS" in r["unattended"]["detail"]
     assert r["native"]["state"] == "gap" and r["pin"]["state"] == "gap" and r["classifier"]["state"] == "ok"
-    # close every gap: apply with Code Mode off and the reviewer on for the administrator's profile
+    # close every gap: apply with Code Mode off and the reviewer on for the administrator's profile, and the
+    # administrator's Extension Manager switched off (re-review R1: no entry means Goose's default, which is ON)
     GS.save(db, GS.clean({"blockCodeMode": True, "adversary": {"native": True}}))
+    p = cdir / "config.yaml"
+    cfg = yaml.safe_load(p.read_text(encoding="utf-8"))
+    cfg["extensions"]["extensionmanager"] = {"enabled": False, "type": "platform", "name": "extensionmanager"}
+    p.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     up = ExtUp(cdir)
     st = await apply(s, db, up, admin, cdir, env_store=store)
     assert st["ok"]

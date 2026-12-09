@@ -126,6 +126,10 @@ def origin_host(url: str) -> str:
     """The host of a git remote URL ('' for a local or UNC path). An scp-like `user@alias:owner/name` whose alias is a
     Host of ~/.ssh/config gives that block's HostName."""
     u = str(url or "").strip()
+    if re.search(r"[#?\s]", u) or ("://" in u and "\\" in u):
+        # re-review 2026-12-08 (R6): `https://evil.example#@github.com/...` (or `?`) connects to evil.example while a
+        # naive parser reads github.com - a URL with such characters names no host Goose Web trusts
+        return ""
     m = re.match(r"^[a-z][a-z0-9+.-]*://(?:[^@/]+@)?([^/:]+)", u, re.I)
     if m:
         return "" if u.lower().startswith("file:") else m.group(1).lower()
@@ -141,7 +145,8 @@ def _git_exe() -> str:
     standard Git for Windows location; '' if none (independent review 2026-12-08, A12)."""
     for d in str(os.environ.get("PATH") or "").split(os.pathsep):
         d = d.strip().strip('"')
-        if not d or not os.path.isabs(d):
+        # re-review (R9): before Python 3.13 os.path.isabs accepts a rooted `\dir` (relative to the current drive)
+        if not d or not os.path.isabs(d) or (os.name == "nt" and not re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", d)):
             continue
         p = Path(d) / ("git.exe" if os.name == "nt" else "git")
         if p.is_file():
@@ -397,7 +402,7 @@ def start(settings, *, tag: str, commit: str, by: str, launch=None) -> dict:
         rc, _o, e = _git(["fetch", "--no-tags", "origin", f"refs/tags/{tag}:refs/tags/{tag}"], d, timeout=300)
         if rc:
             raise UpdateError("The release tag could not be fetched to check its signature (" + _first_line(e) + ").")
-        rc, _o, e = _git(["verify-tag", tag], d, timeout=30)
+        rc, _o, e = _git(["verify-tag", f"refs/tags/{tag}"], d, timeout=30)   # the tag ref, never a branch of that name
         if rc:
             raise UpdateError(f"The release tag {tag} has no valid signature (update.require_signed_tags is on): "
                               + (_first_line(e) or f"git exit {rc}"))

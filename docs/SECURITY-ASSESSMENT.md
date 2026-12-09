@@ -2861,8 +2861,9 @@ did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
 | 27-H | Medium | Independent review A1: the agent could switch Code Mode on again through the Extension Manager (it enables a disabled extension for a running session without touching config.yaml), and the coverage row still said ok. | review of the release candidate | Fixed: members' Extension Manager goes with Code Mode, chats that use Code Mode are stopped, the row is a gap while the administrator's Extension Manager is on |
 | 27-I | Medium | Review A2: results of failed calls were not screened; under fail closed an incompletely inspected result was only audited. | `hub.py`, `guard.check_result` | Fixed (also A5: errors and still-running checks block under fail closed) |
 | 27-J | Medium | Review A3: `require_signed_tags` did not bind the verified tag to the installed commit or to its own name. | `selfupdate.start` | Fixed, with tests that lie about the peeled commit and the tag name |
-| 27-K | Low | Review A4, A6-A12: queued messages released a taint; parallel update starts; origin host not checked; the pin removed whatever it held; coverage overclaimed; no back-off; git from PATH; the environment broadcast on the event loop. | review | Fixed |
+| 27-K | Low | Review A4, A6-A12: queued messages released a taint; parallel update starts; origin host not checked; the pin removed whatever it held; coverage overclaimed; no back-off; git from PATH; the environment broadcast on the event loop. | review | Fixed (A7, the host check, was completed after the second review: 27-M, R6) |
 | 27-L | Info | Review A13: 1.28.2 (in this release's range) changed two assertions on purpose (a renamed constant, spec 042); the release gate's text-based rule reports them as removed. | `tests/test_edit_and_paths.py`, `tests/test_team_profiles.py` | Accepted; the gate lists such renames for the maintainer's approval |
+| 27-M | Low | Second review of the fixed candidate (passed; no High or Medium), R1-R10: the Code Mode row read a missing Extension Manager entry as off (Goose's default is on); an administrator's isolated profile was not pinned; three texts overclaimed; results' embedded resources were skipped and a result cut at the 400,000-character collection limit counted as complete; a message queued after a poisoned result was not held; `https://host#@github.com/...` (also `?`, whitespace, a backslash) passed the origin host check; any extension's `execute_javascript` tool stopped a chat; `verify-tag` took the bare tag name; a rooted `\dir` PATH entry counted as absolute before Python 3.13; a private host alias in a test. | second review | Fixed, each with a test (R3, R10: texts) |
 
 ### 27.4 Verified
 
@@ -2871,7 +2872,9 @@ did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
 - Whole suite: see the release's gate record. No existing assertion was changed or removed by 1.29.0 (1.28.2,
   in the same range, changed two on purpose: 27-L).
 - An independent review of the release candidate (another model, read-only) found A1-A3 (Medium) and A4-A15 (Low,
-  Info); every Medium and the Lows listed in 27-K are fixed in the release, and the fixes were reviewed again.
+  Info); every Medium and the Lows listed in 27-K are fixed in the release. A second review, of the fixed candidate,
+  passed it with Low and Info findings only (27-M); those are fixed in the release too, and the release commit itself
+  has an independent review in the release's gate record.
 - `bandit`: no High finding. `pip-audit -r requirements.lock`: no known vulnerability.
 - Not verified here: a click-through of the new admin card and the Updates section in a browser; an update run end to
   end from a published release tag (no release tag existed before this release).

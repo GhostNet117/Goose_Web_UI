@@ -1265,7 +1265,9 @@ def coverage(c) -> dict:
     em = next((e for k, e in exts.items() if isinstance(e, dict) and (_norm(k) == _norm("extensionmanager") or
                                                                       _norm(e.get("name")) == _norm("extensionmanager"))),
               None)
-    em_on = isinstance(em, dict) and em.get("enabled") is True
+    # re-review (R1): Goose turns its bundled Extension Manager on when config.yaml has no entry for it, so only an
+    # explicit `enabled: false` counts as off
+    em_on = not (isinstance(em, dict) and em.get("enabled") is False)
     if not on:
         row("codeMode", "off", "Code Mode (execute_javascript)", "Detection is off.")
     elif code_mode_blocked(cfg) and cm_on:

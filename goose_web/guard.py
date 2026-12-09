@@ -483,25 +483,34 @@ def argument_texts(args: Any, names: list[str]) -> list[str]:
 RESULT_SCAN_CHARS = 400_000   # spec 043: at most this much of one tool result is collected for the classifier
 
 
-def result_text(update: Any) -> str:
+def result_text_ex(update: Any) -> tuple[str, bool]:
     """Spec 043: the text of a tool result as Goose reports it in a `tool_call_update` (ACP ToolCallContent: the
-    `text` of `{"type": "content", "content": {"type": "text", ...}}` blocks; a diff's new text), else the strings in
-    `rawOutput`. Bounded to RESULT_SCAN_CHARS; images and other binary content are not text and are skipped."""
+    `text` of `{"type": "content", "content": {"type": "text" | "resource", ...}}` blocks - an embedded resource's
+    text too (re-review R4) - and a diff's new text), else the strings in `rawOutput`. Bounded to RESULT_SCAN_CHARS ->
+    (text, cut): cut = something was left out, so the result was NOT read to the end. Images and other binary
+    content are not text and are skipped."""
     if not isinstance(update, dict):
-        return ""
+        return "", False
     out: list[str] = []
-    budget = [RESULT_SCAN_CHARS]
+    budget, cut = [RESULT_SCAN_CHARS], [False]
     for c in update.get("content") if isinstance(update.get("content"), list) else []:
         if not isinstance(c, dict):
             continue
         inner = c.get("content") if isinstance(c.get("content"), dict) else None
         if inner is not None and inner.get("type") == "text" and isinstance(inner.get("text"), str):
-            _flatten(inner["text"], out, budget=budget)
+            _flatten(inner["text"], out, budget=budget, cut=cut)
+        elif inner is not None and inner.get("type") == "resource" and isinstance(inner.get("resource"), dict) \
+                and isinstance(inner["resource"].get("text"), str):
+            _flatten(inner["resource"]["text"], out, budget=budget, cut=cut)
         elif c.get("type") == "diff" and isinstance(c.get("newText"), str):
-            _flatten(c["newText"], out, budget=budget)
+            _flatten(c["newText"], out, budget=budget, cut=cut)
     if not out and update.get("rawOutput") is not None:
-        _flatten(update.get("rawOutput"), out, budget=budget)
-    return "\n".join(x for x in out if x)
+        _flatten(update.get("rawOutput"), out, budget=budget, cut=cut)
+    return "\n".join(x for x in out if x), bool(cut[0])
+
+
+def result_text(update: Any) -> str:
+    return result_text_ex(update)[0]
 
 
 def argument_texts_ex(args: Any, names: list[str]) -> tuple[list[str], bool]:
@@ -1438,7 +1447,7 @@ class GuardService:
         keep = starts[:max(0, max_pieces - 1)] + [max(0, len(text) - size)]
         return [text[i:i + size] for i in keep], False
 
-    async def check_result(self, ctx: GuardContext, tool: str, text: str, *, sid: str = "") -> Decision:
+    async def check_result(self, ctx: GuardContext, tool: str, text: str, *, sid: str = "", cut: bool = False) -> Decision:
         """Spec 043 (a stricter deployment screens untrusted documents before its agent acts on them): the text of a tool result
         of a guarded chat whose guard has check_results on. Only the classifier (rules are about what is asked, not
         what comes back). A hit = blocked: the caller stops the turn and refuses the tool calls that follow it.
@@ -1446,6 +1455,7 @@ class GuardService:
         if not text or len(text) < max(1, self.min_chars):
             return Decision(False, "result", classifier="not_needed")
         pieces, complete = self.result_pieces(text, min(8000, self.max_input_chars), self.result_max_pieces)
+        complete = complete and not cut     # re-review (R4): a result cut at the collection limit was not read to the end
         best: float | None = None
         status = "ok"
         thr = self.threshold_for(ctx)

@@ -375,7 +375,9 @@ def effective_policy(user: dict, teams: list[dict], grants: dict | None = None, 
     `code_mode` (spec 043): False while an administrator has switched Goose's Code Mode off for every profile; no
     team setting or override can turn it back on."""
     if user.get("role") == "admin":
-        return dict(ADMIN_POLICY)
+        # re-review (R2): an administrator with an ISOLATED profile is provisioned from this policy too, so the Code
+        # Mode switch reaches that profile as well (the native profile is switched through Goose's API instead)
+        return {**ADMIN_POLICY, "code_mode": bool(code_mode)}
     pol: dict[str, Any] = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_POLICY.items()}
     team = teams[0] if teams else None
     if team is None:

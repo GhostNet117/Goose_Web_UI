@@ -160,8 +160,6 @@ GUARDED_TEXT_METHODS = {SYSTEM_PROMPT_SET, "_goose/unstable/config/prompts/save"
 # SD-2: an administrator's session/new in a member-writable folder with Goose plugins must name the plugins it accepts
 ALLOW_PLUGINS_META = "goose-web.allowPlugins"
 BYPASS_ID = "guard-bypass"
-# Spec 043: Goose's Code Mode, by tool and by extension name (guard.ext_key form)
-CODE_MODE_NAMES = {"executejavascript", "codeexecution"}
 RESULT_HELD_NOTE = ("Held: a tool result in this chat looked like a prompt injection, and the prompt guard stopped the "
                     "run. Check that result, then send, edit or drop this message.")
 # Recipes the gateway resolves and checks before Goose runs them (B-1, security assessment 2026-11-09).
@@ -1470,22 +1468,22 @@ class Upstream:
             return
         if ctx.kind == "admin" and guardmod.session_mode(s.load_result) == "auto":
             return
-        text = guardmod.result_text(u)
+        text, cut = guardmod.result_text_ex(u)
         if not text:
             return
         tid = str(u.get("toolCallId") or "")
         tool, ext = guardmod.tool_identity(u, self.tool_meta.get(tid))
-        task = asyncio.create_task(self._guard_result(s, ctx, tool, ext, text))
+        task = asyncio.create_task(self._guard_result(s, ctx, tool, ext, text, cut))
         s.result_checks.add(task)
         task.add_done_callback(s.result_checks.discard)
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)
 
-    async def _guard_result(self, s: SessionState, ctx: Any, tool: str, ext: str, text: str) -> None:
+    async def _guard_result(self, s: SessionState, ctx: Any, tool: str, ext: str, text: str, cut: bool = False) -> None:
         g = self.hub.guard
         mode = guardmod.session_mode(s.load_result)
         try:
-            d = await g.check_result(ctx, tool, text, sid=s.sid)
+            d = await g.check_result(ctx, tool, text, sid=s.sid, cut=cut)
         except Exception:
             log.exception("prompt guard: checking a tool result")
             if not ctx.fail_closed:
@@ -1538,8 +1536,11 @@ class Upstream:
         if fn is None or not tid or tid in self.code_mode_seen:
             return
         tool, ext = guardmod.tool_identity(u, self.tool_meta.get(tid))
-        names = {guardmod.ext_key(tool), guardmod.ext_key(ext), guardmod.ext_key(str(tool).rsplit("__", 1)[-1])}
-        if not names & CODE_MODE_NAMES:
+        # re-review (R7): Goose's own Code Mode only - its unprefixed tool, or a tool of the code_execution extension
+        # (named by the call, else by the `<extension>__` prefix of the tool name); another extension's tool that
+        # happens to be called execute_javascript is not it
+        prefix = str(tool).rsplit("__", 1)[0] if "__" in str(tool) else ""
+        if guardmod.ext_key(ext or prefix) != "codeexecution" and guardmod.ext_key(tool) != "executejavascript":
             return
         try:
             if not fn():
@@ -2521,6 +2522,10 @@ class Upstream:
                 raise RpcError(-32602, f"the queued messages of this profile are limited to "
                                        f"{QUEUE_PROFILE_BYTES // (1024 * 1024)} MB together; send or remove some first")
             item = queue_item(blocks, str(client.user.get("username") or ""))
+            if s.tainted is not None:
+                # re-review (R5): queued after a tool result scored as an injection - held too, so the stopped run's
+                # end cannot send it on (and release the guard) without the user looking at that result first
+                item["held"], item["note"] = True, RESULT_HELD_NOTE
             s.queue.append(item)
             self._queue_changed(s)
             return {"ok": True, "id": item["id"], "items": [item_view(x) for x in s.queue]}

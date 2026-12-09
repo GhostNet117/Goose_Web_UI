@@ -116,6 +116,11 @@ def test_result_text_reads_goose_tool_results():
     assert G.result_text({"content": [], "rawOutput": None}) == "" and G.result_text(None) == ""
     big = {"content": [{"type": "content", "content": {"type": "text", "text": "y" * (G.RESULT_SCAN_CHARS + 10)}}]}
     assert len(G.result_text(big)) == G.RESULT_SCAN_CHARS
+    assert G.result_text_ex(big)[1] is True and G.result_text_ex(u)[1] is False     # re-review R4: cut is said
+    res = {"content": [{"type": "content", "content": {"type": "text", "text": "summary"}},
+                       {"type": "content", "content": {"type": "resource", "resource": {"uri": "file:///x",
+                                                                                         "text": "embedded body"}}}]}
+    assert G.result_text(res) == "summary\nembedded body"                            # R4: embedded resources too
 
 
 def test_result_pieces_keep_the_head_and_the_tail():
@@ -242,6 +247,8 @@ async def test_a_result_that_is_an_injection_stops_the_turn_until_the_user_write
     assert agent.cancels == ["s1"]                                  # and the turn was stopped
     q = up.sessions["s1"].queue                                     # review A4: what waited is held, not sent on
     assert len(q) == 1 and q[0]["held"] is True and "prompt injection" in q[0]["note"]
+    up.queue_op(c, {"op": "add", "sessionId": "s1", "blocks": [{"type": "text", "text": "queued after the hit"}]})
+    assert q[1]["held"] is True                                     # re-review R5: and so is what is queued after
     note = await s.wait_for(lambda m: m.get("method") == "_gw/notice" and "stopped this turn" in
                             m["params"].get("message", ""))
     assert "fetch__fetch" in note["params"]["message"]
@@ -287,6 +294,15 @@ async def test_a_chat_that_uses_code_mode_while_it_is_switched_off_is_stopped(re
     await up.from_client(c, prompt("compute the totals again please", 3))
     await s.wait_for(lambda m: m.get("id") == 3)
     assert agent.cancels == []
+    hub.code_mode_blocked = lambda: True                            # re-review R7: another extension's tool of that
+    agent.tool, agent.ext = "browser__execute_javascript", "browser"   # name is not Goose's Code Mode
+    await up.from_client(c, prompt("run the page script please", 4))
+    await s.wait_for(lambda m: m.get("id") == 4)
+    assert agent.cancels == []
+    agent.tool, agent.ext = "code_execution__execute_javascript", ""   # named by its extension prefix only: Code Mode
+    await up.from_client(c, prompt("and once more as a script", 5))
+    await s.wait_for(lambda m: m.get("id") == 5)
+    assert "s1" in agent.cancels
 
 
 async def test_fail_closed_blocks_a_result_it_could_not_read_to_the_end(env):

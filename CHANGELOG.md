@@ -67,6 +67,12 @@ release in the background - it waits until nothing runs, backs up, updates, chec
   closed did not cover a result read only in part; signed release tags were not bound to the installed commit. Also
   fixed: queued messages are held after a poisoned result, one update start at a time, the origin's host is checked
   (`update.host`), git is never run from the working directory, the pin is removed only while it is Goose Web's.
+  A second review of the fixed candidate passed it; its Low and Info findings are fixed as well: the coverage list
+  counts a missing Extension Manager entry as on (Goose's default), an administrator's isolated profile gets the Code
+  Mode switch too, embedded resources in tool results are screened and a result cut at the collection limit counts as
+  incomplete, messages queued after a poisoned result are held, a remote URL with `#`, `?`, whitespace or a backslash
+  names no trusted host, only Goose's own Code Mode stops a chat, the signature check names the tag ref, and git is
+  taken only from PATH entries with a drive or UNC prefix.
 - `filelock` 4.2.10 -> 4.3.3 in `requirements.lock` (a dependency of `huggingface-hub`): `pip-audit` reported 30
   known vulnerabilities in 4.2.10, fixed in 4.3.0 / 4.2.12. No other package changed.
 

@@ -66,7 +66,7 @@ def clone(env, tmp_path, monkeypatch):
 # ------------------------------------------------------------------ pure helpers
 def test_repo_slug_and_versions():
     for url in ("https://github.com/GhostNet117/Goose_Web_UI.git", "https://github.com/GhostNet117/Goose_Web_UI/",
-                "git@github-goose-web:GhostNet117/Goose_Web_UI.git", "ssh://git@github.com/GhostNet117/Goose_Web_UI",
+                "git@example-alias:GhostNet117/Goose_Web_UI.git", "ssh://git@github.com/GhostNet117/Goose_Web_UI",
                 "GhostNet117/Goose_Web_UI", r"C:\tmp/GhostNet117/Goose_Web_UI.git"):
         assert su.repo_slug(url) == "ghostnet117/goose_web_ui", url
     assert su.repo_slug("nothing") == "" and su.repo_slug("") == ""
@@ -104,6 +104,12 @@ def test_origin_host_only_the_configured_host_counts(tmp_path, monkeypatch):
     for local in (r"C:\x\GhostNet117\Goose_Web_UI.git", r"\\fileserver\share\GhostNet117\Goose_Web_UI",
                   "file:///C:/x/GhostNet117/Goose_Web_UI", "/srv/git/GhostNet117/Goose_Web_UI.git"):
         assert su.origin_host(local) == "", local
+    # re-review (R6): git connects to evil.example for these, whatever a naive parser reads
+    for trick in ("https://evil.example#@github.com/GhostNet117/Goose_Web_UI",
+                  "https://evil.example?@github.com/GhostNet117/Goose_Web_UI",
+                  "https://evil.example\\@github.com/GhostNet117/Goose_Web_UI",
+                  "https://evil.example @github.com/GhostNet117/Goose_Web_UI"):
+        assert su.origin_host(trick) == "", trick
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh" / "config").write_text("Host other\n  HostName evil.example\nHost gw-alias\n  HostName github.com\n",
@@ -119,7 +125,8 @@ def test_git_is_never_taken_from_the_working_directory(tmp_path, monkeypatch):
     planted.mkdir()
     (planted / "git.exe").write_bytes(b"not git")
     monkeypatch.chdir(planted)
-    monkeypatch.setenv("PATH", "." + os.pathsep + "work" + os.pathsep + os.environ.get("PATH", ""))
+    rooted = str(planted)[2:] if str(planted)[1:2] == ":" else str(planted)   # \...\work: relative to the drive (R9)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", "work", rooted, os.environ.get("PATH", "")]))
     g = su._git_exe()
     assert g and os.path.isabs(g) and Path(g).resolve() != (planted / "git.exe").resolve()
 
