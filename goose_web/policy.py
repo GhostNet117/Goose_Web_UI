@@ -11,6 +11,8 @@ import os
 import sys
 from typing import Any
 
+from .security import is_unc_path
+
 BOOL_KEYS = ["recipes_edit", "skills_edit", "extensions_edit", "providers_edit", "schedules", "apps",
              "prompts_edit", "hints_edit", "tools_permissions", "config_edit", "allow_shell", "notify_webhook",
              # spec 041: the Files page and its API (browse, download, preview, SHA-256; upload and new folder where
@@ -504,8 +506,9 @@ def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set
                 out.append({"level": "err" if prov == default else "warn", "text": (
                     f"Members do not have the provider '{prov}'" + (" (the team's default)" if prov == default else "")
                     + ": it is defined in one profile only. Add it to this team under Library items (Provider) - "
-                    "that copies its definition and its key to every member. Until then members cannot reach a "
-                    "model with it.")})
+                    "with the model gateway on, its models are then served to the members through the gateway (the "
+                    "key stays in the source profile); with the gateway off the item copies the definition and the "
+                    "key to every member. Until then members cannot reach a model with it.")})
     for k in ("allowed_providers", "allowed_models", "allowed_modes"):
         if not p.get(k):
             out.append({"level": "err", "text": f"No {_LIST_LABELS[k]} allowed: members can't chat."})
@@ -522,6 +525,16 @@ def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set
     if not dp and p.get("allowed_providers"):
         out.append({"level": "info", "text": "No default model: members keep their profile's model if it is "
                                              "allowed, otherwise the first allowed provider."})
+    # Spec 047: a team folder or extra folder stored as a network (UNC) path before it was refused at save time.
+    # It is left out of the members' folders (_split_roots) - it would be shown to them and unusable.
+    net = [str(r) for k in ("share_folder", "allowed_roots", "read_roots")
+           for r in ([p.get(k)] if k == "share_folder" else (p.get(k) or []))
+           if isinstance(r, str) and network_folder_reason(r)]
+    for r in dict.fromkeys(net):
+        out.append({"level": "warn", "code": "network_folder", "text": (
+            f"The folder '{r}' is a network (UNC) path, which Goose Web cannot serve: the members cannot open "
+            "or write in it and it is left out of their folders. Choose a folder on a local drive (or map the "
+            "share to a drive letter).")})
     if [r for r in (p.get("read_roots") or []) if r and r != ANY] and sandbox is False:
         out.append({"level": "warn", "text": (
             "Read-only folders are set, but the sandbox is off: the members' agents then run as the gateway's Windows "
@@ -752,6 +765,18 @@ def _same_or_inside(path: str, root: str) -> bool:
     return bool(root) and _within(path, root)
 
 
+NETWORK_FOLDER_REASON = ("a network (UNC) or device path: the file browser, the members' agents and their sandbox "
+                         "only use folders on a local drive (map the share to a drive letter, or copy the folder here)")
+
+
+def network_folder_reason(path: Any) -> str:
+    """Spec 047: why a team's folder cannot be a network (UNC) or device path; "" = it is local (or empty).
+    The file API and the sandbox already refuse every UNC path (A-12, MX-6), so as a team folder it would be shown
+    to members and unusable by them: refused when it is set (folder_grant_problem), left out for a stored team
+    (_split_roots, Profiles.ensure_team_folder) and named on the team page (team_warnings)."""
+    return NETWORK_FOLDER_REASON if is_unc_path(str(path or "")) else ""
+
+
 def folder_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
                          native_roots: list[str] | None = None, users_root: str = "",
                          own_home: str = "") -> str:
@@ -769,6 +794,9 @@ def folder_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
         return "the folder is empty"
     if raw[:4] in ("\\\\.\\", "//./"):
         return "device paths are not allowed"
+    # Spec 047: a network (UNC) path or \\?\ path is not a folder this installation can serve (A-12, MX-6).
+    if network_folder_reason(raw):
+        return NETWORK_FOLDER_REASON
     probe = raw[8:] if raw[:8].upper() == "\\\\?\\UNC\\" else raw[4:] if raw[:4] in ("\\\\?\\", "//?/") else raw
     drive, rest = os.path.splitdrive(probe)
     if ":" in rest:
@@ -865,10 +893,15 @@ def _split_roots(policy: dict, workspace: str) -> tuple[list[str], list[str]]:
     write access down to the read-only one (Windows inherits the entry; the file API looks at the outer folder).
     The lists can meet this way when they come from different places (a person's overrides and their team), which
     no check at saving time sees. The member's own workspace is always writable. Compared as written and with
-    links resolved; nothing is resolved when there is no read-only folder."""
-    extra = [str(r) for r in policy.get("allowed_roots") or [] if r and r != ANY]
-    team = [str(policy["team_folder"])] if policy.get("team_folder") else []
-    ro = list(dict.fromkeys(str(r) for r in policy.get("read_roots") or [] if r and r != ANY))
+    links resolved; nothing is resolved when there is no read-only folder.
+    Spec 047: a network (UNC) path is left out - the file API and the sandbox refuse it (A-12, MX-6), so it would
+    be shown to the member and unusable; folder_grant_problem refuses a new save with one, and team_warnings names
+    one already stored."""
+    extra = [str(r) for r in policy.get("allowed_roots") or [] if r and r != ANY and not is_unc_path(str(r))]
+    team = [str(policy["team_folder"])] if policy.get("team_folder") and \
+        not is_unc_path(str(policy["team_folder"])) else []
+    ro = list(dict.fromkeys(str(r) for r in policy.get("read_roots") or []
+                            if r and r != ANY and not is_unc_path(str(r))))
     if not ro:
         return [workspace, *team, *extra], []
     write, demoted = [workspace], []

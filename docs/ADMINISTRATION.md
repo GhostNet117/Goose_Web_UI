@@ -831,11 +831,11 @@ that existed when 1.28.0 first started.
 | `allowed_modes` | Allowed approval modes | nothing | only these Goose modes (`auto`, `approve`, `smart_approve`, `chat`); `*` = any. Empty = members cannot chat. |
 | `allowed_providers` | Allowed providers | nothing | only these provider ids; `*` = any. Empty = members cannot chat. |
 | `allowed_models` | Allowed models | nothing | only these model ids; `*` = any. Empty = members cannot chat. |
-| `allowed_roots`, `read_roots` | Extra folders | none | use these folders in addition to their workspace and the team folder. One row per folder with the switch **Members may write here**: on (`allowed_roots`) = chat folders, file browser, uploads, and Modify for the member's agent; off (`read_roots`, 1.25.0) = **read only**, section 9.9b. Every entry must be an absolute path and `*` is not accepted (`400 bad_folder`). Symlinks and junctions are resolved, so a link inside an allowed folder cannot lead outside. |
+| `allowed_roots`, `read_roots` | Extra folders | none | use these folders in addition to their workspace and the team folder. One row per folder with the switch **Members may write here**: on (`allowed_roots`) = chat folders, file browser, uploads, and Modify for the member's agent; off (`read_roots`, 1.25.0) = **read only**, section 9.9b. Every entry must be an absolute local path and `*` is not accepted (`400 bad_folder`); a network (UNC) or device path is refused since 1.30.0 (and left out if a stored policy carries one). Symlinks and junctions are resolved, so a link inside an allowed folder cannot lead outside. |
 | `max_concurrent_runs` | Max concurrent runs | 3 | have at most this many agents running at once. Empty = the default (3), `0` = unlimited. |
 | (the page itself, 1.22.2) | - | - | The team's page saves every change by itself ("Saved" with the time, top right; "NOT saved" with the reason) and starts with what the team still needs before its members can chat, each with a button that puts it right. A folder path is saved when its field is left. After a change of folders the page names the members whose running agent keeps the earlier folders until its run has finished (1.25.0). |
 | `default_provider`, `default_model` | Default provider, Default model | not set | the provider and model new members start with (section 9.6). Both should be in the allowed lists; the page warns if they are not. **Allowing a provider or making it the default does not give it to the members:** a custom provider (its address, its models, its key) is defined in one profile, usually yours. Switch it on in the team's provider list (1.25.0; before: Library items, section 9.9), which copies the definition and the key to every member; until then members cannot reach a model with it. Since 1.22.0 the team's page says so in red. |
-| `share_folder` | Team folder | empty = `<profiles_root>\_teams\<team id>` | the team's shared folder (section 9.7). Must be an absolute path (`400 bad_folder`). |
+| `share_folder` | Team folder | empty = `<profiles_root>\_teams\<team id>` | the team's shared folder (section 9.7). Must be an absolute local path (`400 bad_folder`); a network (UNC) or device path is refused since 1.30.0. |
 
 Chat checks for non-admins:
 
@@ -901,8 +901,14 @@ WebSocket connection of the user.
 ### 9.7 The team folder
 
 - Every team has a shared folder: by default `<profiles_root>\_teams\<team id>` (for example
-  `C:\Goose_Web_Profiles\_teams\3`), or the absolute path in the team's **Team folder** field, for example a share
-  such as `D:\Shares\Risk`. A relative path is refused (`400 bad_folder`).
+  `C:\Goose_Web_Profiles\_teams\3`), or the absolute path in the team's **Team folder** field, for example
+  `D:\Shares\Risk`. A relative path is refused (`400 bad_folder`).
+- **A network (UNC) path is refused** (`400 bad_folder`, since 1.30.0): the file browser and the members' sandbox
+  only use folders on a local drive, so `\\server\share\team` (or `//server/share/team`, `\\?\UNC\...`) could never
+  be served. Map the share to a drive letter, or copy the folder here. The same rule holds for the team's extra
+  folders (`allowed_roots` / `read_roots`). A team saved with one before this release still loads: the team page
+  warns, `goose-web check` names it, and the folder is left out of the members' folders (the rest of the team is
+  unaffected).
 - The folder is created when a member's profile is provisioned or when a member connects.
 - Members can use it as a chat folder and in the file browser, where it is labelled **Team:** and the team name, next to their
   own Workspace and the team's extra folders.
@@ -2193,6 +2199,49 @@ Admin > System (the Sandbox column shows **AppContainer** for sandboxed workers)
 
 #### Local services for sandboxed users (relays)
 
+**Since 1.30.0 a model does not need a hand-built proxy: the model gateway does it.** Set
+`modelgw.enabled: true`; the gateway's loopback port is derived into `sandbox.relays` for every member who has a
+route, and a sandboxed member with a route gets a provider that points at it. The vendor credential stays in the
+gateway's own store (or, for a route derived from a team's Provider library item, in that item's source profile's
+`secrets.yaml`) - the member's profile gets only its own token - and a route **replaces** the key-bearing provider
+copies for that member, so a library item can no longer put a vendor key back into a profile. Admin > System shows
+the gateway's state, per-route health and per-member counters.
+
+**A provider added to a team is added to the gateway automatically (2026-12-15).** Every Provider library item of a
+team - and every provider given to one person (User dialog > "Providers for this user only", spec 038) - becomes a
+gateway route with the provider's own id. There is nothing to add to `modelgw.routes` and no `modelroute` grant to
+keep in step: add the provider to the team under Library items (Provider), as before, and its models are served to
+that team's members through the gateway; they get a provider file with the **same provider id** pointing at the
+gateway's route-scoped URL (`/r/<route>/v1`), with their own gateway token as the key. So `allowed_providers`,
+`default_provider`, `provider_groups` aliases and the pickers keep naming the same id. **The team policy still
+decides** (review 2026-12-15): the provider must be in the team's `allowed_providers` and each model in
+`allowed_models` (or given to that person with the provider) - the gateway refuses any other model on the route URL
+(`route_not_allowed`) and the member's provider file lists only the allowed models. The definition is read as the
+library item has it: `base_url`, `engine` (`openai`, or `anthropic` - a bare-host `base_url` gets `/v1/messages`),
+`models` with their `request_params` (so a provider's effort variants keep their `reasoning_effort`), `headers`,
+`timeout_seconds`. A provider the gateway cannot route (no models, a bad `base_url`, an engine it does not speak) is
+delivered the old way and named by `goose-web check` and on Admin > System. A `modelroute` item is now only for a
+hand-written `modelgw.routes` entry in `config.yaml` (served on the generic `/v1` URL). Derived routes are re-derived
+whenever a team or user item, membership or policy is saved (and at start).
+
+Two engine shapes are supported. `engine: openai` (the default) forwards to `<base_url>/chat/completions`.
+`engine: anthropic` translates for the member - OpenAI in, Anthropic `/v1/messages` out, the answer and the
+stream translated back - so a Claude model behind an Anthropic-compatible local proxy is reachable from the
+same member-facing URL with the same key custody. A route names its own `messages_path` when the proxy's
+base_url is the bare host (a proxy that serves `POST /v1/messages` there answers at that path).
+
+The gateway is not a proxy: only its routes and their models are served, only chat completions and the
+model list, nothing a member sends can change an upstream, and no prompt, header or body is ever logged or
+kept (counters are numbers). Its failures are distinct on purpose - `route_not_allowed`,
+`gateway_unauthorized`, `upstream_auth`, `upstream_rate_limited`, `upstream_error`, `upstream_timeout` - so a
+member sees whether the model is not offered to them, the provider is cooling down, or the gateway's key is
+wrong. `POST /api/admin/modelgw/probe` makes a real minimal call per route and records usable/unusable.
+Credentials of config.yaml routes: `PUT /api/admin/modelgw/credential`; revoke every member's token with
+`POST /api/admin/modelgw/rotate`. A derived route's credential is the provider's `api_key_env` read from the source
+profile's `secrets.yaml` (change it there; the gateway reads it at the next request).
+
+Everything below is for any *other* local service.
+
 A model proxy or another service that listens only on 127.0.0.1 of this machine is out of reach of sandboxed
 agents. List the ones they may use (both backends; with MXC the member's egress proxy forwards to them and nothing
 below the example applies). A relay forwards everything the service exposes on that port - every path and, for a
@@ -2797,6 +2846,23 @@ someone who can write the gateway account's files (`~/.ssh/config`, `~/.gitconfi
 pull`. `update.require_signed_tags: true` also requires `git verify-tag` on the tag ref to pass AND the signed tag
 object to carry exactly the release's name and point at exactly the commit that is installed. Any key in the gateway
 account's GnuPG keyring counts as a valid signer, so keep only the release signer's key there.
+**Since 1.30.0 the page updates both halves of the stack, and either can be forced.** It shows **Goose Web** and
+**Goose** (the `goose.exe` the gateway runs on) side by side, each with its own check and its own button. The
+Goose half runs this box's own installer - `goose_update.script` in config.yaml; nothing is guessed - pinned to
+the version the check found, and it refuses with the reason when `C:\Goose` is not writable by the gateway's
+account (the one-time ACL fix in the runbook) instead of replacing some files and not others.
+
+Besides the password, each confirmation carries a **force** switch: without it the update waits until nothing
+runs (the AppContainer and Goose Web halves up to `update.wait_hours`, 12 h by default); with it the restart or
+the binary swap happens now. The dialog names the chats that will be interrupted (read from the herd at that
+moment), the audit line records `force: true`, and the page says afterwards that the run was forced. Nothing
+else changes: permissions, the exact commit, and the repository checks above apply to a forced run exactly as
+to a waiting one.
+
+An install that is not a git clone (a maintainer deployment such as this box) is told so and keeps using its
+own path (`maintainer\deploy-detached.ps1`) for Goose Web - but the Goose half still works, because it does not
+depend on the clone.
+
 `update.enabled: false` hides the button's action.
 
 Database schema changes are applied automatically when the gateway (or a console command) opens the database; the
@@ -2805,6 +2871,14 @@ and indexes. The upgrade to 1.5.0 also converts team policies and memberships on
 database first. Keep the pre-upgrade database backup as your rollback path.
 
 ### 20.2 Updating Goose
+
+**From the browser (since 1.30.0).** Admin > Settings > Updates, the **Goose** half: **Check for updates**
+asks GitHub for the newest published release, and **Update to <version>** - after you enter your password
+again - runs `goose_update.script` with `-Version <version>` (and `-Force` if you chose it). The three
+refusals are honest and happen before anything runs: no installer configured, `C:\Goose` not writable (the
+ACL precondition), or the newest release is not newer than the installed one. `gooseupdate.finish` marks a run
+done when its log shows `FINISHED` and the binary reports the new version, and the outcome is audited once
+(`update.goose.done` / `update.goose.failed`).
 
 Update the goose CLI or Goose Desktop as usual. Workers use the new binary the next time they start: restart them in
 Admin > System, or restart the gateway (the goose version shown in Admin > System is read at gateway start).

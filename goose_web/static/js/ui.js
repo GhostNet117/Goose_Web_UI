@@ -189,24 +189,28 @@ export function confirmDialog({ title = 'Are you sure?', message = '', confirmTe
   });
 }
 
-export function promptDialog({ title, label, value = '', placeholder = '', confirmText = 'Save', multiline = false, hint = '', validate, type = 'text', autocomplete = 'off' } = {}) {
+export function promptDialog({ title, label, value = '', placeholder = '', confirmText = 'Save', multiline = false, hint = '', validate, type = 'text', autocomplete = 'off', extra = null, onExtra = null } = {}) {
   return new Promise((resolve) => {
     // type: 'password' for secrets (masked, D-5); autocomplete e.g. 'current-password'
+    // `extra` (spec 046 C3): a node between the hint and the field for a choice that changes what the confirmation
+    // does - an update's "force" switch, with the chats it would interrupt written next to it. `onExtra(open)` is
+    // called when the dialog closes, so a caller can refuse afterwards without the extra cost of a second dialog.
     const inp = multiline ? textarea({ value, placeholder, rows: 8 }) : input({ value, placeholder, type, autocomplete });
     const err = h('div', { class: 'field-error' });
-    let m;
+    let m, answer = null;
     const submit = () => {
       const v = inp.value;
       const e = validate ? validate(v) : null;
       if (e) { err.textContent = e; return; }
+      answer = v;
       m.close({ value: v });
     };
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); } });
     m = modal({
       title, size: 'sm',
-      body: h('div', null, field(label, inp, hint), err),
+      body: h('div', null, field(label, inp, hint), extra || null, err),
       footer: [btn('Cancel', () => m.close()), btn(confirmText, submit, { variant: 'primary' })],
-      onClose: (r) => resolve(r ? r.value : null),
+      onClose: (r) => { if (onExtra) { try { onExtra(!!answer); } catch { /* the caller's own problem */ } } resolve(r ? r.value : null); },
     });
   });
 }

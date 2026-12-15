@@ -368,6 +368,23 @@ DEFAULTS: dict[str, Any] = {
         "wait_hours": 12,                 # the upgrade waits this long for nothing to run in Goose Web, then gives up
         "require_signed_tags": False,     # true = the release tag must pass `git verify-tag` (signed tags only)
     },
+    # Spec 046: the model gateway - the one loopback endpoint a sandboxed member reaches its external models through.
+    # Off by default: an existing installation changes in no way. `routes` is the whole allow-list and names a
+    # credential id (never a value); see CONFIGURATION.md.
+    "modelgw": {
+        "enabled": False,
+        "port": 0,                        # 0 = OS-assigned; a fixed port is derived into sandbox.relays either way
+        "upstream_timeout_s": 900,        # how long one upstream call may take (10 to 3600)
+        "rate_per_minute": 240,           # per member, before 429 (10 to 100000)
+        "max_connections": 256,
+        "routes": [],
+    },
+    # Spec 046 C: updating the goose binary from Admin > Settings > Updates. `script` is this box's own installer;
+    # none is configured by default (the page then says so and starts nothing).
+    "goose_update": {
+        "script": "",
+        "repository": "block/goose",      # owner/name the newest release is read from
+    },
     # Running elsewhere (spec 020, elsewhere.py): administrators see, read-only, the native profile's sessions that
     # Goose Desktop, the goose CLI or a scheduled job are writing. The native sessions.db is only read (read-only
     # connection), only when it changed, and only while an administrator has Goose Web open.

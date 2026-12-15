@@ -1175,6 +1175,14 @@ def _admin_user_view(c: Ctx, u: dict) -> dict:
 async def _reprovision(c: Ctx, users: list[dict]) -> dict:
     out = {}
     _guard_changed(c)   # team / user / policy changes can switch someone's prompt guard on or off
+    # Spec 046 (2026-12-15): a team's (or a person's) Provider library items ARE model gateway routes, so a change here
+    # re-derives the gateway's routes before any profile is provisioned against them
+    gw = getattr(c, "modelgw", None)
+    if gw is not None and hasattr(gw, "invalidate"):
+        try:
+            await asyncio.to_thread(gw.invalidate)
+        except Exception:
+            log.exception("model gateway: routes could not be re-derived")
     for u in users:
         if c.profiles.is_native(u):
             await asyncio.to_thread(c.profiles.write_hints, u)   # managed native hints only (spec 011)
@@ -1436,7 +1444,11 @@ async def admin_user(request: Request):
             eff = acp_policy.effective_policy({**u, "policy_overrides": ov}, teams)
             writable = [*(eff.get("allowed_roots") or []), str(c.profiles.workspace(u))]
             if teams and u["role"] != "admin":
-                writable.append(str(c.profiles.team_folder(teams[0])))
+                # spec 047: a team folder stored as a network (UNC) path is not compared (realpath would touch
+                # the share, and it is not a folder anyone can write)
+                tf = str(c.profiles.team_folder(teams[0]))
+                if not security.is_unc_path(tf):
+                    writable.append(tf)
             why = acp_policy.read_only_nesting_problem(eff.get("read_roots") or [], writable, who="this person")
             if why:
                 raise HTTPError(400, "bad_folder", f"Not allowed as a folder: {why}")
@@ -1825,9 +1837,28 @@ async def admin_team_items(request: Request):
                    for r in rows])
     b = await body_json(request, 8 * 1024 * 1024)
     kind = b.get("kind")
-    if kind not in ("recipe", "skill", "extension", "provider", "hosttool"):
-        raise HTTPError(400, "bad_kind", "kind must be recipe, skill, extension, provider or hosttool")
-    if kind == "hosttool":
+    if kind not in ("recipe", "skill", "extension", "provider", "hosttool", "modelroute"):
+        raise HTTPError(400, "bad_kind", "kind must be recipe, skill, extension, provider, hosttool or "
+                                        "modelroute")
+    if kind == "modelroute":
+        # spec 046 A5: the route an administrator grants a team. It must be one the model gateway actually
+        # configures - a team cannot be given a route the gateway would refuse, and the payload holds the id only.
+        # Spec 046 (2026-12-15): a team's Provider library items are gateway routes on their own (no grant needed);
+        # a modelroute item is only for a hand-written modelgw.routes entry in config.yaml.
+        gw = getattr(c, "modelgw", None)
+        rid = str(b.get("route") or b.get("ref") or b.get("name") or "").strip()
+        manual = getattr(gw, "manual_routes", None)
+        if manual is None:
+            manual = getattr(gw, "routes", []) or []
+        known = {r.id: r for r in manual} if gw is not None else {}
+        if not rid or rid not in known:
+            raise HTTPError(400, "bad_ref",
+                            f"there is no model route '{rid[:80]}' in this gateway's configuration "
+                            "(modelgw.routes in config.yaml)" if known else
+                            "The model gateway is not enabled or has no route in modelgw.routes (config.yaml). A "
+                            "team's Provider library items are gateway routes automatically and need no grant.")
+        name, payload, source = rid, {"route": rid, "models": known[rid].models}, "manual"
+    elif kind == "hosttool":
         # spec 035: a host tool this gateway's configuration defines and can start; nothing is copied anywhere
         hname = str(b.get("name") or "")
         sd = c.host_tools.servers.get(hname) if c.host_tools is not None else None
@@ -2127,8 +2158,13 @@ _update_lock: asyncio.Lock | None = None
 
 
 def _update_view(c: Ctx) -> dict:
+    """Spec 046 C1: both halves of the stack in one answer. `describe` and `check` keep the 1.29 shape under `web`
+    for one release (an older page reads it), and `products` says what this build offers."""
+    from . import updates as up
     from . import selfupdate as su
-    return {"describe": su.describe(c.settings), "check": su.last_check(), "status": su.status(c.settings)}
+    view = up.describe(c.settings)
+    view.update({"check": {"web": su.last_check(), "goose": None}, "status": up.status(c.settings)})
+    return view
 
 
 async def admin_update(request: Request):
@@ -2138,22 +2174,33 @@ async def admin_update(request: Request):
 
 
 async def admin_update_check(request: Request):
-    """Ask the configured repository for its newest release (git ls-remote: nothing is written)."""
-    from . import selfupdate as su
+    """Ask both sources for their newest release: the configured git repository for Goose Web (git ls-remote, nothing
+    written) and the published goose release for the binary. Answers for a product this install cannot update are
+    still returned - the page shows why."""
+    from . import updates as up
     c = ctx(request)
     admin = c.require(request, admin=True).user
-    res = await asyncio.to_thread(su.check, c.settings, True)
+    res = await asyncio.to_thread(up.check, c.settings, True)
+    web, goose = res.get("web") or {}, res.get("goose") or {}
     c.audit(request, "update.check", admin, detail={
-        "supported": res.get("supported"), "available": res.get("available"),
-        "latest": (res.get("latest") or {}).get("version"), "error": str(res.get("error") or "")[:200]},
-        ok=bool(res.get("checked")) or not res.get("supported"))
+        "web": {"supported": web.get("supported"), "available": web.get("available"),
+                "latest": (web.get("latest") or {}).get("version"), "error": str(web.get("error") or "")[:200]},
+        "goose": {"available": goose.get("available"), "latest": (goose.get("latest") or {}).get("version"),
+                  "current": goose.get("current"), "error": str(goose.get("error") or "")[:200]}},
+        ok=bool(web.get("checked")) or not web.get("supported"))
     return ok({**await asyncio.to_thread(_update_view, c), "check": res})
 
 
 async def admin_update_start(request: Request):
-    """Start the upgrade to the newest release: the administrator's password again (or a current authenticator code
-    for an account without a password here), then scripts/upgrade.ps1 detached with the checked commit."""
+    """Start one product's update: the administrator's password again (or a current authenticator code for an
+    account without a password here), then that product's own path - scripts/upgrade.ps1 detached with the checked
+    commit for Goose Web, the box's goose installer pinned to the checked version for Goose.
+
+    Spec 046 C2/C3: `product` picks one ("web" when absent, so an older page keeps working) and `force` says the
+    administrator chose not to wait for idle. A forced start is audited as such and the confirmation on the page
+    names what it interrupts."""
     from . import selfupdate as su
+    from . import updates as up
     global _update_lock
     c = ctx(request)
     admin = c.require(request, admin=True).user
@@ -2173,15 +2220,109 @@ async def admin_update_start(request: Request):
             if admin["auth_source"] in ("local", "ldap"):
                 raise HTTPError(400, "wrong_password", "Password is not correct")
             raise HTTPError(400, "totp_invalid", "Enter a current code from your authenticator app")
+        product = str(b.get("product") or "web").strip().lower()
+        force = b.get("force") is True
         try:
-            st = await asyncio.to_thread(su.start, c.settings, tag=str(b.get("tag") or ""),
-                                         commit=str(b.get("commit") or ""), by=str(admin["username"]))
-        except su.UpdateError as e:
-            c.audit(request, "update.start", admin, ok=False, detail={"reason": str(e)[:300]})
+            st = await asyncio.to_thread(
+                up.start, c.settings, product=product, by=str(admin["username"]), force=force,
+                tag=str(b.get("tag") or ""), commit=str(b.get("commit") or ""), version=str(b.get("version") or ""))
+        except (su.UpdateError, up.UpdatesError, Exception) as e:
+            from .gooseupdate import GooseUpdateError
+            if not isinstance(e, (su.UpdateError, up.UpdatesError, GooseUpdateError)):
+                raise
+            c.audit(request, "update.start", admin, ok=False,
+                    detail={"product": product, "force": force, "reason": str(e)[:300]})
             raise HTTPError(409, "update_refused", str(e))
-    c.audit(request, "update.start", admin, target=st["tag"],
-            detail={"from": st["from"], "to": st["to"], "commit": st["commit"]})
+    target = st.get("tag") or st.get("to") or ""
+    c.audit(request, "update.start", admin, target=str(target),
+            detail={"product": product, "force": force, "from": st.get("from"), "to": st.get("to"),
+                    "commit": st.get("commit", "")})
     return ok(await asyncio.to_thread(_update_view, c))
+
+
+# ====================================================================== admin: model gateway (spec 046 A7)
+def _modelgw_view(c: Ctx) -> dict:
+    """What the administrator sees of the model gateway: its state, one row per route (with the last readiness
+    verdict), the counters and the derived relay. No prompt, header or body is ever part of it."""
+    gw = getattr(c, "modelgw", None)
+    if gw is None:
+        return {"enabled": False, "state": "off", "reason": "the gateway does not run in this process"}
+    d = gw.describe()
+    names = {u["id"]: u["username"] for u in c.db.users()}
+    d["counters"]["members"] = {str(names.get(int(k), k)): v for k, v in (d["counters"].get("members") or {}).items()}
+    # Spec 046 (2026-12-15): routes derived from a team's Provider library items name the team (the page shows it)
+    teams = {t["id"]: t["name"] for t in c.db.query("SELECT id, name FROM teams")}
+    for r in d.get("routes") or []:
+        if r.get("team") is not None:
+            r["teamName"] = teams.get(int(r["team"]), str(r["team"]))
+    return d
+
+
+async def admin_modelgw(request: Request):
+    c = ctx(request)
+    c.require(request, admin=True)
+    return ok(_modelgw_view(c))
+
+
+async def admin_modelgw_probe(request: Request):
+    """A real minimal call per route (A6): proves the credential and the upstream, records usable/unusable."""
+    c = ctx(request)
+    admin = c.require(request, admin=True).user
+    gw = getattr(c, "modelgw", None)
+    if gw is None or not getattr(gw, "enabled", False):
+        raise HTTPError(409, "modelgw_off", "The model gateway is not enabled (modelgw.enabled in config.yaml).")
+    b = await body_json(request, 8 * 1024)
+    only = b.get("routes") if isinstance(b.get("routes"), list) else None
+    res = await gw.probe_routes([str(x) for x in only] if only else None)
+    c.audit(request, "modelgw.probe", admin, detail={"routes": [{"route": r["route"], "ok": r["ok"],
+                                                                 "status": r["status"]} for r in res]},
+            ok=all(r["ok"] for r in res) if res else False)
+    return ok({**_modelgw_view(c), "probe": res})
+
+
+async def admin_modelgw_rotate(request: Request):
+    """Revoke every member's gateway token. The next provisioning writes the new ones, so a token that leaked (a
+    copied secrets.yaml) stops working at each member's next start. Counters and routes are untouched."""
+    from . import modelgw
+    c = ctx(request)
+    admin = c.require(request, admin=True).user
+    gw = getattr(c, "modelgw", None)
+    if gw is None:
+        raise HTTPError(409, "modelgw_off", "The model gateway does not run in this process.")
+    b = await body_json(request, 4 * 1024)
+    if b.get("confirm") is not True:
+        raise HTTPError(400, "confirm", "Send {\"confirm\": true}: every member's model gateway token stops working.")
+    await asyncio.to_thread(modelgw.rotate_key, c.db)
+    gw.invalidate()
+    c.audit(request, "modelgw.token_rotated", admin)
+    return ok(_modelgw_view(c))
+
+
+async def admin_modelgw_credential(request: Request):
+    """Set or clear one route's credential. The value is written to the settings store and never returned; the page
+    shows only whether one is configured."""
+    c = ctx(request)
+    admin = c.require(request, admin=True).user
+    b = await body_json(request, 16 * 1024)
+    gw = getattr(c, "modelgw", None)
+    if gw is None:
+        raise HTTPError(409, "modelgw_off", "The model gateway does not run in this process.")
+    rid = str(b.get("credential") or "").strip()
+    if not rid or not all(ch.isalnum() or ch in "._-" for ch in rid):
+        raise HTTPError(400, "bad_credential", "The credential id must be letters, digits, dot, dash or underscore.")
+    stored = c.db.get_setting("modelgw_credentials")
+    creds = dict(stored) if isinstance(stored, dict) else {}
+    value = b.get("value")
+    if value is None or value == "":
+        creds.pop(rid, None)
+        action = "modelgw.credential_removed"
+    else:
+        creds[rid] = str(value)
+        action = "modelgw.credential_set"
+    c.db.set_setting("modelgw_credentials", creds)
+    gw.invalidate()
+    c.audit(request, action, admin, target=rid)     # the id only, never the value
+    return ok(_modelgw_view(c))
 
 
 # ====================================================================== admin: prompt guard (spec 018)
@@ -2710,7 +2851,11 @@ routes = [
     Route("/api/admin/host-tools", admin_host_tools),
     Route("/api/admin/hints", admin_hints, methods=["GET", "POST"]),
     Route("/api/admin/hints/{hid:int}", admin_hint, methods=["GET", "PUT", "DELETE"]),
-    Route("/api/admin/goose-security", admin_goose_security, methods=["GET", "PUT"]),
+    Route("/api/admin/modelgw", admin_modelgw, methods=["GET"]),
+Route("/api/admin/modelgw/probe", admin_modelgw_probe, methods=["POST"]),
+Route("/api/admin/modelgw/credential", admin_modelgw_credential, methods=["PUT"]),
+Route("/api/admin/modelgw/rotate", admin_modelgw_rotate, methods=["POST"]),
+Route("/api/admin/goose-security", admin_goose_security, methods=["GET", "PUT"]),
     Route("/api/admin/goose-security/check", admin_goose_security_check, methods=["POST"]),
     Route("/api/admin/goose-security/rotate", admin_goose_security_rotate, methods=["POST"]),
     Route("/api/admin/update", admin_update, methods=["GET"]),

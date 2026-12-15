@@ -1084,6 +1084,29 @@ def _selftest_line(settings) -> str:
     return f"[{'OK' if ok and not res.get('limits') else '!!'}] sandbox self-test (by the gateway, {when}): {text}"
 
 
+def _derived_routes_for_check(settings, taken: set[str]):
+    """Model rules derived from the Provider library items teams (and people) hold, for `goose-web check`: the
+    database is opened read-only (like _team_lines); [] when there is no database. Information only."""
+    import sqlite3
+    from .modelgw import derive_routes
+    dbf = Path(settings.system_dir) / "goose-web.db"
+    if not dbf.is_file():
+        return [], []
+    try:
+        con = sqlite3.connect(dbf.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            con.row_factory = sqlite3.Row
+            items = [dict(r) for r in con.execute(
+                "SELECT team_id, name, payload FROM team_items WHERE kind='provider' ORDER BY team_id, name")]
+            own = [dict(r) for r in con.execute(
+                "SELECT user_id, name, payload FROM user_items WHERE kind='provider' ORDER BY user_id, name")]
+        finally:
+            con.close()
+        return derive_routes(items, own, taken)
+    except sqlite3.Error as e:
+        return [], [f"team provider items could not be read ({e})"]
+
+
 def _team_lines(settings) -> list[str]:
     """`check` lines for teams that have members who cannot chat as the team is set up: no provider, model or mode
     allowed; a default provider the team was not given (library item); a default provider without a default model.
@@ -1113,6 +1136,9 @@ def _team_lines(settings) -> list[str]:
             exts = {r[0] for r in con.execute("SELECT name FROM team_items WHERE team_id=? AND kind='extension'", (t["id"],))}
             errs += [w["text"] for w in _pol.team_warnings(pol, hints=1, members=n, extension_items=exts)
                      if w["text"].startswith("Members do not get the extension")]
+            # spec 047: a team folder or extra folder stored as a network (UNC) path (left out for the members)
+            errs += [w["text"] for w in _pol.team_warnings(pol, hints=1, members=n)
+                     if w.get("code") == "network_folder"]
             for e in errs:
                 out.append(f"[!!] team {t['name']} ({n} member(s)): {e}")
             if not errs:
@@ -1325,6 +1351,30 @@ def cmd_check(args, settings) -> int:
         else:
             line("sandbox", "on: isolated non-admin workers run in their own AppContainer (sandbox.backend: "
                  "appcontainer)")
+    # Spec 046 A7: the model gateway a sandboxed member reaches its models through - or why it is not serving.
+    try:
+        from .modelgw import load_routes
+        mgw_on = bool(settings.get("modelgw", "enabled", False))
+        mgw_routes, mgw_problems = load_routes(settings)
+        for p in mgw_problems:
+            print(f"[--] model gateway: {p}")
+        # Spec 046 (2026-12-15): a team's Provider library items are gateway routes automatically - read them from the
+        # database (read-only) so `check` names every route the running gateway would serve.
+        derived, dproblems = _derived_routes_for_check(settings, {r.id for r in mgw_routes})
+        for p in dproblems:
+            print(f"[--] model gateway: {p}")
+        all_routes = list(mgw_routes) + derived
+        if not mgw_on:
+            print("[--] model gateway: off (modelgw.enabled): sandboxed members reach only providers they can route "
+                  "themselves")
+        elif not all_routes:
+            line("model gateway", "enabled but no valid route is configured; nothing is served", False)
+        else:
+            line("model gateway", f"{len(all_routes)} route(s): " + ", ".join(r.id for r in all_routes)
+                 + f" (loopback, relayed to sandboxed members; {settings.get('modelgw', 'port', 0) or 'OS-assigned'}"
+                 + "; team Provider library items are routes automatically)", True)
+    except Exception as e:
+        print(f"[--] model gateway: could not be checked ({e.__class__.__name__})")
     try:
         print(_home_library_line(settings))
     except Exception as e:

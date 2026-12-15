@@ -128,6 +128,59 @@ host_tasks:
 | `sandbox.relays` | `[]` | Local services (`host:port` on this machine, for example a model proxy on `127.0.0.1:4000`) sandboxed workers may reach; a relay forwards everything the service exposes on that port (every path, every virtual host). MXC: through the member's egress proxy, at their real address. AppContainer: through a per-user forwarder and a named pipe, with provider URLs rewritten to the forwarder. Everything else on loopback stays closed. A relay to the gateway's own port is ignored. An entry that is not `host:port` (an IPv4 address or a name, port 1 to 65535; no IPv6) is left out and named by `goose-web check`, `sandbox status` and the gateway log; the other relays and members' agents are not affected. AppContainer: two services on the same port each get a forward address of their own. |
 | `sandbox.mxc_dir` | `""` | Where `goose-web sandbox install-mxc` puts the pinned `wxc-exec.exe` (`<dir>\1.0.1\`). Default `<install folder>\vendor\mxc`. Must not be (in or above) the system folder or the profiles root. |
 | `sandbox.proxy_max_connections`, `sandbox.proxy_idle_seconds` | `64`, `900` | MXC egress proxy limits per member: open connections (more get HTTP 503) and seconds without traffic before a connection is closed. The first also limits each AppContainer relay (connections at once per member and service; more are closed at once). |
+| `modelgw.enabled` | `false` | Since 1.30.0: the **model gateway** - one loopback endpoint that a sandboxed member reaches its external models through. Off = nothing changes: a sandboxed member uses only providers it can reach itself (a relayed local service). On = the gateway serves `modelgw.routes` **and every Provider library item of a team (or given to one person) as a route automatically** (see "Team providers are gateway routes automatically" below), is derived into `sandbox.relays` for a member who has a route, and every sandboxed member with a route gets a provider pointing at it (its key is the member's own token; no vendor credential enters the profile). Admin > System shows its state, per-route health and counters. |
+| `modelgw.port` | `0` (OS-assigned) | The loopback port the gateway binds. Never reachable from the network; members reach it through the relay. |
+| `modelgw.upstream_timeout_s` | `900` | How long one upstream call may take (10 to 3600). A member's turn fails with `upstream_timeout` after this. |
+| `modelgw.rate_per_minute` | `240` | Per-member limit: requests a minute before `rate_limited` (10 to 100000). One member cannot starve the others. |
+| `modelgw.routes` | `[]` | Hand-written upstreams (in addition to the routes derived from team Provider items, which need no entry here). Each entry: `id` (letters, digits, dot, dash, underscore), `base_url` (https, or http only to loopback), `credential` (an id in the settings store - **never a key**), `models` (the model ids this route serves), optional `timeout_s`, optional `map_model` (member-facing name -> upstream name), optional `engine` (`openai`, the default, or `anthropic`), optional `messages_path` (an anthropic route's messages path, default `/messages`; a local proxy may answer `/v1/messages` on a bare-host base_url). A route here is reached by a team only when granted with a `modelroute` item (and via the generic `/v1` URL). A malformed route is left out and named by `goose-web check` and the gateway log; the rest still serve. Nothing a member sends can change an upstream. |
+
+**An anthropic-engine route.** The member's Goose always speaks OpenAI to the gateway. For `engine: anthropic` the
+request is translated to Anthropic `/v1/messages` (`system` messages become the top-level `system`), the answer back
+to an OpenAI completion, and a streamed answer event by event - so Claude through a local Anthropic-compatible proxy
+(for example a local proxy on `127.0.0.1:8000`) is reachable from the same member-facing URL, with the same key custody.
+
+**Team providers are gateway routes automatically (1.30.0, 2026-12-15).** Every Provider library item of a team
+(`team_items` kind `provider`) - and every provider given to one person (`user_items`, spec 038) - becomes a route on
+its own, with the provider's own id: no `modelgw.routes` entry and no grant to keep in step. The route takes the
+definition's `base_url`, `engine` (`openai`, or `anthropic` translated; any other engine is left alone and delivered
+the old way), `api_key_env` (the credential is read from the source profile's `secrets.yaml`, `secretsFrom`, at
+request time - never from a member's profile), `models` (with each model's `request_params`, applied to the upstream
+request by Goose's rule: a declared value replaces Goose's, except `messages`, `model`, `stream`, `stream_options`
+which are never overridden), `headers`, `timeout_seconds` and `requires_auth`. A provider given to one person with
+`models` offers only those models. An `anthropic` provider whose `base_url` is the bare host gets
+`/v1/messages`; one ending in `/v1` gets `/v1/messages` under it; `base_path` is honoured. A provider the gateway
+cannot route (no models, a bad `base_url`, an id that is not a usable route id) is named by `goose-web check` and on
+Admin > System, and is delivered the old way.
+
+- A member of the team reaches the route at the gateway's **route-scoped URL** `http://127.0.0.1:<port>/r/<route>/v1`
+  (relayed like the rest of the gateway) and gets a provider file with **the same provider id** Goose already knows,
+  pointing there, with the member's own gateway token (`GOOSE_WEB_MODEL_TOKEN`) as its key. The team policy keeps
+  working unchanged: `allowed_providers`, `default_provider`, `provider_groups` aliases and the pickers all name the
+  same id. Two providers that list the same model names (effort variants) stay separate: each has its own URL.
+- **The team policy still decides what the member may use** (review 2026-12-15, CWE-863): the provider must be in
+  the team's `allowed_providers`, and each model must pass the team's `allowed_models` (or be one given to this
+  person with that provider, `granted_models`). The gateway refuses any other model on the route-scoped URL with
+  `route_not_allowed`, and the member's provider file lists only the allowed models. Adding a provider to a team's
+  library is not permission to use every model of it. (A hand-written `modelgw.routes` entry granted by a
+  `modelroute` item stays grant-only: that grant is the administrator's explicit act for that route.)
+- The library copy (which carries the vendor key) is **not** delivered to that member while the gateway serves the
+  provider: the gateway holds the key. A provider the gateway does not route, or a provider without a key (a local
+  model server), is still delivered as before.
+- A route id that collides with another (a second team's provider of the same name, or a config.yaml route) gets a
+  suffix (`_t<team id>` / `_u<user id>`); the config.yaml route is never shadowed.
+- The generic `/v1` endpoint serves only config.yaml routes granted by a `modelroute` item (and an administrator); a
+  derived route's models are not served there.
+
+**Granting a config.yaml route to a team.** `POST /api/admin/teams/{id}/items` with
+`{"kind": "modelroute", "route": "<id>"}` (Admin > Teams > Library items). The route id must exist in
+`modelgw.routes`. Once a member has a granted route, a library item of kind `provider` that declares an
+`api_key_env` is **not** delivered to that member: the gateway holds the key. A provider without a key (a local model
+server) is still delivered. (A team's Provider library items no longer need this: they are routes on their own.)
+
+**Credentials.** `PUT /api/admin/modelgw/credential` `{"credential": "<id>", "value": "<secret>"}` writes one into
+Goose Web's settings store (`modelgw_credentials`); the value is never returned by any endpoint. `POST
+/api/admin/modelgw/rotate` revokes every member's gateway token (their next provisioning writes the new ones).
+
 | `sandbox.python_socketpair` | `true` | Since 1.26.2 (MXC): Python programs in a member's sandbox get `socket.socketpair()` - the wake-up channel of every asyncio, anyio or trio event loop, otherwise a loopback connection the sandbox may not make - through the member's egress proxy. Goose Web writes a `sitecustomize.py` into `<profile>\.goose-web\python`, puts that folder first on the member's `PYTHONPATH` and sets `GOOSE_WEB_SOCKETPAIR=proxy`. `false` = off: then every asyncio program, any Python MCP server among them, hangs in a member's MXC sandbox (ADMINISTRATION 11.6). Members without an egress proxy (network `none`, no relays) cannot use it. |
 | `sandbox.extension_start_seconds` | `120` | Since 1.26.1: a team's stdio extensions start through Goose Web's start-up guard (`stdio_guard.py`, written into each member's profile and run on the members' Python from `sandbox.read_dirs`), which answers Goose's `server/discover` itself so a slow server never meets Goose 1.57's 10-second start-up race, and gives the server this many seconds to answer `initialize` before it ends it and reports the extension as failed. `0` = no guard (entries start directly). A value that is not a whole number from 0 to 3600 is reported by `check` and 120 is used. Without a members' Python there is no guard either (ADMINISTRATION 11.6). |
 | `sandbox.read_dirs` | `[]` | Extra folders sandboxed workers may read and run (Python, node, uv, git installs outside `C:\Program Files`). The goose CLI folder is always included. An entry naming the system folder, the profiles root, a member's profile or the native profile (in any spelling), or a network/device path, is left out and reported by `goose-web sandbox status` / `check`. Since 1.26.0 the goose CLI folder and these folders come first on a sandboxed member's `PATH`, and uv there never downloads a Python (`UV_PYTHON_DOWNLOADS=never`, `UV_LINK_MODE=copy`; `goose.extra_env` can override both): give members a Python here and uvx-based extensions and skills work (ADMINISTRATION 11.6). `check` lists the Python and Node it finds here, with versions. |
@@ -417,12 +470,12 @@ UI) allows everything. Keys of a team's `policy` (`goose_web/policy.py`):
 | `allowed_modes` | list | `[]` = none | Goose modes (`session/set_mode`, `mode` option, `GOOSE_MODE`); `["*"]` = any |
 | `allowed_providers` | list | `[]` = none | providers (`provider` option, `GOOSE_PROVIDER`, `defaults/save`); `["*"]` = any |
 | `allowed_models` | list | `[]` = none | models (`model` option, `GOOSE_MODEL`, `defaults/save`); `["*"]` = any |
-| `allowed_roots` | list | `[]` | extra folders besides the user's workspace and the team folder that members may read AND write; absolute paths only, no `"*"` (`400 bad_folder`) |
-| `read_roots` | list | `[]` | extra folders members may only read (1.25.0): list, open, download, chat there, let the agent read; same rules as `allowed_roots`. Read-only wins: a folder in both lists, or a writable folder that contains a read-only one, is only read. A read-only folder inside a folder the same team can write is refused (`400 bad_folder`) |
+| `allowed_roots` | list | `[]` | extra folders besides the user's workspace and the team folder that members may read AND write; absolute paths only, no `"*"`, no network (UNC) or device path (`400 bad_folder`) |
+| `read_roots` | list | `[]` | extra folders members may only read (1.25.0): list, open, download, chat there, let the agent read; same rules as `allowed_roots`. Read-only wins: a folder in both lists, or a writable folder that contains a read-only one, is only read. A read-only folder inside a folder the same team can write is refused (`400 bad_folder`). A network (UNC) path is left out if a stored policy carries one (1.30.0) |
 | `provider_groups` | object | not set | provider aliases the members' chat pickers show (1.25.0): `{groups: [{id, name, members: [{provider, prefix}]}], modelNames: {model id: name}}`, cleaned like a person's own groups (50 groups, 100 providers each, a provider in one group only). A display rule: the allowed lists are still checked on the real provider and model |
 | `max_concurrent_runs` | int | 3 | running agents per profile (0 = no limit; not set = 3) |
 | `default_provider`, `default_model` | string | not set | the team default model, written into members' profiles (new members, and members still on the previous default) |
-| `share_folder` | string | not set = `<profiles_root>/_teams/<team id>` | the team's shared folder; must be an absolute path (`400 bad_folder`) |
+| `share_folder` | string | not set = `<profiles_root>/_teams/<team id>` | the team's shared folder; must be an absolute local path (`400 bad_folder`); a network (UNC) or device path is refused (1.30.0) and one already stored is left out of the members' folders |
 
 How the effective policy is built (`effective_policy`):
 

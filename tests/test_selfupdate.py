@@ -389,16 +389,30 @@ def test_api_requires_an_administrator_and_the_password(env, monkeypatch):
     body = {"tag": "v9.9.9", "commit": "a" * 40}
     with client_for(c) as tc:
         h = sign_in(tc, c, admin)
+        # spec 046 C1: both products in one answer, the 1.29 shape still under `web`
         v = tc.get("/api/admin/update", headers=h).json()
-        assert "describe" in v and v["status"]["state"] in ("idle", "starting", "running", "done", "failed", "unknown")
+        assert v["products"] == ["web", "goose"]
+        assert "supported" in v["web"] and "repository" in v["web"] and "current" in v["goose"]
+        assert v["status"]["web"]["state"] in ("idle", "starting", "running", "done", "failed", "unknown")
+        assert v["status"]["goose"]["state"] in ("idle", "starting", "running", "done", "failed")
         r = tc.post("/api/admin/update/start", json={**body, "password": "wrong"}, headers=h)
         assert r.status_code == 400 and started == []
         r = tc.post("/api/admin/update/start", json={**body, "password": PW}, headers=h)
-        assert r.status_code == 200 and started == [{"tag": "v9.9.9", "commit": "a" * 40, "by": "root"}]
+        assert r.status_code == 200
+        # spec 046 C2: the product and the force flag reach the updater, and the audit records both
+        assert started[-1]["tag"] == "v9.9.9" and started[-1]["commit"] == "a" * 40
+        assert started[-1]["by"] == "root" and started[-1]["force"] is False
+        r = tc.post("/api/admin/update/start", json={**body, "password": PW, "force": True}, headers=h)
+        assert r.status_code == 200 and started[-1]["force"] is True
+        detail = db.one("SELECT detail FROM audit WHERE action='update.start' AND ok=1 ORDER BY id DESC LIMIT 1")
+        d = detail["detail"]
+        d = json.loads(d) if isinstance(d, str) else d
+        assert d["force"] is True and d["product"] == "web"
+        n = len(started)
         for _ in range(su.MAX_FAILED_REAUTH):
             tc.post("/api/admin/update/start", json={**body, "password": "wrong"}, headers=h)
         r = tc.post("/api/admin/update/start", json={**body, "password": PW}, headers=h)
-        assert r.status_code == 429 and len(started) == 1           # even the right one, for a while
+        assert r.status_code == 429 and len(started) == n           # even the right one, for a while
     acts = [(r["action"], r["ok"]) for r in db.query("SELECT action, ok FROM audit WHERE action='update.start'")]
     assert ("update.start", 1) in acts and acts.count(("update.start", 0)) >= su.MAX_FAILED_REAUTH
     m = user(db, "bob")

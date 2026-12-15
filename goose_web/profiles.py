@@ -40,7 +40,7 @@ from .db import Database
 from .effort import DEFAULT_EFFORT
 from .policy import (REMOVED_MODES, ANY, GUARDED_EXTENSIONS, allows, effective_policy, ext_key, extension_needs,
                      extension_requires, guard_on, is_command_extension, missing, model_allowed)
-from .security import safe_name
+from .security import is_unc_path, safe_name
 
 MANAGED_MARK = ".goose-web-managed"
 HINTS_HEADER = ("# Managed by Goose Web. Edit your personal hints in the web UI (Settings > Goose hints);\n"
@@ -317,6 +317,13 @@ def _small_tree(obj: Any, nodes: int = 20000, depth: int = 24, chars: int = 1024
     return True
 
 
+def _provider_needs_a_key(pj: dict) -> bool:
+    """True when a provider file expects a vendor credential of its own (`api_key_env`) - the thing the model gateway
+    exists to keep out of a member's profile (spec 046 A2). A provider with no key (a local model server) carries no
+    secret and is still delivered."""
+    return bool(str(pj.get("api_key_env") or "").strip())
+
+
 def _names(v: Any) -> list[str]:
     """The names in a list a file or a stored item supplies (an extension's env_keys, a provider's secret keys):
     only non-empty text. Anything else - not a list, a number, a nested list - is no name; it must not be able to
@@ -456,6 +463,10 @@ class Profiles:
 
     def ensure_team_folder(self, team: dict) -> Path | None:
         p = self.team_folder(team)
+        # Spec 047: a network (UNC) path is never created (Path.mkdir on \\server\share opens an SMB connection,
+        # A-12) - a team folder is refused as a network path at save time and left out for a stored team.
+        if is_unc_path(str(p)):
+            return None
         try:
             p.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -809,13 +820,98 @@ class Profiles:
         out = [os.path.join(str(self.root), "_teams")]
         for t in self.db.query("SELECT policy FROM teams"):
             pol_ = t.get("policy") if isinstance(t.get("policy"), dict) else json.loads(t.get("policy") or "{}")
-            out += [str(r) for r in (pol_.get("allowed_roots") or []) if r]
-            if pol_.get("share_folder"):
+            # Spec 047: a network (UNC) path is not a folder members can write (the file API and the sandbox
+            # refuse it), and resolving one would touch the share - left out.
+            out += [str(r) for r in (pol_.get("allowed_roots") or []) if r and not is_unc_path(str(r))]
+            if pol_.get("share_folder") and not is_unc_path(str(pol_["share_folder"])):
                 out.append(str(pol_["share_folder"]))
         for u in self.db.users():
             if u.get("role") != "admin" and not self.is_native(u):
                 out.append(str(self.root_for(u)))
-        return [os.path.normcase(os.path.realpath(p)) for p in out if p]
+        return [os.path.normcase(os.path.realpath(p)) for p in out if p and not is_unc_path(p)]
+
+    def _model_gateway_provider(self, user: dict) -> tuple[str, dict] | None:
+        """Spec 046: (provider id, provider JSON) for the config.yaml routes granted to a sandboxed member's team
+        (the `goose-web-models` provider), or None when the gateway is off, the member is not sandboxed, or no such
+        route is granted to them. The key is the member's gateway token; the base URL is loopback and gets rewritten
+        to that member's forwarder by the caller (relays). No vendor credential ever reaches the profile (A2)."""
+        gw = getattr(self, "model_gateway", None)
+        if gw is None or not getattr(gw, "listening", False) or not getattr(gw, "routes", None):
+            return None
+        from .config import sandbox_on
+        if user.get("role") == "admin" or not sandbox_on(self.s):
+            # Administrators are not sandboxed and reach a model directly; an installation without the sandbox is
+            # unaffected by this spec.
+            return None
+        allow = getattr(gw, "manual_allowed_models", None) or getattr(gw, "allowed_models", None)
+        models = sorted(allow(user)) if callable(allow) else []
+        if not models:
+            return None
+        pid = "goose-web-models"
+        # M3 (review 2026-12-14): the member's token is NOT written into this file. A provider file is a library
+        # item - an administrator can share or export it, and a token in it would be replayable as this member.
+        # Goose reads the key from `api_key_env`; Profiles._apply_security writes the value into secrets.yaml,
+        # which is never exported.
+        return pid, {
+            "name": pid,
+            "engine": "openai",
+            "display_name": "Goose Web models",
+            "base_url": "http://127.0.0.1:%d/v1" % gw.bound_port,
+            "models": [{"name": m, "context_limit": 0, "reasoning": False} for m in models],
+            "supports_streaming": True,
+            "requires_auth": True,
+            "api_key_env": "GOOSE_WEB_MODEL_TOKEN",
+        }
+
+    def _model_gateway_providers(self, user: dict) -> list[tuple[str, dict]]:
+        """Every provider file a sandboxed member gets for the model gateway (spec 046, 2026-12-15: a provider added
+        to a team is added to the gateway automatically):
+          - one per derived route (a team's Provider library item, or a provider given to this person alone) - the
+            SAME provider id Goose already knows, pointing at the gateway's route-scoped URL /r/<route>/v1, its
+            models and their request_params as the library item defines them;
+          - goose-web-models for config.yaml routes granted by a modelroute item, when any.
+        None for an administrator or when the sandbox is off (they reach a model directly), and none when the
+        gateway is not listening."""
+        gw = getattr(self, "model_gateway", None)
+        if gw is None or not getattr(gw, "listening", False) or not getattr(gw, "routes", None):
+            return []
+        from .config import sandbox_on
+        if user.get("role") == "admin" or not sandbox_on(self.s):
+            return []
+        out: list[tuple[str, dict]] = []
+        derive = getattr(gw, "gateway_providers", None)
+        if callable(derive):
+            out += [(pid, pj) for pid, pj in derive(user) if isinstance(pj, dict)]
+        manual = self._model_gateway_provider(user)
+        if manual is not None:
+            out.append(manual)
+        seen: set[str] = set()
+        uniq = []
+        for pid, pj in out:
+            if pid not in seen:
+                seen.add(pid)
+                uniq.append((pid, pj))
+        return uniq
+
+    def secret_value(self, username: str, name: str) -> str | None:
+        """One secret of a profile's secrets.yaml by the environment variable name - the model gateway reads a
+        derived route's credential (the provider's `api_key_env`) here at request time, from the SOURCE profile
+        the library item came from (`secretsFrom`), so the vendor key stays in that profile and in no member's.
+        A member's file is read only when it is a regular file that is not a link (L-1). None when absent."""
+        if not username or not name:
+            return None
+        u = self.db.user_by_name(username)
+        if not u:
+            return None
+        p = self.config_dir(u) / "secrets.yaml"
+        if not self._profile_file_ok(u, p):
+            return None
+        try:
+            data = _read_yaml(p)
+        except Exception:
+            return None
+        value = data.get(name) if isinstance(data, dict) else None
+        return value.strip() if isinstance(value, str) and value.strip() else None
 
     def relay_mapping(self, user: dict) -> dict[str, str]:
         """Spec 014 relays the user's sandboxed worker runs now (target -> forwarder address), from the record
@@ -896,9 +992,11 @@ class Profiles:
         return goosesec.profile_plan(cfg, native=self.is_native(user), token=token, endpoint=endpoint)
 
     def _apply_security(self, user: dict, cfg: dict, secrets: dict, cfg_dir: Path, root: Path, old: dict,
-                        new_manifest: dict, changes: list[str], relays: dict[str, str]) -> None:
+                        new_manifest: dict, changes: list[str], relays: dict[str, str],
+                        gw_provider: bool = False) -> None:
         """Spec 026: Goose's prompt injection detection keys, the classifier token (the profile's secret store) and
-        config/adversary.md, written from the administrators' settings and removed again when they are off."""
+        config/adversary.md, written from the administrators' settings and removed again when they are off.
+        Spec 046: also the model gateway's token (`gw_provider`: this member has a gateway provider)."""
         from . import goosesec
         plan = self.security_plan(user, relays)
         for k, v in plan["config"].items():
@@ -917,6 +1015,17 @@ class Profiles:
         elif goosesec.CLS_TOKEN in secrets:
             secrets.pop(goosesec.CLS_TOKEN)
             changes.append("goose security: classifier token removed")
+        # Spec 046: the model gateway's token for this member (the vendor credentials stay in the gateway). Removed
+        # when the member no longer has a gateway provider, so a stopped gateway leaves no usable credential behind.
+        gw = getattr(self, "model_gateway", None)
+        gw_tok = gw.member_token(user["id"]) if (gw is not None and gw_provider) else None
+        if gw_tok:
+            if secrets.get("GOOSE_WEB_MODEL_TOKEN") != gw_tok:
+                secrets["GOOSE_WEB_MODEL_TOKEN"] = gw_tok
+                changes.append("model gateway: token")
+        elif "GOOSE_WEB_MODEL_TOKEN" in secrets:
+            secrets.pop("GOOSE_WEB_MODEL_TOKEN")
+            changes.append("model gateway: token removed")
         # a member's agent must not carry Goose's other security switches in its own config.yaml either (the
         # undocumented command classifier, anything new): only what the plan sets stays
         for k in [k for k in cfg if isinstance(k, str) and k.upper().startswith(goosesec.MANAGED_KEY_PREFIX)
@@ -1051,6 +1160,28 @@ class Profiles:
                                              else {})
 
         guard: tuple | None = None      # the stdio start-up guard, looked up at the first stdio item
+        # Spec 046 (A1/A5, 2026-12-15): a sandboxed member's external models come through the model gateway.
+        # One provider file per Provider library item the member's team holds (or the member holds alone): the SAME
+        # provider id Goose already knows, its base_url the gateway's route-scoped URL (rewritten by the caller to
+        # the member's forwarder), its models and their request_params as the library item defines them, and its key
+        # the member's own gateway token (never a vendor credential: A2). goose-web-models is the provider for
+        # config.yaml routes granted by a modelroute item, when any. Written before the team items, so the gateway's
+        # provider file is the one a key-bearing team item of the same id cannot overwrite (it is not delivered).
+        gw_providers = self._model_gateway_providers(user)
+        gw_provider: bool = False
+        for pid, pj in gw_providers:
+            target = cfg_dir / "custom_providers" / f"{safe_name(pid, 128)}.json"
+            if _inside_profile(target, root) and not _is_reparse(target):
+                text = rl.rewrite_text(json.dumps(pj, indent=2), relays)
+                if not target.exists() or target.read_text(encoding="utf-8") != text:
+                    _atomic_write(target, text)
+                    changes.append(f"provider {pid} (model gateway)")
+                new_manifest["providers"].append(pid)
+                gw_provider = True
+        gw_pids = {pid for pid, _ in gw_providers}
+        # the generic goose-web-models provider (config.yaml routes granted by a modelroute item): with it, a
+        # key-bearing team provider is still suppressed as spec 046 A2 said (the gateway holds the key)
+        gw_manual = gw_provider and "goose-web-models" in gw_pids
         for it in items:
             kind, name, payload = it["kind"], it["name"], it.get("payload") or {}
             if kind == "extension":
@@ -1099,6 +1230,17 @@ class Profiles:
             elif kind == "provider":
                 pj = payload.get("json")
                 pid = payload.get("providerId") or name
+                # Spec 046 A2 (2026-12-15): a provider added to a team (or given to a person) is derived into
+                # a model gateway route automatically, and the member gets the gateway's provider file for it (same
+                # provider id, gateway URL, the member's own token). The library copy - which would carry the
+                # vendor KEY into this profile - is therefore not delivered while the gateway serves that provider.
+                # A provider the gateway does not serve (an engine it does not speak, a bad base_url, no models) is
+                # delivered the old way. A provider with no key needs nothing from the gateway and stays delivered.
+                if isinstance(pj, dict) and (pid in gw_pids or (gw_manual and _provider_needs_a_key(pj))):
+                    changes.append(f"provider {pid} not delivered (the model gateway covers it; no key in the profile)")
+                    log.info("profile %s: provider %s not delivered: the model gateway serves that provider",
+                             user.get("username"), pid)
+                    continue
                 if isinstance(pj, dict):
                     target = cfg_dir / "custom_providers" / f"{safe_name(pid, 128)}.json"
                     if not _inside_profile(target, root) or _is_reparse(target):
@@ -1175,6 +1317,8 @@ class Profiles:
                 # a bundled extension on when its key is missing
                 exts[key]["enabled"] = False
                 changes.append(f"extension {key} switched off (no longer given by the team)")
+        # spec 046: the gateway provider `gw_provider` is in new_manifest already; a team item that used the same
+        # name also appended it, and `set` makes that harmless.
         for pid in set(old.get("providers") or []) - set(new_manifest["providers"]):
             f = _delete_target(cfg_dir / "custom_providers", pid, ".json", root)
             if f is not None and f.is_file():
@@ -1268,7 +1412,8 @@ class Profiles:
             changes.append("prompt guard: 'always allow' tool permissions removed")
         # Spec 026. A failure here fails the provisioning, like any other step (the worker then does not start): a
         # security setting that could be skipped by making this step raise would not be one (review E-5).
-        self._apply_security(user, cfg, secrets, cfg_dir, root, old, new_manifest, changes, relays)
+        self._apply_security(user, cfg, secrets, cfg_dir, root, old, new_manifest, changes, relays,
+                             gw_provider=bool(gw_provider))
 
         _write_yaml(cfg_path, cfg)
         if secrets or secrets_path.exists():

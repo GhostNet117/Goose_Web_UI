@@ -225,6 +225,50 @@ def read_only(db_path) -> tuple[dict, dict | None, bool]:
     return load(_Rows()), (native if isinstance(native, dict) else None), isinstance(rows.get(SETTING), dict)
 
 
+MIGRATION_SETTING = "goose_security_migration"   # spec 046: which one-time migrations ran
+
+
+def migrate_boundary(db) -> dict:
+    """Spec 046 B2/B3: on an installation that upgraded to 1.30 with the guard on and never chose these two values,
+    close the two holes the coverage card used to report - Code Mode and unattended Auto-mode runs - once, with an
+    audit line and a notice, and leave an explicit choice alone.
+
+    Returns {changed: [names], at: when}. Idempotent: a second start does nothing. Never raises: a migration that
+    cannot run leaves the old behaviour, which the coverage verdict then reports as not guarded."""
+    changed: list[str] = []
+    try:
+        done = db.get_setting(MIGRATION_SETTING)
+        done = done if isinstance(done, dict) else {}
+        if done.get("boundary1"):
+            return {"changed": [], "at": done["boundary1"]}
+        stored = db.get_setting(SETTING)
+        cfg = load(db)
+        if cfg["enabled"]:
+            base = dict(stored) if isinstance(stored, dict) else {}
+            # Only values the administrator never set are defaulted. A stored False is an explicit choice.
+            if "blockCodeMode" not in base:
+                base["blockCodeMode"] = True
+                changed.append("blockCodeMode")
+            adv = dict(base.get("adversary") or {})
+            if "native" not in adv:
+                adv["native"] = True
+                changed.append("adversary.native")
+            if adv:
+                base["adversary"] = adv
+            if changed:
+                db.set_setting(SETTING, clean(base))
+                db.audit("guard.boundary_closed", target="goose_security",
+                         detail={"changed": changed,
+                                 "why": "1.30 closes Code Mode and unattended Auto-mode runs while the guard is on"},
+                         ok=True)
+            done["boundary1"] = time.time()
+            db.set_setting(MIGRATION_SETTING, done)
+    except Exception:
+        log.exception("goose security: the boundary migration did not run; the old settings stay")
+        return {"changed": [], "at": None}
+    return {"changed": changed, "at": done.get("boundary1")}
+
+
 def chosen(db) -> bool:
     """True when an administrator (or the installer) stored a choice; False = running on the defaults."""
     return isinstance(db.get_setting(SETTING), dict)
@@ -1138,8 +1182,11 @@ def coverage(c) -> dict:
     cfg = load(c.db)
     rows: list[dict] = []
 
-    def row(rid: str, state: str, title: str, detail: str) -> None:
-        rows.append({"id": rid, "state": state, "title": title, "detail": detail})
+    def row(rid: str, state: str, title: str, detail: str, remedy: str = "") -> None:
+        """Spec 046 B6: `remedy` is the button id (Admin > Prompt guard) or the exact command that closes this row.
+        A row without one that is in state `gap` makes the verdict `not_guarded`: it means a Goose on this computer
+        can act unguarded and nothing on the page fixes it."""
+        rows.append({"id": rid, "state": state, "title": title, "detail": detail, "remedy": remedy})
     on = bool(cfg["enabled"])
     row("detection", "ok" if on else "off", "Goose's own prompt-injection detection",
         ("On for every Goose profile Goose Web knows, with Prompt Guard 2 scoring the chat's recent messages."
@@ -1272,7 +1319,7 @@ def coverage(c) -> dict:
         row("codeMode", "off", "Code Mode (execute_javascript)", "Detection is off.")
     elif code_mode_blocked(cfg) and cm_on:
         row("codeMode", "gap", "Code Mode (execute_javascript)",
-            "Should be off but is on in the administrator's profile: put back at the next check.")
+            "Should be off but is on in the administrator's profile: put back at the next check.", "apply")
     elif code_mode_blocked(cfg) and em_on:
         # independent review 2026-12-08 (A1): Goose's Extension Manager switches a disabled extension on for a running
         # session without touching config.yaml
@@ -1280,7 +1327,7 @@ def coverage(c) -> dict:
             "Switched off in every profile, and members lose the Extension Manager while it is. But the Extension "
             "Manager is on in the administrator's Goose, and an agent there can use it to switch Code Mode on again for "
             "its own session: Goose Web chats are then stopped, Goose Desktop, the CLI and scheduled recipes are not. "
-            "Switch the Extension Manager off in the administrator's Goose to close this.")
+            "Switch the Extension Manager off in the administrator's Goose to close this.", "extmanager")
     elif code_mode_blocked(cfg):
         row("codeMode", "ok", "Code Mode (execute_javascript)",
             "Switched off in every profile while detection is on: off in the administrator's profile through Goose's "
@@ -1290,7 +1337,7 @@ def coverage(c) -> dict:
         row("codeMode", "gap", "Code Mode (execute_javascript)",
             "ON in the administrator's Goose. Tool calls made from Code Mode (JavaScript calling shell and other "
             "tools) are NOT seen by Goose's prompt-injection detection, its adversary reviewer or its permission "
-            "checks. Turn Code Mode off below to close this.")
+            "checks. Turn Code Mode off below to close this.", "codeMode")
     else:
         row("codeMode", "ok", "Code Mode (execute_javascript)",
             "Not on in the administrator's Goose. (Turn on \"Switch Code Mode off\" below to keep it off for everyone.)")
@@ -1307,12 +1354,12 @@ def coverage(c) -> dict:
             "reviewer is on for the administrator's profile and its BLOCK stops a reviewed call in every run - for the "
             f"tools on its list only ({', '.join(tools) or 'shell'}), and a call is allowed when the reviewer itself "
             "fails." + ("" if covered_cm else " Code Mode is on and execute_javascript is not on the list, so calls "
-                        "made from Code Mode are not reviewed."))
+                        "made from Code Mode are not reviewed."), "" if covered_cm else "codeMode")
     else:
         row("unattended", "gap", "Scheduled recipes and other unattended runs",
             "They use the same settings, but in an unattended run in Auto mode Goose only LOGS a finding and runs "
             "the command. To stop such calls there, turn on adversary review for the administrator's profile (one "
-            "more model call per reviewed tool call).")
+            "more model call per reviewed tool call).", "adversary")
     # members
     try:
         members = [u for u in c.db.users() if not u["disabled"] and not c.profiles.is_native(u)]
@@ -1328,4 +1375,36 @@ def coverage(c) -> dict:
         "Goose's detection looks at its shell tool only. Other command tools are checked by the adversary reviewer "
         "(the tools on its list) and, in Goose Web chats, by the per-team gateway guard below.")
     gaps = [r for r in rows if r["state"] == "gap"]
-    return {"overall": "off" if not on else ("gaps" if gaps else "on"), "rows": rows, "gaps": len(gaps)}
+    # Spec 046 B1/B6: the verdict is one statement, not a list of tolerances. A gap with a remedy is "fixable" - the
+    # page offers the button and the guard is on everywhere else; a gap WITHOUT one means a Goose on this computer
+    # can act unguarded and nothing here closes it, so the verdict is not_guarded. `overall` keeps its 1.29 meaning
+    # for older pages and `goose-web security status`.
+    # Review 2026-12-14: a gap whose button has not been pressed yet is still a gap - a Goose on this computer
+    # can act unguarded right now. `guarded` therefore means "no gap at all"; `remedy` says how to get there.
+    unfixable = [r for r in gaps if not r.get("remedy")]
+    verdict = "off" if not on else ("not_guarded" if gaps else "guarded")
+    remedies = sorted({r["remedy"] for r in gaps if r.get("remedy")})
+    return {"overall": "off" if not on else ("gaps" if gaps else "on"), "verdict": verdict,
+            "verdictText": _verdict_text(verdict, gaps, unfixable, remedies, on),
+            "rows": rows, "gaps": len(gaps), "remedies": remedies,
+            "unfixable": [r["id"] for r in unfixable]}
+
+
+def _verdict_text(verdict: str, gaps: list[dict], unfixable: list[dict], remedies: list[str], on: bool) -> str:
+    if not on:
+        return "The Prompt Guard is off: nothing Goose runs on this computer is checked."
+    if verdict == "guarded":
+        return "Every way Goose can act on this computer is guarded: Goose Web chats, Goose Desktop, the CLI and " \
+               + ("scheduled recipes." if not gaps else "scheduled recipes. " + _fix_hint(gaps, remedies))
+    names = ", ".join(r["title"] for r in unfixable) or "a place Goose runs"
+    return f"NOT guarded: {names} can still act without the Prompt Guard, and no button on this page closes " \
+           f"{'it' if len(unfixable) == 1 else 'them'}. " + _fix_hint(gaps, remedies)
+
+
+def _fix_hint(gaps: list[dict], remedies: list[str]) -> str:
+    if not gaps:
+        return ""
+    if not remedies:
+        return f"{len(gaps)} gap(s) are reported below."
+    return f"{len(gaps)} gap(s) remain; the buttons below close " + \
+           ("it." if len(gaps) == 1 else f"{len(remedies)} of them.")

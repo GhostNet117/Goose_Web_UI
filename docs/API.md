@@ -215,7 +215,7 @@ Team and policy errors:
 |---|---|
 | `400 one_team` | a user body sends `teams` with more than one id (a user belongs to one team at most) |
 | `400 bad_team` | the `team` value is not a team id, or the team does not exist |
-| `400 bad_folder` | a team's `share_folder`, or an `allowed_roots` / `read_roots` entry, is not an absolute path or is a folder that must not be shared; a list contains `*`; a read-only folder is, or lies inside, a folder the same team (or person, for overrides) can write |
+| `400 bad_folder` | a team's `share_folder`, or an `allowed_roots` / `read_roots` entry, is not an absolute path, is a network (UNC) or device path (since 1.30.0) or is a folder that must not be shared; a list contains `*`; a read-only folder is, or lies inside, a folder the same team (or person, for overrides) can write |
 | `400 bad_path` | a request path is longer than 4,096 characters or has more than 128 levels (folder routes, Files page; since 1.28.0); **New folder** would make more than 32 folders at once |
 | `400 bad_value` | a team switch or `require_totp` is not `true` / `false`, `1` / `0`, `null` or one of the words (`PATCH /api/admin/teams/{id}`) |
 | `403 hint_file_refused` | a non-admin uploads or creates something named `AGENTS.md`, `.goosehints`, `.goose-web-hints.md` or `.gooseignore` |

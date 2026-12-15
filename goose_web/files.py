@@ -296,18 +296,22 @@ def _tops(c, u: dict, policy: dict) -> _Tops:
     for t in c.db.query("SELECT id, name, policy FROM teams"):
         tp = t["policy"] if isinstance(t["policy"], dict) else {}
         try:
-            tops.append(str(c.profiles.team_folder({**t, "policy": tp})))
+            # Spec 047: a network (UNC) path is no location (the file API refuses it, and resolving one would
+            # touch the share) - not a protected top and not a recycle location.
+            tf = str(c.profiles.team_folder({**t, "policy": tp}))
+            if not security.is_unc_path(tf):
+                tops.append(tf)
         except Exception:
             pass
         tops += [str(r) for k in ("allowed_roots", "read_roots") for r in tp.get(k) or []
-                 if isinstance(r, str) and os.path.isabs(r)]
+                 if isinstance(r, str) and os.path.isabs(r) and not security.is_unc_path(r)]
     # every person's extra folders and workspace too: nobody moves or deletes one (or the profile folder or the
     # profiles root holding it) from the Files page, and what an administrator deletes in one lands in its own
     # recycle folder
     for m in c.db.users():
         ov = m.get("policy_overrides") if isinstance(m.get("policy_overrides"), dict) else {}
         tops += [str(r) for k in ("allowed_roots", "read_roots") for r in ov.get(k) or []
-                 if isinstance(r, str) and os.path.isabs(r)]
+                 if isinstance(r, str) and os.path.isabs(r) and not security.is_unc_path(r)]
         try:
             tops.append(str(c.profiles.workspace(m)))
         except Exception:

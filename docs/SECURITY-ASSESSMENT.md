@@ -2883,3 +2883,91 @@ did ask Prompt Guard 2 - but four ways round it were not shown anywhere:
 - `bandit`: no High finding. `pip-audit -r requirements.lock`: no known vulnerability.
 - Not verified here: a click-through of the new admin card and the Updates section in a browser; an update run end to
   end from a published release tag (no release tag existed before this release).
+
+
+## 28. Addendum: 1.30.0 (2026-12-15) - sandboxed model gateway, the guard as a boundary, one update surface, UNC team folders
+
+**Scope:** the 1.30.0 changes on top of 1.29.0: the new `goose_web/modelgw.py`, `goose_web/updates.py`,
+`goose_web/gooseupdate.py`, `goose_web/static/js/views/updates.js`; `goose_web/goosesec.py` (the boundary
+migration and the coverage verdict), `api.py`, `app.py`, `config.py`, `context.py`, `db.py` (schema v7, the
+additive `modelgw_daily` table), `files.py`, `policy.py`, `profiles.py`, `selfupdate.py`, `__main__.py`,
+`static/js/ui.js`, `static/js/views/admin.js`, `static/sw.js`; the docs and the new tests.
+
+### 28.1 What the new code can do, and the controls on it (checked line by line)
+
+- **The model gateway** (`modelgw.py`) - off by default (`modelgw.enabled`). It binds 127.0.0.1 only and is
+  derived into `sandbox.relays` for a member who has an allowed route. Identity is a per-member bearer token
+  `gwm1.<id>.<hmac>` under its own HMAC key (never the classifier's `gwc1.` key), compared in constant time, and
+  the user row is read from the database on every request, so a disabled account or a changed role takes effect at
+  once. A request is authorized by the member's own routes - a team Provider library item, a provider given to that
+  person, a config.yaml route granted by a `modelroute` item, or (administrators only) any route - and by the
+  member's effective policy (team policy with their `policy_overrides`, and `user_items` grants), the same
+  `policy.effective_policy` call as the ACP path: the provider must be in `allowed_providers` and each model must
+  pass `policy.model_allowed`. A route-scoped URL `/r/<route>/v1` serves only that route's allowed models; the
+  generic `/v1` serves only config.yaml routes granted by a `modelroute` item and never a derived route's model.
+  Vendor credentials stay host-side: config.yaml routes read the settings store `modelgw_credentials`, derived
+  routes read the source profile's `secrets.yaml` through `Profiles.secret_value` (regular file, not a link) at
+  request time, and the member's provider file carries only the member's own token via `api_key_env` (never in the
+  file, so a library export cannot leak it). The upstream URL is fixed by configuration - https only, except http
+  to loopback, no userinfo, query or fragment - and the body is re-serialized from `model` plus the route's
+  `map_model` / `request_params` (which never override `messages`, `model`, `stream`, `stream_options`), so a member
+  cannot shape the upstream. Per-member token-bucket rate limit (`modelgw.rate_per_minute`, 240) and the body cap
+  (32 MiB) bound abuse. Nothing a member sends is logged, audited or kept: counters are numbers, and the refusal
+  audit/counters keep a model string only when a route this member was granted actually serves that model id.
+  `/gw/health` and `/gw/probe` are administrators only; `GET /api/admin/modelgw` lists state, routes (base URLs
+  redacted), counters and the last probe - never a credential value. The Anthropic engine translates only known
+  message fields out (system -> top-level `system`; text/image/tool_use/tool_result) and builds a fresh OpenAI
+  object from `content[]`/`usage` back; the stream converter keeps only the current block and a token count.
+- **The guard as a boundary** (`goosesec.migrate_boundary`, `coverage()`): on upgrade with the guard on and no
+  explicit stored choice, Code Mode is blocked and adversary review for the administrator's profile is turned on,
+  once, audited (`guard.boundary_closed`) and reversible from Admin > Prompt guard. `migrate_boundary` only
+  tightens, leaves an explicit choice alone, and is idempotent. `coverage()` returns a verdict - `guarded` only
+  when there is no gap at all, `not_guarded` otherwise - with a `remedy` per gap row; the admin card shows that
+  one statement so the page and `goose-web security status` cannot disagree.
+- **One place to update both** (`updates.py`, `gooseupdate.py`, `selfupdate.py`, `api.py`): `GET /api/admin/update`
+  returns both products (the 1.29 shape stays under `web`). `POST /api/admin/update/start` takes an allow-listed
+  `product` (`web` | `goose`) and `force`; both are still behind the administrator check, the CSRF/Origin checks,
+  re-authentication with the wrong-password lock, one start at a time, and the fresh-check / version-and-commit
+  pinning. `force` only skips the wait for idle: the confirmation names the running chats and both the audit line
+  and the state file record that it was forced. `gooseupdate` runs the box's installer (`goose_update.script`) with
+  an allow-listed version from a fresh check and refuses - with the reason - when the script is missing or the
+  Goose program folder is not writable (`C:\Goose` half-update guard, P16). `updates.report_outcome` reports both
+  products once at start.
+- **A team folder cannot be a network path** (`policy`, `profiles`, `api`, `app`, `context`, `files`,
+  `__main__`): a UNC or device path (`\\server\share`, `//server/share`, `\\?\UNC\...`) is refused at save
+  time (`400 bad_folder`) for a team's `share_folder` and extra folders and for a person's `policyOverrides`.
+  A folder already stored is flagged on the team page and by `goose-web check`, and is left out of every path a
+  member can reach (roots, file API, chat cwd, sandbox grants); `ensure_team_folder` and the nesting checks skip
+  it, so the gateway never calls `mkdir` or resolves it (no SMB connection from the gateway).
+
+### 28.2 Independent reviews of 1.30.0
+
+| review | scope | result |
+|---|---|---|
+| diff review 2026-12-14 | the 1.30.0 working tree (26 files) | 6 findings - 3 Medium (route chosen by config order rather than by grant; no per-member rate limit; member token in a shareable provider file), 3 Low (upstream client not closed; member model text in the audit log; start-up outcome not reported once) - all fixed with tests |
+| diff review 2026-12-15 | team-derived gateway routes | 1 Medium (a derived route ignored the team policy: allowed_providers / allowed_models bypassed, CWE-863) - fixed with tests |
+| diff review 2026-12-14/15 | `engine: anthropic` translation and provider-key suppression | inspected; no finding recorded |
+| release loop 2026-12-15 | the whole 1.30.0 working tree, round 1 of 3 | 1 Medium (gateway evaluated the team policy without the member's `policy_overrides`, CWE-863) and 1 Low (15-second identity cache kept a disabled account / demoted administrator alive) - fixed |
+| release loop 2026-12-15 | round 2 of 3 | 1 Low (member-typed `model` string kept in the refusal counters, CWE-532) - fixed |
+| release loop 2026-12-15 | round 3 of 3 | **clean** - a fresh read-only reviewer over the whole change reported no findings |
+
+Records: the release's review-loop record and findings JSON for spec 046 (the release gate's review folder).
+
+### 28.3 Findings open or accepted
+
+| id | Severity | What | Status |
+|---|---|---|---|
+| 28-A | Low | The `engine: anthropic` translation and the "a gateway route suppresses key-bearing provider copies" change were inspected by the author, not by a separate reviewer pass over that diff alone (their lines were part of the later whole-change loop rounds, which found nothing in them). | Covered by the round-3 clean review; documented |
+| 28-B | Low | The model gateway's 15-second caches (`granted:`, `teams:`, `policy:`, `creds`, `secret:`) are cleared by `invalidate()` when a team/user item, membership or policy changes; the identity row is read fresh on every request (fixed). An out-of-band edit of the database or `config.yaml` is seen at the next cache expiry. | Accepted |
+| 28-C | Info | `POST /api/admin/update/start` with `force: true` interrupts running chats; it is administrator-only, named in the confirmation, and audited as forced. | Accepted |
+
+### 28.4 Verified
+
+- Whole suite on Python 3.13 (the repo venv): 1543 passed, 17 skipped, 0 failed (2026-12-15); the gateway, guard,
+  update, UNC and policy tests targeted: 333 passed.
+- `bandit -r goose_web -ll`: no High finding. `pip-audit -r requirements.lock`: no known vulnerability.
+- Pre-push audit of the 1.30.0 tree: no private marker (deny-list over added lines, untracked files and every
+  tracked file), no secret pattern, no private IP or e-mail literal.
+- Not verified here: a browser click-through of the new Model gateway card and the two-product Updates card; a live
+  sandboxed member turn through the gateway on the deployed box (deferred to the deploy - `modelgw.enabled` is off
+  by default and only the deploy enables it).

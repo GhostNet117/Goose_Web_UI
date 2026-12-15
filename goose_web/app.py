@@ -351,6 +351,16 @@ async def _native_security_loop(c: Ctx, first_delay: float = 5.0) -> None:
     environment pin removed, Code Mode switched on again) is put back within minutes. A check that finds nothing to
     change reads config.yaml and the registry and does not start Goose."""
     from . import goosesec
+    # Spec 046 B2/B3: close Code Mode and unattended Auto-mode runs once, on an installation that upgraded with the
+    # guard on and never chose those values. Audited; an explicit choice is left alone; idempotent.
+    try:
+        mig = goosesec.migrate_boundary(c.db)
+        if mig.get("changed"):
+            log.warning("goose security: 1.30 closed %s while the guard is on (Admin > Prompt guard shows it; the "
+                        "change is audited as guard.boundary_closed)", ", ".join(mig["changed"]))
+            c.classify.invalidate() if getattr(c, "classify", None) is not None else None
+    except Exception:
+        log.exception("goose security: the boundary migration")
     await asyncio.sleep(first_delay)
     fails = 0
     while True:
@@ -763,8 +773,13 @@ def wire_security_hooks(c: Ctx) -> None:
             return True          # 1.28.0 verification J-3: not resolved, so counted as one (fails closed)
         roots = [str(c.settings.profiles_root)]
         for t in c.db.query("SELECT * FROM teams"):
-            roots.append(str(c.profiles.team_folder(t)))
-            roots += [r for r in ((t.get("policy") or {}).get("allowed_roots") or []) if r and r != pol.ANY]
+            # Spec 047: a network (UNC) path is not a folder members can write (the file API and the sandbox
+            # refuse it), and resolving one would touch the share - left out.
+            tf = str(c.profiles.team_folder(t))
+            if not pol.is_unc_path(tf):
+                roots.append(tf)
+            roots += [r for r in ((t.get("policy") or {}).get("allowed_roots") or [])
+                      if r and r != pol.ANY and not pol.is_unc_path(r)]
         try:
             return any(pol._within(pol._norm(path), pol._norm(r)) or
                        ((pol._real(path) or "") and pol._real(r) and pol._within(pol._real(path), pol._real(r)))
@@ -860,6 +875,21 @@ def create_app(settings: Settings) -> Starlette:
         profiles.security_endpoint = lambda: c.classify.endpoint
         await c.classify.start()
 
+        # Spec 046: the model gateway - one loopback endpoint for the external models a sandboxed member may use.
+        # One route per configured upstream; the vendor credential stays here, never in a member's profile. Started
+        # before any worker, so its port reaches relay_specs and the providers that point at it. Not enabled = off,
+        # and nothing about an existing installation changes.
+        from .modelgw import ModelGateway
+        c.modelgw = ModelGateway(settings, db)
+        profiles.model_gateway = c.modelgw
+        # Spec 046 (2026-12-15): derived routes (a team's Provider library items) read their credential from the source
+        # profile's secrets.yaml at request time - never from a member's profile
+        c.modelgw.secret_lookup = profiles.secret_value
+        c.modelgw.on_refusal = lambda user, route, code, model: db.audit(
+            "modelgw.refused", user=db.user_by_name(user.get("username") or ""), target=route,
+            detail={"reason": code, "model": model[:120]}, ok=False)
+        await c.modelgw.start()
+
         # Spec 035: host tools - servers the gateway runs for sandboxed members, outside their sandbox, lent tool by
         # tool; reached only through each member's egress proxy (no port of their own). Before any worker starts.
         from .hosttools import HostTools
@@ -941,9 +971,11 @@ def create_app(settings: Settings) -> Starlette:
                 log.exception("register %s", u["username"])
         db.audit("system.start", detail={"version": __version__, "goose": c.goose_version,
                                           "https": tls.ACTIVE.get("mode") if tls.is_active() else "off"})
-        try:   # spec 044: an update started from the browser that finished since is audited once
-            from . import selfupdate
-            selfupdate.report_outcome(settings, db)
+        try:   # spec 044/046: an update started from the browser that finished since is audited once - BOTH
+            # products (L3, review 2026-12-14: only the web half was reported, so a goose update stayed
+            # "running" for ever, no second one could start, and update.goose.done was never written)
+            from . import updates
+            updates.report_outcome(settings, db)
         except Exception:
             log.exception("update: reporting the outcome of the last update")
         maintenance = asyncio.create_task(_maintenance_loop(c))
@@ -961,6 +993,11 @@ def create_app(settings: Settings) -> Starlette:
             library.cancel()
             native_sec.cancel()
             await c.classify.stop()
+            # spec 046: today's numbers per route survive the restart (counts only)
+            with contextlib.suppress(Exception):
+                from .modelgw import daily_rollup
+                daily_rollup(db, c.modelgw.counters)
+            await c.modelgw.stop()
             if warm is not None:
                 warm.cancel()
             c.guard.shutdown()

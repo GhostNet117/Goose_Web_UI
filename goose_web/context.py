@@ -53,6 +53,7 @@ class Ctx:
     started_at: float = field(default_factory=time.time)
     guard: Any = None                 # guard.GuardService (spec 018)
     classify: Any = None              # classifyapi.ClassifyService (spec 026): Goose's classification endpoint
+    modelgw: Any = None               # modelgw.ModelGateway (spec 046): the models a sandboxed member can reach
     host_tools: Any = None            # hosttools.HostTools (spec 035): servers lent to sandboxed members
     reaper: Any = None                # reaper.OrphanReaper (FIX idle-sessions-keep-mcp-servers), Windows
 
@@ -163,7 +164,11 @@ class Ctx:
                                  code_mode=not goosesec.code_mode_blocked(self.db))
         if teams and user.get("role") != "admin":
             folder = self.profiles.ensure_team_folder(teams[0])
-            p["team_folder"] = str(folder or self.profiles.team_folder(teams[0]))
+            # Spec 047: a team folder stored as a network (UNC) path is not handed to the member (the file API
+            # and the sandbox refuse it, and ensure_team_folder does not touch it); the team page warns about it.
+            tf = str(folder or self.profiles.team_folder(teams[0]))
+            if not security.is_unc_path(tf):
+                p["team_folder"] = tf
         return p
 
     def roots_for(self, user: dict, policy: dict | None = None) -> list[str]:
@@ -282,6 +287,23 @@ class Ctx:
         if cls is not None and cls.listening and cls.in_use():
             t = f"127.0.0.1:{cls.bound_port}"
             if t not in targets:
+                targets.append(t)
+        # Spec 046: the model gateway, derived here so an administrator never maintains a second copy of its port in
+        # sandbox.relays. Only while it listens and the member may use a route; a member with no model route gets no
+        # entry (nothing to reach).
+        mgw = self.modelgw
+        if mgw is not None and mgw.listening and getattr(mgw, "routes", None):
+            # only when a route could serve this member: a derived route of their team or their own provider, or a
+            # config route granted by a modelroute item (spec 046, 2026-12-15: team providers are gateway routes) -
+            # and only the models the member's team policy allows (review 2026-12-15)
+            try:
+                mine = mgw.allowed_models(user) if hasattr(mgw, "allowed_models") else None
+                if mine is None:
+                    mine = mgw.routes_for(user) if hasattr(mgw, "routes_for") else mgw.routes
+            except Exception:
+                mine = mgw.routes
+            t = mgw.relay_target() if mine else None
+            if t and t not in targets:
                 targets.append(t)
         relays = rl.relay_specs(name, int(user["id"]), targets) if targets else []
         # Spec 036: the programs the sandbox may run are found first on its PATH - the goose folder (uv, uvx, npx)

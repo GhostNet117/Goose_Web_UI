@@ -1,5 +1,82 @@
 # Changelog
 
+## 1.30.0 - 2026-12-14
+
+**Sandboxed members reach external models; the guard is a boundary; Goose Web and Goose update in one place.**
+
+### The model gateway (spec 046 A) - new, off by default
+
+A sandboxed member's container has no network of its own: its only path out is `sandbox.relays`. A provider that
+pointed straight at a vendor therefore failed every turn in about a second with "Network error: Could not connect",
+with no denial in any log on the AppContainer backend and nothing at the vendor. Widening `sandbox.network` to
+`internet+lan` would have given every member egress to every private destination. The narrow path is a gateway:
+
+- `modelgw.py` serves an OpenAI-compatible endpoint on loopback (`modelgw.enabled`, `modelgw.routes`). It is
+  **derived** into `sandbox.relays`, so a member reaches it through the existing per-member forwarder and pipe.
+- The vendor credential stays in the gateway's own store. The member's profile gets only its own token, and a
+  provider is written that points at `http://127.0.0.1:<port>/v1` (rewritten to the member's forwarder).
+- It is not a proxy: `model` selects a configured route, anything else is refused, only chat-completions and models
+  are served, and the upstream URL is fixed by configuration. `engine: anthropic` translates Claude through an
+  Anthropic-compatible proxy.
+- Distinct failures instead of one network error: `route_not_allowed`, `gateway_unauthorized`, `upstream_auth`,
+  `upstream_rate_limited`, `upstream_error`, `upstream_timeout`.
+- `POST /gw/probe` makes a real minimal call per route and records usable/unusable; Admin > System shows state,
+  per-route health and per-member counters. No prompt, header or body is ever logged or kept.
+- **A provider added to a team is added to the gateway automatically** (2026-12-15): every Provider library item
+  of a team - and every provider given to one person - becomes a route with the provider's own id, with no
+  `modelgw.routes` entry and no `modelroute` grant to keep in step. The member gets a provider file with the same
+  provider id pointing at the gateway's route-scoped URL (`/r/<route>/v1`) and their own token as the key; the vendor
+  credential is read from the source profile's `secrets.yaml` at request time. `allowed_providers`,
+  `default_provider`, `provider_groups` aliases, `request_params` (a provider's effort variants) and the pickers
+  keep working; two providers that offer the same model names stay separate. A route granted to a team by a
+  `modelroute` item (a hand-written `modelgw.routes` entry, served on `/v1`) still replaces the key-bearing provider
+  copies for those members.
+
+### The guard is a boundary (spec 046 B)
+
+- On upgrade with the guard on and no explicit choice, **Code Mode is blocked** and **adversary review for the
+  administrator's profile is on** - once, audited (`guard.boundary_closed`), reversible from Admin > Prompt guard.
+- The coverage card states a **verdict**: `guarded` only when there is no gap at all, `NOT guarded` otherwise, with
+  the button or command that closes each gap.
+
+### One place to update both (spec 046 C)
+
+Admin > Settings > Updates shows **Goose Web** and **Goose** side by side, each with its own check and button. Both
+can be **forced**: the confirmation names the running chats, and a forced start is audited as forced. The Goose half
+runs this box's own installer (`goose_update.script`) and refuses - with the reason - when `C:\Goose` is not
+writable, instead of half-updating.
+
+### Coherence (spec 046 D)
+
+`docs/UI-VOICE.md` (one name per thing); `promptDialog` gained a slot for a choice that changes what the confirmation
+does (the force switch); the Updates card is its own module built from the shared components; the guard card shows
+the verdict.
+
+### Security
+
+An independent diff review found six issues (three medium: a route chosen by config order rather than by grant, no
+per-member rate limit, the member token in a shareable provider file) - all fixed with tests. A second review of
+team-derived routes found one medium (a derived route ignored the team's allowed_providers / allowed_models) - fixed
+with tests. A release review loop over the whole 1.30.0 change (three rounds, a fresh reviewer each round, until a
+round reported nothing) found three more: a medium (the gateway evaluated the team policy without the member's own
+`policyOverrides`, letting a model removed for one person through) and two low (the gateway's 15-second identity
+cache kept a disabled account or a demoted administrator alive for up to 15 s; a member-typed `model` string was kept
+in the refusal counters) - all fixed, each with a test; the last round was clean. Records: `security-review.md` in
+`specs\046-sandbox-model-gateway-guard-coverage-updates\` and `SECURITY-ASSESSMENT` 28.
+
+No database change beyond an additive `modelgw_daily` table (schema v7).
+
+### A team folder cannot be a network path (spec 047)
+
+- A team's **Team folder** (`share_folder`) or an **extra folder** (`allowed_roots`, `read_roots`) given as a
+  network (UNC) path - `\\server\share\team`, `//server/share/team`, `\\?\UNC\...` - is refused when saved
+  (`400 bad_folder`): the file browser and the members' sandbox only use folders on a local drive, so as a team
+  folder it was shown to members as writable and refused everywhere (`403`, and the sandbox grant dropped).
+  Map the share to a drive letter or copy the folder here.
+- A team whose policy already holds one still loads: the team page warns and `goose-web check` names it; the folder
+  is left out of the members' folders (Locations, file API, chat folders, sandbox grants) and the gateway never
+  calls `mkdir` or resolves it (no SMB connection from the gateway). Same for a person's `policyOverrides`.
+
 ## 1.29.0 - 2026-12-08
 
 **Prompt Guard for ALL of Goose, with one clear switch and an honest coverage list (spec 043).** Admin > Prompt guard

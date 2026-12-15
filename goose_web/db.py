@@ -10,12 +10,13 @@ from typing import Any, Callable, Iterable
 
 from .policy import ANY, CHAT_LISTS, LEGACY_DEFAULT_POLICY
 
-SCHEMA_VERSION = 6   # v3 (1.3.0): ip_blocks table; v4 (1.5.0): one team per user, least-privilege policies;
+SCHEMA_VERSION = 7   # v3 (1.3.0): ip_blocks table; v4 (1.5.0): one team per user, least-privilege policies;
 #                      v5 (1.14.0): guard_rulesets table (prompt guard, spec 018)
 #                      v6 (1.15.0): chat_state table (composer queues and herd marks survive a restart, spec 019)
+#                      v7 (1.30.0): modelgw_daily table (the model gateway's numbers per route, spec 046)
 #                      (specs 039/040 add the uploads, upload_links and chat_access tables - additive, created on
-#                      every open like all tables; the release that ships them may number them v7; spec 041 adds
-#                      file_hashes, file_recycle and the uploads columns target and sha256 the same way)
+#                      every open like all tables; spec 041 adds file_hashes, file_recycle and the uploads columns
+#                      target and sha256 the same way)
 POLICY_MODEL = 2     # meta 'policy_model': 2 = spec 009 semantics (empty list = nothing, "*" = any)
 
 # Audit rows older than this are deleted when the database is opened (GW-23).
@@ -273,6 +274,19 @@ CREATE TABLE IF NOT EXISTS file_recycle (
   deleted_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_file_recycle_location ON file_recycle(location, deleted_at);
+-- the model gateway's daily numbers per route (spec 046 A7): counts only, never a member name, prompt or body
+CREATE TABLE IF NOT EXISTS modelgw_daily (
+  day TEXT NOT NULL,
+  route TEXT NOT NULL,
+  requests INTEGER NOT NULL DEFAULT 0,
+  ok INTEGER NOT NULL DEFAULT 0,
+  refused INTEGER NOT NULL DEFAULT 0,
+  errors INTEGER NOT NULL DEFAULT 0,
+  bytes_in INTEGER NOT NULL DEFAULT 0,
+  bytes_out INTEGER NOT NULL DEFAULT 0,
+  tokens INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, route)
+);
 """
 
 JSON_COLUMNS = {"prefs", "policy_overrides", "policy", "payload", "detail", "value", "failures", "rules"}

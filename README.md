@@ -14,7 +14,7 @@ it, on a desktop or a phone.
   `%APPDATA%\Block\goose`) with all of its chats, recipes and settings. Nothing gets copied around, and Goose
   Desktop keeps working on the same profile.
 
-`goose-web 1.28.0` - Python 3.11+ - Windows 10/11 and Windows Server 2019+ - Apache-2.0
+`goose-web 1.30.0` - Python 3.11+ - Windows 10/11 and Windows Server 2019+ - Apache-2.0
 
 ## Windows only
 
@@ -47,8 +47,9 @@ contain the Linux/macOS installer and the Docker files, but they are unsupported
   *Destructive shell*, *Prompt injection phrases*) and Meta's Llama Prompt Guard 2 22M classifier on what users type -
   also split over several messages - and, optionally, on what tools return (a poisoned result stops the turn); it can
   fail closed. Run locally on the CPU; blocks are audited without content.
-- **Update from the browser**: Admin > Settings > Updates finds the newest release and, after the administrator's
-  password, runs the installer's own upgrade script for it in the background (backup, checks, restart). The installers download the model (about 117 MB, SHA-256 checked) from this
+- **Update from the browser**: Admin > Settings > Updates shows Goose Web and Goose side by side, each with its own
+  check and button; after the administrator's password it runs the installer's own upgrade script (backup, checks,
+  restart), and a forced start names the running chats and is audited as forced. The installers download the model (about 117 MB, SHA-256 checked) from this
   project's [release `prompt-guard-2-22m-onnx-1`](https://github.com/GhostNet117/Goose_Web_UI/releases/tag/prompt-guard-2-22m-onnx-1);
   offline: `goose-web guard install-model --file <zip>`. Built with Llama (Llama 4 Community License, see
   [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).
@@ -210,6 +211,12 @@ Every key, the CLI, policies, profile layout, scheduler rules and scripts are de
   (default `<profiles_root>\_system\logs`): [ADMINISTRATION 18.1](docs/ADMINISTRATION.md) has the files,
   inputs.conf/props.conf and the read permission the forwarder needs.
 - Workers listen on loopback only, each with its own secret. The gateway never runs elevated.
+- A sandboxed member's external models can come through the optional **model gateway** (off by default): one
+  loopback endpoint with per-member tokens; a provider added to a team (or given to one person) is a route
+  automatically, the vendor credential stays in the source profile, the member's provider file carries only the
+  member's own token, and every request is checked against the member's effective team policy and their own
+  overrides. Nothing a member sends is logged or kept (counters are numbers).
+- A team folder or extra folder given as a network (UNC) path is refused at save time and left out for members.
 - Personal webhooks cannot reach internal addresses unless `notify.allow_private_targets` is turned on.
 - Dependencies are installed from a hash-locked `requirements.lock`.
 

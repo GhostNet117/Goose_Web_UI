@@ -9,6 +9,7 @@ import { router } from '../router.js';
 import { mdElement } from '../markdown.js';
 import { groupPicker, ownGroups } from '../providergroups.js';
 import { filesAndChatsSection } from './filesettings.js';
+import { updatesSection } from './updates.js';   // spec 046 C: both products, one place
 
 const TABS = [
   { id: 'users', label: 'Users', icon: 'users' },
@@ -984,7 +985,15 @@ function gooseSecurity(el) {
       : !n ? 'Not applied yet (done when the gateway starts, or with Apply now).'
         : (n.ok ? 'Applied ' : 'NOT applied ') + fmtDateTime(n.at * 1000) + ' (Goose ' + (n.goose || '?') + ')' + (n.error ? ': ' + n.error : '');
     // ---- THE switch (R1): one primary button that says what it does
+    // Spec 046 B1/B6: the verdict is one statement, not a badge plus a list of tolerances. `verdictText`
+    // comes from goosesec.coverage, so this page and `goose-web security status` cannot disagree (D3).
     const [ok_, ol] = OVERALL[cov.overall] || ['info', cov.overall || '?'];
+    const verdictKind = cov.verdict === 'guarded' ? 'ok' : cov.verdict === 'not_guarded' ? 'err'
+      : cov.verdict === 'off' ? 'accent' : 'info';
+    const verdictLabel = cov.verdict === 'not_guarded' ? 'NOT guarded'
+      : (cov.verdict || 'unknown');
+    const verdictRow = h('div', { class: 'row wrap', 'data-goosesec-verdict': cov.verdict || 'unknown' },
+      badge(verdictLabel, verdictKind), h('div', { class: 'muted small grow' }, cov.verdictText || ''));
     const master = s.enabled
       ? actionBtn('Turn OFF Prompt Guard for all of Goose', async () => {
         if (!(await confirmDialog({ title: 'Turn off Prompt Guard for all of Goose?', message: 'Goose Web removes the prompt-injection settings it wrote from every Goose profile - every member and the administrator\'s Goose (Goose Desktop, the goose CLI, scheduled recipes) - removes the switch it pinned in the Windows environment and turns adversary review off. Goose Desktop and running CLI sessions pick this up at their next start.', confirmText: 'Turn off', danger: true }))) return;
@@ -996,7 +1005,13 @@ function gooseSecurity(el) {
       }, { variant: 'primary', success: 'Prompt Guard is on for all of Goose' });
     const rowsOf = (cov.rows || []).map((r) => {
       const [k, t] = COVERAGE_STATE[r.state] || ['info', r.state];
-      return h('div', { class: 'set-row', 'data-coverage': r.id }, badge(t, k), h('div', { class: 'grow' }, h('div', null, r.title), h('div', { class: 'muted small' }, r.detail)));
+      return h('div', { class: 'set-row', 'data-coverage': r.id }, badge(t, k), h('div', { class: 'grow' },
+        h('div', null, r.title), h('div', { class: 'muted small' }, r.detail),
+        r.remedy ? h('div', { class: 'muted small' }, 'Closed by: ' + (r.remedy === 'apply' ? 'Apply now' :
+          r.remedy === 'codeMode' ? 'Switch Code Mode off'
+          : r.remedy === 'extmanager' ? 'Switch the Extension Manager off too'
+          : r.remedy === 'adversary' ? 'Adversary review above'
+          : r.remedy)) : null));
     });
     const byId = Object.fromEntries((cov.rows || []).map((r) => [r.id, r]));
     const fixes = [];
@@ -1014,6 +1029,7 @@ function gooseSecurity(el) {
     const hero = h('div', { class: 'card stack-sm', 'data-goosesec-hero': '1' },
       h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Prompt Guard for ALL of Goose'), badge(ol, ok_)),
       h('div', { class: 'muted small' }, 'This is the switch for Goose itself. With it on, Goose Desktop, the goose CLI, scheduled recipes and every Goose Web chat on this computer use Goose\'s own prompt-injection detection, scored by the Prompt Guard 2 model this gateway serves - also for prompts that never pass through Goose Web. The list below says what is covered right now and what is not.'),
+      verdictRow,
       h('div', { class: 'row' }, master, actionBtn('Apply now', () => save(), { size: 'sm', success: 'Applied' }),
         h('span', { class: 'muted small grow' }, (data.chosen ? '' : 'Running on the defaults. ') + 'Re-checked every ' + (data.checkMinutes || 5) + ' min; changes made elsewhere are put back.')),
       cov.error ? banner('warn', 'The coverage could not be worked out (' + cov.error + ').') : null,
@@ -1112,55 +1128,78 @@ function authTab(body) {
 // ===================================================================== Settings
 // Spec 044: update Goose Web from the browser. The server finds the newest release of the configured repository and
 // starts scripts\upgrade.ps1 (detached) with its commit after the administrator re-enters the password.
-const UPDATE_STATE = { idle: ['info', 'No update started from here'], starting: ['accent', 'Starting'], running: ['accent', 'Running - waits until nothing runs in Goose Web'], done: ['ok', 'Done'], failed: ['err', 'Failed'], unknown: ['warn', 'Unknown'] };
 
-function updatesSection() {
-  const box = h('div', { class: 'card stack-sm', 'data-updates': '1' }, skeleton(2));
-  let data = null, timer = null;
-  const poll = () => {
-    clearTimeout(timer);
-    timer = setTimeout(async () => {
-      if (!box.isConnected) return;
-      try { data = await GET('/api/admin/update'); draw(); } catch { /* the gateway is restarting: try again */ }
-      const st = data && data.status ? data.status.state : '';
-      if (st === 'starting' || st === 'running') poll();
-    }, 10000);
-  };
+// Spec 046 A7: the model gateway - the one loopback endpoint a sandboxed member reaches its models through. The
+// page shows its state, one row per route (with the last readiness verdict), the numbers per route and per member,
+// and the buttons that prove a route works or replace a credential. It never shows a credential VALUE.
+const GW_STATE = { listening: ['ok', 'listening'], off: ['info', 'off'], unavailable: ['err', 'unavailable'] };
+
+function modelGatewaySection() {
+  const box = h('div', { class: 'card stack-sm', 'data-modelgw': '1' }, skeleton(2));
+  let data = null;
   const draw = () => {
-    const d = data.describe || {}; const c = data.check; const st = data.status || { state: 'idle' };
-    const [sk, sl] = UPDATE_STATE[st.state] || ['info', st.state];
-    const latest = c && c.latest;
-    const out = [h('div', { class: 'row' }, h('div', { class: 'grow' }, h('strong', null, 'Goose Web ' + (d.current || '')),
-      h('div', { class: 'muted small' }, 'Updates come from ' + (d.repository || '?') + (d.origin ? ' (this installation\'s git origin: ' + d.origin + ')' : '') + '. Only a newer release is offered; the update keeps every chat, setting, team and user.')),
-    d.supported ? actionBtn('Check for updates', async () => { data = await POST('/api/admin/update/check', {}); draw(); }, { size: 'sm', icon: 'refresh' }) : null)];
-    if (!d.supported) out.push(banner('info', d.reason || 'This installation cannot update itself from the browser.'));
-    if (c && c.error) out.push(banner('warn', c.error));
-    if (c && c.checked && !latest) out.push(h('div', { class: 'muted small' }, 'The repository has no release yet.'));
-    if (latest && !c.available) out.push(h('div', { class: 'muted small' }, 'This is the newest release (' + latest.version + '; checked ' + fmtDateTime(c.at * 1000) + ').'));
-    if (latest && c.available) {
-      out.push(h('div', { class: 'row' }, badge('Goose Web ' + latest.version + ' is available', 'accent'),
-        latest.notes ? h('a', { href: latest.notes, target: '_blank', rel: 'noopener noreferrer' }, 'Release notes') : null,
-        h('span', { class: 'grow' }),
-        actionBtn('Update to ' + latest.version, async () => {
-          const pw = await promptDialog({ title: 'Update Goose Web to ' + latest.version, label: 'Confirm with your password (an account without a password here: a current authenticator code)', confirmText: 'Update', type: 'password', autocomplete: 'current-password',
-            hint: 'Runs scripts\\upgrade.ps1 in the background: it waits up to ' + (d.waitHours || 12) + ' h until nothing runs in Goose Web, backs up the database and config.yaml, installs ' + latest.tag + ' (commit ' + String(latest.commit).slice(0, 12) + '), runs its checks and restarts the gateway. If a check fails the gateway keeps running the current version.',
-            validate: (v) => v ? '' : 'Required' });
-          if (pw === null) return;
-          data = await POST('/api/admin/update/start', { tag: latest.tag, commit: latest.commit, password: pw, code: pw });
-          draw(); poll();
-        }, { variant: 'primary', size: 'sm' })));
+    if (!data) return;
+    const d = data;
+    const [k, t] = GW_STATE[d.state] || ['info', d.state || '?'];
+    const out = [h('div', { class: 'row wrap' },
+      h('div', { class: 'grow' },
+        h('strong', null, 'Model gateway'),
+        h('div', { class: 'muted small' },
+          d.enabled
+            ? 'One loopback endpoint (' + (d.baseUrl || 'not listening') + ') that a sandboxed member reaches through '
+              + 'its own relayed forwarder. Every Provider library item of a team (and every provider given to one '
+              + 'person) is a route here automatically; config.yaml routes need a modelroute grant. The vendor '
+              + 'credential stays here; the member profile holds only its own token.'
+            : 'Off (modelgw.enabled in config.yaml). A sandboxed member can then reach only providers that are on a '
+              + 'relayed loopback port themselves.')),
+      d.enabled ? actionBtn('Check routes', async () => {
+        try {
+          data = await POST('/api/admin/modelgw/probe', {});
+          toast('Every route answered', { kind: 'ok' });
+        } catch (e) { toastError(e, 'The routes could not be checked'); }
+        draw();
+      }, { size: 'sm', icon: 'refresh' }) : null)];
+    if (d.enabled && d.state !== 'listening') out.push(banner('warn', d.reason || 'The gateway is not listening.'));
+    for (const p of d.problems || []) out.push(banner('warn', p));
+    if ((d.routes || []).length) {
+      const cache = d.probe || {};
+      const rows = d.routes.map((r) => {
+        const pr = cache[r.id] || [];
+        const verdict = pr.length >= 3 ? (pr[2] ? badge('usable', 'ok') : badge('unusable', 'err')) : badge('not checked', 'info');
+        const c = (d.counters && d.counters.routes && d.counters.routes[r.id]) || {};
+        const origin = r.origin === 'team' ? badge('team ' + (r.teamName || r.team || '?'), 'info')
+          : r.origin === 'user' ? badge('one person', 'info')
+          : r.origin === 'config' ? badge('config.yaml', 'info') : null;
+        return h('div', { class: 'set-row', 'data-route': r.id },
+          h('div', { class: 'grow' },
+            h('div', null, h('strong', null, r.id), ' ', origin, ' ',
+              h('span', { class: 'muted small' }, r.models.join(', '))),
+            h('div', { class: 'muted small' }, r.baseUrl
+              + (r.credentialSet === false ? ' — no credential configured' : '')),
+            pr.length >= 6 && pr[5] ? h('div', { class: 'muted small' }, pr[5]) : null),
+          h('div', { class: 'row wrap' }, verdict,
+            h('span', { class: 'muted small' }, (c.requests || 0) + ' req, ' + (c.ok || 0) + ' ok, '
+              + (c.errors || 0) + ' err, ' + (c.tokens || 0) + ' tokens')));
+      });
+      out.push(h('div', { class: 'stack-sm' }, ...rows));
+    } else if (d.enabled) {
+      out.push(h('div', { class: 'muted small' }, 'No route is configured: nothing is served.'));
     }
-    if (st.state !== 'idle') {
-      out.push(h('div', { class: 'stack-sm' }, h('div', { class: 'row' }, badge(sl, sk), h('span', { class: 'muted small grow' }, (st.from || '?') + ' -> ' + (st.to || '?') + (st.by ? ', started by ' + st.by : '') + (st.startedAt ? ' at ' + fmtDateTime(st.startedAt * 1000) : '') + (st.result ? ': ' + st.result : ''))),
-        st.lines && st.lines.length ? h('pre', { class: 'mono small' }, st.lines.join('\n')) : null));
+    const members = Object.entries((d.counters && d.counters.members) || {});
+    if (members.length) {
+      out.push(h('details', null, h('summary', null, 'Per member'),
+        h('div', { class: 'stack-sm' }, ...members.map(([name, v]) =>
+          h('div', { class: 'row' }, h('span', { class: 'grow' }, name),
+            h('span', { class: 'muted small' },
+              v.requests + ' req, ' + v.ok + ' ok, ' + v.refused + ' refused, ' + v.errors + ' err'))))));
     }
     box.replaceChildren(...out.filter(Boolean));
   };
   (async () => {
-    try { data = await GET('/api/admin/update'); draw(); if (['starting', 'running'].includes(data.status.state)) poll(); }
+    try { data = await GET('/api/admin/modelgw'); draw(); }
     catch (e) { box.replaceChildren(banner('error', errMsg(e))); }
   })();
-  return section('Updates', null, box);
+  return section('Model gateway for sandboxed members', null, box);
 }
 
 function settingsTab(body) {
@@ -1223,6 +1262,7 @@ function systemTab(body) {
           kv('Gateway', s.version), kv('Goose', s.gooseVersion), kv('Goose binary', s.gooseBinary), kv('Runs as', s.user), kv('Integrity', (s.integrity || '') + (s.elevated ? ' · elevated' : '')),
           kv('Profiles root', s.profilesRoot), kv('Native root', s.nativeRoot), kv('Desktop running', s.desktopRunning ? 'yes' : 'no'), kv('Scheduler owner', s.scheduler && s.scheduler.owner))),
         sandboxSection(s.sandbox, kv),
+        modelGatewaySection(),   // spec 046 A7
         section('Workers', null, table([
           { label: 'Profile', render: (w) => h('div', null, h('div', { class: 'strong' }, w.username || w.key), h('div', { class: 'muted small mono' }, w.key)) },
           { label: 'State', render: (w) => h('span', { class: 'row' }, h('span', { class: 'sdot s-' + (w.state === 'ready' ? 'done' : w.state === 'starting' ? 'working' : w.state === 'error' || w.state === 'down' ? 'error' : 'idle') }), w.state) },

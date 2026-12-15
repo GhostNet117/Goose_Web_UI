@@ -414,11 +414,16 @@ def powershell_exe() -> str:
     return str(p)   # an absolute path: never a powershell.exe found on PATH
 
 
-def command_line(settings, *, commit: str, log_path: Path) -> list[str]:
-    """Exactly what start() runs: the installed upgrade.ps1 with the checked commit."""
-    return [powershell_exe(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-            str(install_dir() / "scripts" / "upgrade.ps1"), "-Ref", commit, "-Detached",
-            "-WaitHours", f"{wait_hours(settings):g}", "-Log", str(log_path)]
+def command_line(settings, *, commit: str, log_path: Path, force: bool = False) -> list[str]:
+    """Exactly what start() runs: the installed upgrade.ps1 with the checked commit.
+
+    Spec 046 C2: `force` adds -Force, so the upgrade restarts the gateway without waiting for idle (the
+    administrator was told which chats that interrupts). Without it the upgrade waits up to `update.wait_hours`."""
+    line = [powershell_exe(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+            str(install_dir() / "scripts" / "upgrade.ps1"), "-Ref", commit, "-Detached"]
+    if force:
+        line.append("-Force")
+    return line + ["-WaitHours", f"{wait_hours(settings):g}", "-Log", str(log_path)]
 
 
 # ---------------------------------------------------------------------------------------------------- re-auth limit
@@ -434,9 +439,10 @@ def note_failed_reauth(username: str) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------- start
-def start(settings, *, tag: str, commit: str, by: str, launch=None) -> dict:
+def start(settings, *, tag: str, commit: str, by: str, launch=None, force: bool = False) -> dict:
     """Start the upgrade to `tag` at `commit` - only the newest release, newer than this one, as a fresh check sees
-    it now. Returns the recorded state. `launch` (tests) replaces subprocess.run for the launcher."""
+    it now. `force` (spec 046 C2) does not wait for idle. Returns the recorded state. `launch` (tests) replaces
+    subprocess.run for the launcher."""
     tag, commit = str(tag or "").strip(), str(commit or "").strip().lower()
     if not TAG_RE.fullmatch(tag) or not SHA_RE.fullmatch(commit):
         raise UpdateError("Choose a release from the list (a version tag and its commit).")
@@ -477,9 +483,10 @@ def start(settings, *, tag: str, commit: str, by: str, launch=None) -> dict:
     logs.mkdir(parents=True, exist_ok=True)
     log_path = logs / f"update-{time.strftime('%Y%m%d-%H%M%S')}.log"
     st = {"startedAt": time.time(), "by": by, "from": __version__, "to": latest["version"], "tag": tag,
-          "commit": commit, "log": str(log_path), "waitHours": wait_hours(settings), "reported": False}
+          "commit": commit, "log": str(log_path), "waitHours": wait_hours(settings), "reported": False,
+          "force": bool(force)}
     _write_state(settings, st)
-    cmd = command_line(settings, commit=commit, log_path=log_path)
+    cmd = command_line(settings, commit=commit, log_path=log_path, force=force)
     run = launch or (lambda c: subprocess.run(c, cwd=str(d), capture_output=True, text=True, timeout=LAUNCH_TIMEOUT,
                                               stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW))
     try:
@@ -491,8 +498,8 @@ def start(settings, *, tag: str, commit: str, by: str, launch=None) -> dict:
         st["launchError"] = _first_line(out) or f"exit {rc}"
         _write_state(settings, {**st, "startedAt": 0})   # not running
         raise UpdateError("The upgrade could not be started: " + st["launchError"])
-    log.info("update: %s started the upgrade %s -> %s (%s %s), log %s", by, __version__, latest["version"], tag,
-             commit[:12], log_path)
+    log.info("update: %s started the upgrade %s -> %s (%s %s)%s, log %s", by, __version__, latest["version"], tag,
+             commit[:12], " FORCED (running chats are interrupted)" if force else "", log_path)
     return st
 
 
