@@ -37,15 +37,19 @@ def _find_goose() -> str:
     return "goose"
 
 
+IS_LINUX = sys.platform.startswith("linux")
+
+
 def sandbox_on(settings: "Settings") -> bool:
     """sandbox.enabled: true / false (also yes/no, on/off, 1/0), or "auto" (default, also when not set) = on for
-    Windows, where the sandbox exists.
+    Windows and Linux (spec 048), where the sandbox exists (MXC: wxc-exec.exe on Windows, lxc-exec + bubblewrap on
+    Linux). macOS has no backend: auto is off there.
 
     MX-7 (security review 2026-11-12): any other value (a typo such as "ture") counts as ON and is reported by
     sandbox_config_problems, so members' workers refuse to start (fail closed) instead of running unsandboxed."""
     v = _sandbox_enabled_value(settings)
     if v == "auto":
-        return IS_WINDOWS
+        return IS_WINDOWS or IS_LINUX
     return v in ("on", "invalid")
 
 
@@ -108,9 +112,15 @@ def sandbox_config_problems(settings: "Settings") -> list[str]:
     if sandbox_backend(settings) == "invalid":
         out.append(f"sandbox.backend is {settings.get('sandbox', 'backend')!r}; use one of: "
                    + ", ".join(SANDBOX_BACKENDS))
+    elif not IS_WINDOWS and sandbox_backend(settings) == "appcontainer":
+        out.append("sandbox.backend is 'appcontainer', which needs Windows; on Linux use 'mxc' (the bubblewrap "
+                   "backend of the same MXC executor)")
     if sandbox_fallback(settings) == "invalid":
         out.append(f"sandbox.fallback is {settings.get('sandbox', 'fallback')!r}; use one of: "
                    + ", ".join(SANDBOX_FALLBACKS))
+    elif not IS_WINDOWS and sandbox_fallback(settings) == "appcontainer":
+        out.append("sandbox.fallback is 'appcontainer', which needs Windows; on Linux use 'none' (MXC unavailable "
+                   "= members' agents do not start, fail closed)")
     net = str(settings.get("sandbox", "network") or "internet").strip().lower()
     if net not in ("none", "internet", "internet+lan"):
         out.append(f"sandbox.network is {net!r}; use one of: none, internet, internet+lan")

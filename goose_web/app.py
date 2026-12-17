@@ -899,8 +899,10 @@ def create_app(settings: Settings) -> Starlette:
         c.host_tools.start()
 
         def sandbox_event(action: str, w, detail: dict) -> None:
-            # spec 025: MXC fallbacks and fail-closed refusals of members' workers are audited (admin-visible)
-            db.audit(action, user=db.user_by_name(w.username), target=w.username, detail=detail, ok=False)
+            # spec 025: MXC fallbacks and fail-closed refusals of members' workers are audited (admin-visible); spec 048:
+            # sandbox.start (and sandbox.stopped) is a successful start/stop, attributed to the profile's user
+            db.audit(action, user=db.user_by_name(w.username), target=w.username, detail=detail,
+                     ok=action not in ("sandbox.unavailable", "sandbox.fallback", "sandbox.grant.failed"))
         workers.on_sandbox_event = sandbox_event
         app.state.ctx = c
         hub.start()

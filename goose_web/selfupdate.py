@@ -32,6 +32,7 @@ from typing import Any
 from . import __version__
 
 log = logging.getLogger("goose_web")
+IS_WINDOWS = os.name == "nt"      # which upgrade script: scripts/upgrade.ps1 or scripts/upgrade.sh (spec 048)
 
 DEFAULT_REPOSITORY = "GhostNet117/Goose_Web_UI"
 TAG_RE = re.compile(r"^v(\d{1,4})\.(\d{1,4})\.(\d{1,4})$")
@@ -201,15 +202,15 @@ def _git_exe() -> str:
     for d in str(os.environ.get("PATH") or "").split(os.pathsep):
         d = d.strip().strip('"')
         # re-review (R9): before Python 3.13 os.path.isabs accepts a rooted `\dir` (relative to the current drive)
-        if not d or not os.path.isabs(d) or (os.name == "nt" and not re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", d)):
+        if not d or not os.path.isabs(d) or (IS_WINDOWS and not re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", d)):
             continue
-        p = Path(d) / ("git.exe" if os.name == "nt" else "git")
+        p = Path(d) / ("git.exe" if IS_WINDOWS else "git")
         if p.is_file():
             return str(p)
     for p in (Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "cmd" / "git.exe",):
         if p.is_file():
             return str(p)
-    return "" if os.name == "nt" else (shutil.which("git") or "")
+    return "" if IS_WINDOWS else (shutil.which("git") or "")
 
 
 def _git(args: list[str], cwd: Path, timeout: float = GIT_TIMEOUT) -> tuple[int, str, str]:
@@ -237,14 +238,21 @@ def _first_line(text: str) -> str:
 
 
 def elevated() -> bool:
-    """True when this process runs with an administrator token (upgrade.ps1 refuses to run elevated)."""
-    if os.name != "nt":
-        return False
+    """True when this process runs elevated: an administrator token on Windows (upgrade.ps1 refuses to run elevated);
+    root on Linux (the gateway refuses to run as root, and upgrade.sh's git/pip would create root-owned files in the
+    clone and the venv)."""
+    if not IS_WINDOWS:
+        return hasattr(os, "geteuid") and os.geteuid() == 0
     try:
         import ctypes
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+def upgrade_script() -> Path:
+    """The upgrade script of this install: scripts/upgrade.ps1 on Windows, scripts/upgrade.sh on Linux."""
+    return install_dir() / "scripts" / ("upgrade.ps1" if IS_WINDOWS else "upgrade.sh")
 
 
 # ---------------------------------------------------------------------------------------------------- describe / check
@@ -260,15 +268,16 @@ def describe(settings) -> dict:
         return out
     if not out["enabled"]:
         return no("Updating from the browser is switched off (update.enabled: false in config.yaml).")
-    if os.name != "nt":
-        return no("Updating from the browser is available on Windows only.")
     if not repo_slug(repo):
         return no("update.repository in config.yaml is not owner/name of a repository.")
     if not (d / ".git").exists():
         return no("This installation is not a git clone of the project (its files were copied or deployed some other "
                   "way), so it cannot update itself. Update it the way it was installed.")
-    if not (d / "scripts" / "upgrade.ps1").is_file():
-        return no("scripts\\upgrade.ps1 is missing from the install folder.")
+    script = upgrade_script()
+    if not script.is_file():
+        return no(f"{script.relative_to(d)} is missing from the install folder.")
+    if not IS_WINDOWS and not shutil.which("bash"):
+        return no("bash was not found: the Linux upgrade script (scripts/upgrade.sh) runs under bash.")
     rc, o, e = _git(["remote", "get-url", "origin"], d, timeout=15)
     if rc:
         return no("The install folder has no git remote named origin (" + (_first_line(e) or f"git exit {rc}") + ").")
@@ -284,8 +293,11 @@ def describe(settings) -> dict:
         return no(f"The clone's origin is on {got_host or 'a local or network path'}, not on {want_host} "
                   "(update.host). Updates come only from update.repository on update.host.")
     if elevated():
-        return no("The gateway runs elevated, and upgrade.ps1 refuses to run elevated (files created elevated break "
-                  "Goose Web). Run scripts\\upgrade.ps1 from a normal PowerShell instead.")
+        if IS_WINDOWS:
+            return no("The gateway runs elevated, and upgrade.ps1 refuses to run elevated (files created elevated "
+                      "break Goose Web). Run scripts\\upgrade.ps1 from a normal PowerShell instead.")
+        return no("The gateway runs as root, and the update must not (it would leave root-owned files in the install "
+                  "folder and the venv). Run Goose Web as its own unprivileged account (scripts/install.sh does).")
     out["supported"] = True
     return out
 
@@ -414,11 +426,25 @@ def powershell_exe() -> str:
     return str(p)   # an absolute path: never a powershell.exe found on PATH
 
 
+def bash_exe() -> str:
+    """The bash that runs scripts/upgrade.sh (Linux): an absolute system path, never one found in the working folder."""
+    for p in ("/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"):
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return shutil.which("bash") or "/bin/bash"
+
+
 def command_line(settings, *, commit: str, log_path: Path, force: bool = False) -> list[str]:
-    """Exactly what start() runs: the installed upgrade.ps1 with the checked commit.
+    """Exactly what start() runs: the installed upgrade script with the checked commit - scripts/upgrade.ps1 under
+    PowerShell on Windows, scripts/upgrade.sh under bash on Linux (spec 048).
 
     Spec 046 C2: `force` adds -Force, so the upgrade restarts the gateway without waiting for idle (the
     administrator was told which chats that interrupts). Without it the upgrade waits up to `update.wait_hours`."""
+    if not IS_WINDOWS:
+        line = [bash_exe(), str(install_dir() / "scripts" / "upgrade.sh"), "-Ref", commit, "-Detached"]
+        if force:
+            line.append("-Force")
+        return line + ["-WaitHours", f"{wait_hours(settings):g}", "-Log", str(log_path)]
     line = [powershell_exe(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
             str(install_dir() / "scripts" / "upgrade.ps1"), "-Ref", commit, "-Detached"]
     if force:

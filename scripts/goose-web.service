@@ -1,0 +1,28 @@
+# goose-web.service - systemd unit template.
+# scripts/install.sh substitutes @USER@ (service account), @DIR@ (install folder, the git clone with .venv)
+# and @DATA@ (data folder: profiles, database, logs) and installs it as /etc/systemd/system/goose-web.service.
+#
+# Kept plain on purpose: the gateway starts each member's Goose in a bubblewrap/MXC user namespace, so
+# NoNewPrivileges=yes and PrivateUsers would break the sandbox (and PrivateTmp is left off for the relay).
+[Unit]
+Description=Goose Web gateway (multi-user Goose AI web interface)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@DIR@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@DIR@/.venv/bin/python -m goose_web --config @DATA@/profiles/_system/config.yaml serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillMode=control-group
+ProtectSystem=full
+ProtectHome=no
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

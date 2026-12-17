@@ -270,6 +270,9 @@ class Ctx:
         refused = {d for d, _ in mxc.read_dir_problems(self.settings, native)}
         read_dirs = [d for d in read_dirs if d not in refused]
         net = str(self.settings.get("sandbox", "network") or "internet").strip().lower()
+        pol_now = self.policy_for(user)
+        if str(pol_now.get("network") or "") in ("none", "internet", "internet+lan"):   # spec 048: the team's own mode
+            net = str(pol_now["network"])
         from . import relay as rl
         name = sb.container_name(str(self.settings.profiles_root), user["username"])
         # AC-6: an entry that is not host:port is left out and reported (config.sandbox_relay_problems: the log,
@@ -310,12 +313,16 @@ class Ctx:
         # and the administrator's read_dirs, in that order (not the gateway's own Python added below for relays)
         goose_dir = os.path.dirname(str(self.settings.goose_binary or ""))
         path_dirs = list(dict.fromkeys([d for d in [goose_dir, *read_dirs] if d and os.path.isabs(d)]))
-        policy = self.policy_for(user)
+        policy = pol_now
         roots = self.write_roots_for(user, policy)          # Modify
         ro_roots = self.read_roots_for(user, policy)        # spec 031: Read & execute only
         mxc_grants = sb.desired_grants(root, roots, read_dirs, self.settings.goose_binary, read_roots=ro_roots)
         if relays:   # the AppContainer relay forwarder runs on the gateway's base Python (not needed with MXC)
             read_dirs = read_dirs + [rl.python_for_container()[1]]
+        # Spec 048: folders the member may not reach at all, even inside a granted folder (policy deny_roots; DENY
+        # WINS). The MXC policy builder makes them deniedPaths (Windows and Linux); the AppContainer backend has no
+        # deny primitive (its grants are an ACL on the folder: the file API and the firewall still refuse them).
+        deny = list(getattr(roots, "deny", None) or [])
         # Spec 025: both backends' facts; the worker picks the backend at start (MXC, or the AppContainer fallback).
         # Every value is stable between calls: a changed spec marks the worker for a restart when it is quiet.
         return {"name": name, "profile_root": root, "relays": relays,
@@ -323,7 +330,7 @@ class Ctx:
                 "caps": sb.NETWORK_CAPS.get(net, sb.NETWORK_CAPS["internet"]),
                 "backend": sandbox_backend(self.settings), "config_problems": sandbox_config_problems(self.settings),
                 "network": net, "relay_targets": [r["target"] for r in relays], "mxc_grants": mxc_grants,
-                "path_dirs": path_dirs,
+                "deny": deny, "path_dirs": path_dirs,
                 # FIX mxc-asyncio-socketpair (1.26.2): the folder of Goose Web's sitecustomize.py ('' = off)
                 "python_shim": self.profiles.python_shim(user),
                 "profiles_root": str(self.settings.profiles_root), "system_dir": str(self.settings.system_dir),

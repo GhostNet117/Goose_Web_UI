@@ -388,6 +388,16 @@ class EgressProxy:
     def url(self) -> str:
         return f"http://{self.user}:{self.token}@127.0.0.1:{self.port}"
 
+    def url_plain(self) -> str:
+        """The proxy's address WITHOUT the credential (`http://127.0.0.1:<port>`). MXC on Linux refuses credentials in
+        runtimeConfig.networkProxy (spec 048: bubblewrap passes it to bwrap as a world-readable --setenv argument);
+        the credential reaches the sandboxed programs through the wrapper scripts.start_script writes instead."""
+        return f"http://127.0.0.1:{self.port}"
+
+    def credential(self) -> str:
+        """`user:token` for HTTP Basic Proxy-Authorization (what the proxy checks)."""
+        return f"{self.user}:{self.token}"
+
     async def start(self) -> "EgressProxy":
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

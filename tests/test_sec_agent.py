@@ -490,8 +490,12 @@ async def test_runtime_extension_starts_are_audited(hubenv):
         "sessionUpdate": "tool_call", "toolCallId": "t3", "title": "shell \u00b7 echo delegate"}, False)
     up._herd_from_update(st, "session/update", {
         "sessionUpdate": "tool_call", "toolCallId": "t4", "title": "extensionmanager: manage extensions"}, True)
-    ev = [a for a in audit if a[0].startswith("agent.")]
+    # spec 048: every tool call is also audited (agent.tool); the three starter actions keep their own actions
+    ev = [a for a in audit if a[0].startswith("agent.") and a[0] != "agent.tool"]
     assert [a[0] for a in ev] == ["agent.extension", "agent.delegate"]
+    tools = [a for a in audit if a[0] == "agent.tool"]
+    assert [t[2]["callId"] for t in tools] == ["t1", "t2", "t3"]
+    assert tools[0][2]["tool"] == "extensionmanager" or "extension" in str(tools[0][2]).lower()
     assert ev[0][2]["extensionName"] == "developer" and ev[0][2]["action"] == "enable"
     assert ev[1][2]["source"] == "evil" and ev[1][2]["extensions"] == ["developer"]
     assert agent_tool_event({"title": "scheduler__manage_schedule", "rawInput": {"action": "create"}})[0] == \

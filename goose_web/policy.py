@@ -18,17 +18,23 @@ BOOL_KEYS = ["recipes_edit", "skills_edit", "extensions_edit", "providers_edit",
              # spec 041: the Files page and its API (browse, download, preview, SHA-256; upload and new folder where
              # the person may write), and rename / move / delete (with the recycle folder) on top of it
              "files", "files_manage"]
-LIST_KEYS = ["allowed_modes", "allowed_providers", "allowed_models", "allowed_roots", "read_roots"]
+LIST_KEYS = ["allowed_modes", "allowed_providers", "allowed_models", "allowed_roots", "read_roots", "deny_roots"]
 # Lists that gate chatting. "*" = any value; empty = none. allowed_roots has no "*" (folders are explicit).
 # allowed_roots: extra folders the members may read AND write. read_roots (spec 031): extra folders they may only
 # read - list, open, download, chat there, let the agent read; nothing is created or changed there by a member,
-# the member's agent (held by the sandbox) or an upload.
+# the member's agent (held by the sandbox) or an upload. deny_roots (spec 048): folders - usually a sub-folder of a
+# granted one - the members may not reach at all: DENY WINS over any grant (read or write), in the file API, the chat
+# folder firewall and the MXC sandbox (deniedPaths on Windows and Linux: the denied child overrides the parent's
+# read/write grant).
 CHAT_LISTS = ["allowed_modes", "allowed_providers", "allowed_models"]
 ANY = "*"
 # Extra keys a team policy may carry besides BOOL_KEYS / LIST_KEYS / max_concurrent_runs.
 # guard: the team's prompt guard (spec 018, guard.clean_team_guard); missing = off.
 # provider_groups: provider aliases for the chat pickers (spec 033; a display rule, api._clean_provider_groups).
-TEAM_EXTRA_KEYS = ["default_provider", "default_model", "share_folder", "guard", "require_totp", "provider_groups"]
+# network (spec 048): per-team MXC network mode ("none" | "internet" | "internet+lan"); empty/missing = the
+# gateway's sandbox.network. Validated by api._clean_policy_fields.
+TEAM_EXTRA_KEYS = ["default_provider", "default_model", "share_folder", "guard", "require_totp", "provider_groups",
+                   "network"]
 # Approval modes in which Goose does not ask before every tool call: Auto never asks, Smart approve skips tools
 # annotated (or judged) read-only. A guarded team cannot use them (spec 018): the guard sees tool calls only through
 # Goose's permission requests.
@@ -166,10 +172,13 @@ LEGACY_DEFAULT_POLICY: dict[str, Any] = {
 }
 
 ADMIN_POLICY: dict[str, Any] = {**{k: True for k in BOOL_KEYS}, **{k: [ANY] for k in CHAT_LISTS},
-                                "allowed_roots": [], "read_roots": [], "max_concurrent_runs": 0, "chat_blocked": "",
-                                "code_mode": True}
+                                "allowed_roots": [], "read_roots": [], "deny_roots": [], "max_concurrent_runs": 0,
+                                "chat_blocked": "", "code_mode": True}
 
 NO_TEAM_REASON = "You are not in a team yet, so you cannot chat. Ask your administrator to add you to a team."
+# Spec 048: the network modes an MXC member's egress proxy enforces (egress.NETWORKS); a team's policy may set its
+# own mode ("network"), otherwise the gateway's sandbox.network applies.
+NETWORK_MODES = ("none", "internet", "internet+lan")
 _LIST_LABELS = {"allowed_providers": "providers", "allowed_models": "models", "allowed_modes": "approval modes"}
 _PERMISSION_LABELS = {"allow_shell": "the Shell permission", "extensions_edit": "the permission to edit extensions",
                       "schedules": "the Schedules permission"}
@@ -403,6 +412,8 @@ def effective_policy(user: dict, teams: list[dict], grants: dict | None = None, 
         pol["guard"] = clean_team_guard(tp.get("guard"))
         if isinstance(tp.get("provider_groups"), dict):     # spec 033: the member's pickers show the team's aliases
             pol["provider_groups"] = tp["provider_groups"]
+        if str(tp.get("network") or "").strip().lower() in NETWORK_MODES:   # spec 048: this team's MXC network
+            pol["network"] = str(tp["network"]).strip().lower()
     for k, v in (user.get("policy_overrides") or {}).items():
         if k in DEFAULT_POLICY:
             # a switch is on only for a real true (an override stored as "false" or "off" is off; F-6 2026-11-25)
@@ -527,7 +538,7 @@ def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set
                                              "allowed, otherwise the first allowed provider."})
     # Spec 047: a team folder or extra folder stored as a network (UNC) path before it was refused at save time.
     # It is left out of the members' folders (_split_roots) - it would be shown to them and unusable.
-    net = [str(r) for k in ("share_folder", "allowed_roots", "read_roots")
+    net = [str(r) for k in ("share_folder", "allowed_roots", "read_roots", "deny_roots")
            for r in ([p.get(k)] if k == "share_folder" else (p.get(k) or []))
            if isinstance(r, str) and network_folder_reason(r)]
     for r in dict.fromkeys(net):
@@ -535,14 +546,37 @@ def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set
             f"The folder '{r}' is a network (UNC) path, which Goose Web cannot serve: the members cannot open "
             "or write in it and it is left out of their folders. Choose a folder on a local drive (or map the "
             "share to a drive letter).")})
+    # Spec 048: denied folders (deny_roots) - a denied folder wins over every grant; one that lies inside no granted
+    # folder does nothing, which is worth saying so the administrator knows it is not the restriction they think.
+    denies = [r for r in (p.get("deny_roots") or []) if r and r != ANY and not network_folder_reason(r)]
+    if denies:
+        granted = [str(r) for r in [*(p.get("allowed_roots") or []), p.get("share_folder") or "",
+                                    p.get("team_folder") or ""] if r and r != ANY]
+        loose = [d for d in denies if not any(_same_or_inside(_plain_path(d), _plain_path(g)) for g in granted)]
+        if loose:
+            out.append({"level": "info", "text": (
+                "Denied folders outside every folder this team is granted (their own workspace and the team folder "
+                "are granted to every member): " + ", ".join(loose[:5]) + (" ..." if len(loose) > 5 else "") +
+                " - these restrict nothing today (members could not open them anyway).")})
+    if str(p.get("network") or "") in NETWORK_MODES:
+        out.append({"level": "info", "text": (
+            f"This team's sandbox network is '{p['network']}' (its own setting, instead of sandbox.network): "
+            "MXC members reach the internet" + (" and private (LAN) addresses" if p["network"] == "internet+lan"
+                                                else "") + " through their egress proxy"
+            + ("; with 'none' only the gateway's relayed services (allowed models, host tools) are reachable."
+               if p["network"] == "none" else "."))})
+    elif p.get("network"):
+        out.append({"level": "warn", "text": (
+            f"This team's network setting '{p['network']}' is not one of: " + ", ".join(NETWORK_MODES) +
+            " - the gateway's sandbox.network is used instead.")})
     if [r for r in (p.get("read_roots") or []) if r and r != ANY] and sandbox is False:
         out.append({"level": "warn", "text": (
-            "Read-only folders are set, but the sandbox is off: the members' agents then run as the gateway's Windows "
+            "Read-only folders are set, but the sandbox is off: the members' agents then run as the gateway's own "
             "account, and nothing stops an agent writing where that account can. Only the file browser and uploads "
             "are held to read-only. Switch the sandbox on (sandbox.enabled).")})
     if p.get("allow_shell"):
         out.append({"level": "warn", "text": "Shell is on: members' agents can run commands as the gateway's "
-                                             "Windows account and read other profiles (known risk)."})
+                                             "account and read other profiles (known risk)."})
     # FIX scheduler-needs-schedules (1.26.0): what the Schedules switch means for the agents
     if p.get("schedules") and not p.get("allow_shell"):
         out.append({"level": "info", "text": "Schedules is on and Shell is off: members manage schedules on the "
@@ -720,20 +754,72 @@ def canonical_dirs(params: dict) -> None:
         params["additionalDirectories"] = [canonical_dir(d) for d in params["additionalDirectories"]]
 
 
+class Roots(list):
+    """A list of folders that also knows the folders DENIED inside them (policy deny_roots, spec 048). A denied
+    folder - usually a sub-folder of a granted one - is refused everywhere a root is: the file API, the chat-folder
+    firewall (path_allowed) and the MXC sandbox (deniedPaths). A plain list works the same as before (no denies)."""
+
+    def __init__(self, items=(), deny=()):
+        super().__init__(items)
+        self.deny: list[str] = [str(d) for d in deny if d]
+
+    def __getitem__(self, key):
+        """A slice (roots[:1] in policy.check) keeps the deny list - a plain list would lose it."""
+        out = super().__getitem__(key)
+        return Roots(out, self.deny) if isinstance(key, slice) else out
+
+    def __add__(self, other):
+        return Roots([*self, *(other or [])], self.deny)
+
+    def __radd__(self, other):
+        return Roots([*(other or []), *self], self.deny)
+
+
+def roots_of(roots: Any) -> Roots:
+    """`roots` as a Roots with its deny list carried over. Every place that filters a member's roots before
+    path_allowed MUST use this - a plain list comprehension returns a plain list and drops the denies."""
+    deny = list(getattr(roots, "deny", None) or [])
+    return Roots([r for r in (roots or []) if r and "\x00" not in r], deny)
+
+
+def _hits_deny(path: str, deny: list[str]) -> bool:
+    """True if `path` is, or lies inside, any denied folder (lexical form and with links resolved)."""
+    if not deny:
+        return False
+    np, rp = _norm(path), _real(path)
+    for d in deny:
+        dn = _norm(d)
+        if _within(np, dn):
+            return True
+        dr = _real(d)
+        if rp is not None and dr is not None and _within(rp, dr):
+            return True
+    return False
+
+
+def deny_list(policy: dict) -> list[str]:
+    """The policy's deny_roots: absolute local folders, no "*", no network paths (spec 048)."""
+    return list(dict.fromkeys(str(r) for r in (policy or {}).get("deny_roots") or []
+                              if r and r != ANY and not is_unc_path(str(r))))
+
+
 def path_allowed(path: str, roots: list[str]) -> bool:
-    """True if `path` lies inside one of `roots`.
+    """True if `path` lies inside one of `roots` and inside none of their denied folders (spec 048: DENY WINS).
 
     Two checks must both pass (GW-19): the lexical one (normpath/abspath, so `..` cannot climb out) and the
     resolved one (os.path.realpath on the candidate and on every root, so a symlink or junction inside an
-    allowed root that points elsewhere cannot be used to escape).
+    allowed root that points elsewhere cannot be used to escape). `roots` may be a Roots (with its deny list).
     """
     if not path or "\x00" in path or path_too_long(path):
         return False
     if not os.path.isabs(os.path.expanduser(path)):
         return False
+    deny = list(getattr(roots, "deny", None) or [])      # before the filter below (a plain list would drop it)
     roots = [r for r in roots if r and "\x00" not in r]
     np, rp = _norm(path), _real(path)
     if rp is None:
+        return False
+    if _hits_deny(str(path), deny):
         return False
     lexical = any(_within(np, _norm(r)) for r in roots)
     if not lexical:
@@ -788,7 +874,9 @@ def folder_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
     of it, system_dir (inside or a parent of it), the native Goose roots (inside or a parent: %APPDATA%\\Block\\goose
     and every native profile), %SystemRoot%, Program Files, ProgramData, the users folder (C:\\Users), any user's
     profile folder itself, and anything inside another user's profile or inside AppData. Both the given path and
-    the path with junctions / symlinks resolved are checked."""
+    the path with junctions / symlinks resolved are checked. On Linux (spec 048): the POSIX equivalents - /,
+    /etc, /usr, /bin, /sbin, /lib... (or a parent of them), the profiles root, the system folder, the native Goose
+    root (~/.config/goose), /home and user home folders, /root, /tmp, /var, /opt, /srv, /run and the install."""
     raw = str(path or "").strip()
     if not raw or "\x00" in raw:
         return "the folder is empty"
@@ -797,6 +885,9 @@ def folder_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
     # Spec 047: a network (UNC) path or \\?\ path is not a folder this installation can serve (A-12, MX-6).
     if network_folder_reason(raw):
         return NETWORK_FOLDER_REASON
+    if os.name != "nt":
+        return _folder_grant_problem_posix(raw, profiles_root=profiles_root, system_dir=system_dir,
+                                           native_roots=native_roots, users_root=users_root, own_home=own_home)
     probe = raw[8:] if raw[:8].upper() == "\\\\?\\UNC\\" else raw[4:] if raw[:4] in ("\\\\?\\", "//?/") else raw
     drive, rest = os.path.splitdrive(probe)
     if ":" in rest:
@@ -846,9 +937,115 @@ def folder_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
     return ""
 
 
+# System trees a team folder may not be (or sit above) on Linux: they are the programs the sandbox runs, the
+# gateway's own install and the host's configuration - granting them Modify would hand a member the host.
+_POSIX_SYSTEM_ROOTS = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/dev",
+                       "/proc", "/sys", "/run", "/root", "/var", "/opt", "/srv")
+
+
+def _folder_grant_problem_posix(raw: str, *, profiles_root: str, system_dir: str = "",
+                                native_roots: list[str] | None = None, users_root: str = "",
+                                own_home: str = "") -> str:
+    """Linux branch of folder_grant_problem (spec 048): the POSIX equivalents of the Windows refusals."""
+    if not raw.startswith("/"):
+        return "the folder must be an absolute path"
+    if raw.startswith("//"):
+        return NETWORK_FOLDER_REASON
+    if ":" in raw:
+        return "the folder name contains ':'"
+    home = _plain_path(own_home or os.path.expanduser("~"))
+    users = _plain_path(users_root or os.path.dirname(home) or "/home")
+    if users in ("", "/"):         # a home folder whose parent is / (a test account at /alice): no users root
+        users = ""
+    natives = [r for r in (native_roots or []) if r]
+    natives.append(os.path.expanduser("~/.config/goose"))
+    profiles = _plain_path(profiles_root) if profiles_root else ""
+    teams = os.path.join(profiles, "_teams") if profiles else ""
+    try:
+        install_root = str(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    except Exception:
+        install_root = ""
+    cands = [_plain_path(raw)]
+    real = _real(raw)
+    if real:
+        cands.append(_plain_path(real))
+    for p in dict.fromkeys(cands):
+        if p == "/":
+            return "the root folder cannot be shared"
+        if profiles and (_same_or_inside(profiles, p) or
+                         _same_or_inside(p, profiles) and not (p != teams and _same_or_inside(p, teams))):
+            return "the profiles root, a folder inside it (other than a team folder) or a parent of it " \
+                   "cannot be shared"
+        if system_dir and (_same_or_inside(p, _plain_path(system_dir)) or _same_or_inside(_plain_path(system_dir), p)):
+            return "the Goose Web system folder (or a parent of it) cannot be shared"
+        for n in natives:
+            n = _plain_path(n)
+            if _same_or_inside(p, n) or _same_or_inside(n, p):
+                return "a native Goose profile (or a parent of it) cannot be shared"
+        if install_root:
+            ir = _plain_path(install_root)
+            if _same_or_inside(p, ir) or _same_or_inside(ir, p):
+                return "the Goose Web install folder (or a parent of it) cannot be shared"
+        for s in _POSIX_SYSTEM_ROOTS:
+            if _same_or_inside(p, s) or _same_or_inside(s, p):
+                return "system folders (/etc, /usr, /var, /opt ...) cannot be shared"
+        if home and (p == home or os.path.dirname(p) == home):
+            return "a user's home folder itself cannot be shared"
+        if users and _same_or_inside(p, users):
+            if not _same_or_inside(p, home):
+                return "folders inside another user's home folder cannot be shared"
+    return ""
+
+
+def deny_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
+                       native_roots: list[str] | None = None, own_team_folder: str = "") -> str:
+    """Why `path` must not be a team's denied folder (policy deny_roots, spec 048); "" = fine. DENY WINS everywhere,
+    so a denied folder may not be, or be a parent of, something every member needs: a drive / share / file-system
+    root, the profiles root (their workspace and team folders live below it), the Goose Web system folder, a native
+    Goose profile, or the team's own folder. A denied folder that is not inside a granted folder does no harm
+    (nothing grants it in the first place)."""
+    raw = str(path or "").strip()
+    if not raw or "\x00" in raw:
+        return "the folder is empty"
+    if network_folder_reason(raw):
+        return NETWORK_FOLDER_REASON
+    if raw[:4] in ("\\\\.\\", "//./"):
+        return "device paths are not allowed"
+    probe = raw[8:] if raw[:8].upper() == "\\\\?\\UNC\\" else raw[4:] if raw[:4] in ("\\\\?\\", "//?/") else raw
+    if not os.path.isabs(probe):
+        return "the folder must be an absolute path"
+    natives = [r for r in (native_roots or []) if r]
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        natives.append(os.path.join(os.environ["APPDATA"], "Block", "goose"))
+    if os.name != "nt":
+        natives.append(os.path.expanduser("~/.config/goose"))
+    profiles = _plain_path(profiles_root) if profiles_root else ""
+    sysd = _plain_path(system_dir) if system_dir else ""
+    team = _plain_path(own_team_folder) if own_team_folder else ""
+    cands = [_plain_path(probe)]
+    real = _real(probe)
+    if real:
+        cands.append(_plain_path(real))
+    for p in dict.fromkeys(cands):
+        if _is_drive_or_share_root(p):
+            return "a drive or share root cannot be denied (it would deny everything inside it, workspace included)"
+        if profiles and (_same_or_inside(profiles, p) or _same_or_inside(p, profiles)):
+            return "the profiles root (or a folder holding members' profiles and workspaces) cannot be denied"
+        if sysd and (_same_or_inside(sysd, p) or _same_or_inside(p, sysd)):
+            return "the Goose Web system folder cannot be denied"
+        for n in natives:
+            n = _plain_path(n)
+            if _same_or_inside(p, n) or _same_or_inside(n, p):
+                return "a native Goose profile (or a parent of it) cannot be denied"
+        if team and (_same_or_inside(team, p) or _same_or_inside(p, team)):
+            return "the team's own folder (or a folder holding it) cannot be denied - deny a sub-folder instead"
+    return ""
+
+
 def check_team_folders(policy: dict, **where: Any) -> None:
     """Raise ValueError(reason) if the team policy's allowed_roots or share_folder is a dangerous folder
-    (folder_grant_problem). For the API's team policy normaliser (api._clean_policy)."""
+    (folder_grant_problem) or a deny_roots entry would deny something every member needs (deny_grant_problem).
+    For the API's team policy normaliser (api._clean_policy)."""
     own_team_folder = str(where.pop("own_team_folder", "") or "")
     for r in [*(policy.get("allowed_roots") or []), *(policy.get("read_roots") or [])]:
         if r == ANY:
@@ -861,6 +1058,15 @@ def check_team_folders(policy: dict, **where: Any) -> None:
         why = folder_grant_problem(sf, **where)
         if why:
             raise ValueError(f"{sf}: {why}")
+    for r in policy.get("deny_roots") or []:
+        if r == ANY:
+            continue
+        why = deny_grant_problem(str(r), profiles_root=where.get("profiles_root", ""),
+                                 system_dir=where.get("system_dir", ""),
+                                 native_roots=where.get("native_roots") or [],
+                                 own_team_folder=own_team_folder)
+        if why:
+            raise ValueError(f"{r}: {why}")
     why = read_only_nesting_problem(policy.get("read_roots") or [],
                                     [*(policy.get("allowed_roots") or []), sf, own_team_folder])
     if why:
@@ -887,10 +1093,11 @@ def read_only_nesting_problem(read_roots: list, writable: list, who: str = "this
     return ""
 
 
-def _split_roots(policy: dict, workspace: str) -> tuple[list[str], list[str]]:
-    """(writable, read-only) folders of a member. READ-ONLY WINS (spec 031; review 20261119_5, R-3): a folder of
-    the team that is, or contains, a read-only folder is itself only read - a writable folder would hand its
-    write access down to the read-only one (Windows inherits the entry; the file API looks at the outer folder).
+def _split_roots(policy: dict, workspace: str) -> tuple[Roots, Roots]:
+    """(writable, read-only) folders of a member, each a Roots carrying the policy's deny list (spec 048: deny_roots
+    are refused wherever a root is - path_allowed checks them). READ-ONLY WINS (spec 031; review 20261119_5, R-3):
+    a folder of the team that is, or contains, a read-only folder is itself only read - a writable folder would hand
+    its write access down to the read-only one (Windows inherits the entry; the file API looks at the outer folder).
     The lists can meet this way when they come from different places (a person's overrides and their team), which
     no check at saving time sees. The member's own workspace is always writable. Compared as written and with
     links resolved; nothing is resolved when there is no read-only folder.
@@ -902,8 +1109,9 @@ def _split_roots(policy: dict, workspace: str) -> tuple[list[str], list[str]]:
         not is_unc_path(str(policy["team_folder"])) else []
     ro = list(dict.fromkeys(str(r) for r in policy.get("read_roots") or []
                             if r and r != ANY and not is_unc_path(str(r))))
+    deny = deny_list(policy)
     if not ro:
-        return [workspace, *team, *extra], []
+        return Roots([workspace, *team, *extra], deny), Roots([], deny)
     write, demoted = [workspace], []
     for w in [*team, *extra]:
         (demoted if read_only_nesting_problem(ro, [w]) else write).append(w)
@@ -913,25 +1121,27 @@ def _split_roots(policy: dict, workspace: str) -> tuple[list[str], list[str]]:
         if _plain_path(r) not in seen:      # one folder once, however it is spelled
             seen.add(_plain_path(r))
             read.append(r)
-    return write, read
+    return Roots(write, deny), Roots(read, deny)
 
 
-def user_write_roots(policy: dict, workspace: str) -> list[str]:
+def user_write_roots(policy: dict, workspace: str) -> Roots:
     """The folders a member may read AND write: own workspace, the team's shared folder, then the team's extra
-    folders ("*" is never a folder) - without any that is, or contains, a read-only folder (_split_roots)."""
+    folders ("*" is never a folder) - without any that is, or contains, a read-only folder (_split_roots). A Roots
+    with the policy's deny list (spec 048)."""
     return _split_roots(policy, workspace)[0]
 
 
-def user_read_roots(policy: dict, workspace: str = "") -> list[str]:
+def user_read_roots(policy: dict, workspace: str = "") -> Roots:
     """The folders a member may only read (spec 031): the read-only folders, and any folder that would be writable
     but is, or contains, one of them."""
     return _split_roots(policy, workspace)[1]
 
 
-def user_roots(policy: dict, workspace: str) -> list[str]:
+def user_roots(policy: dict, workspace: str) -> Roots:
     """Every folder a member may be in: the writable ones first (the workspace is always the first), then the
-    read-only ones. What may be WRITTEN is user_write_roots."""
-    return [*user_write_roots(policy, workspace), *user_read_roots(policy, workspace)]
+    read-only ones. What may be WRITTEN is user_write_roots. A Roots with the policy's deny list (spec 048)."""
+    w, r = _split_roots(policy, workspace)
+    return Roots([*w, *r], w.deny)
 
 
 def _ext_name(ext: dict | None) -> str:

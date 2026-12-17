@@ -69,13 +69,15 @@ def _tls_override(settings, readonly: bool = False) -> dict | None:
     return v if isinstance(v, dict) else None
 
 
-WINDOWS_ONLY = ("Goose Web runs on Windows only: Linux and macOS have no per-user sandbox yet, so team members' "
+WINDOWS_ONLY = ("Goose Web runs on Windows and Linux only: macOS has no per-user sandbox yet, so team members' "
                 "agents would share this account with full access to every profile. See docs/ADMINISTRATION.md "
                 "section 2. Releases up to 1.12.0 ran on Linux and macOS but are unsupported.")
+# Spec 048: Linux is supported (MXC's bubblewrap backend + egress proxy, scripts/install.sh, scripts/upgrade.sh).
+# Only macOS (and other platforms) are refused.
 
 
 def platform_supported() -> bool:
-    return sys.platform == "win32"
+    return sys.platform == "win32" or sys.platform.startswith("linux")
 
 
 def _apply_priority(settings) -> dict | None:
@@ -424,15 +426,22 @@ def _print_sandbox_summary(settings, refresh: bool = True) -> bool:
         inst = m.get("installed") or {}
         print(f"[{'OK' if m['available'] else '!!'}] MXC: {'available' if m['available'] else 'UNAVAILABLE'}"
               + ("" if m["available"] else f" - {m['reason']}"))
-        print(f"     executor: {m['exe']} (pinned wxc-exec {m['version']} from {mxc.MXC_PIN['package']}, request "
-              f"contract {m['contract']}" + (f", installed {inst.get('installed')}" if inst.get("installed") else "")
-              + ")")
-        if sig:
+        print(f"     executor: {m['exe']} (pinned {mxc.MXC_PIN['exe']} {m['version']} from {mxc.MXC_PIN['package']}, "
+              f"request contract {m['contract']}"
+              + (f", installed {inst.get('installed')}" if inst.get("installed") else "") + ")")
+        if sig and mxc.IS_WINDOWS:
             print(f"     signature: {sig.get('status')} - {sig.get('subject') or '-'}")
         probe = m.get("probe") or {}
-        print(f"     Windows build: {m['build']} (MXC needs {mxc.MIN_BUILD[0]}.{mxc.MIN_BUILD[1]}+); probe: "
-              + (f"tier {probe.get('tier')}" + (f", warnings {probe.get('warnings')}" if probe.get("warnings") else "")
-                 if probe else "not run"))
+        if mxc.IS_WINDOWS:
+            print(f"     Windows build: {m['build']} (MXC needs {mxc.MIN_BUILD[0]}.{mxc.MIN_BUILD[1]}+); probe: "
+                  + (f"tier {probe.get('tier')}" + (f", warnings {probe.get('warnings')}" if probe.get("warnings") else "")
+                     if probe else "not run"))
+        else:
+            caps = ", ".join(str(c) for c in (probe.get("capabilities") or [])) or "-"
+            print(f"     Linux kernel: {m['build']}; bubblewrap backend: "
+                  + ("yes" if probe.get("bubblewrap") else "NO") + f"; capabilities: {caps}")
+            ap = mxc.apparmor_problem()
+            print("     AppArmor (apparmor_restrict_unprivileged_userns): " + ("ok" if not ap else f"PROBLEM: {ap}"))
     print(f"Egress proxy (MXC): one per member on 127.0.0.1 (OS-assigned port, per-member credential); at most "
           f"{settings.get('sandbox', 'proxy_max_connections')} connections per member, idle timeout "
           f"{settings.get('sandbox', 'proxy_idle_seconds')} s; running proxies: Admin > System")
@@ -480,6 +489,10 @@ def cmd_sandbox(args, settings) -> int:
         return 0
     if args.action == "devices":
         # the two kernel devices a container needs and Windows Server keeps closed to it (sandbox.DEVICES)
+        if not sb.IS_WINDOWS:
+            print("sandbox devices applies to the AppContainer backend on Windows only; the MXC backend on Linux "
+                  "needs no device grants (it uses unprivileged user namespaces).")
+            return 0
         if (args.user or "status") not in ("status", "grant"):
             print("usage: goose-web sandbox devices [status | grant]", file=sys.stderr)
             return 2
@@ -1343,9 +1356,14 @@ def cmd_check(args, settings) -> int:
             line("sandbox", f"backend {sm['backend']}: isolated non-admin workers will NOT start (fail closed): "
                  f"{sm['reason']}. See goose-web sandbox status; MXC: goose-web sandbox install-mxc", False)
         elif sm["backend"] == "mxc" and m.get("available"):
-            line("sandbox", f"on: isolated non-admin workers run in MXC (wxc-exec {m.get('version')}, probe "
-                 f"{(m.get('probe') or {}).get('tier')}, Windows {m.get('build')}); network through per-member "
-                 "egress proxies")
+            if mxc.IS_WINDOWS:
+                line("sandbox", f"on: isolated non-admin workers run in MXC (wxc-exec {m.get('version')}, probe "
+                     f"{(m.get('probe') or {}).get('tier')}, Windows {m.get('build')}); network through per-member "
+                     "egress proxies")
+            else:
+                caps = ", ".join(str(c) for c in ((m.get("probe") or {}).get("capabilities") or [])) or "-"
+                line("sandbox", f"on: isolated non-admin workers run in MXC (lxc-exec {m.get('version')}, bubblewrap "
+                     f"backend, {m.get('build')}, {caps}); network through per-member egress proxies")
         elif sm["backend"] == "mxc":
             print(f"[--] sandbox: {sm['reason']}")
         else:
@@ -1728,7 +1746,8 @@ def _main(argv: list[str] | None = None) -> int:
     sec.add_argument("action", choices=["status", "on", "off", "rotate-tokens"])
     upd = sub.add_parser("update", help="updates from the configured repository (spec 044): check = the newest release "
                                         "and whether it is newer; status = the last update started from the browser. "
-                                        "To update, use Admin > Settings > Updates or scripts\\upgrade.ps1")
+                                        "To update, use Admin > Settings > Updates or "
+                                        + ("scripts\\upgrade.ps1" if sys.platform == "win32" else "scripts/upgrade.sh"))
     upd.add_argument("action", choices=["check", "status"])
     sub.add_parser("check", help="diagnostics")
     sub.add_parser("version")

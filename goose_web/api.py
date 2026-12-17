@@ -701,7 +701,7 @@ def _check_path(c: Ctx, u: dict, p: str, write: bool = False) -> Path:
         raise HTTPError(400, "bad_path", f"That path is longer than {acp_policy.MAX_PATH_CHARS} characters or has "
                                          f"more than {acp_policy.MAX_PATH_PARTS} levels")
     if not p or not c.path_ok(u, p):
-        raise HTTPError(403, "path_forbidden", "That folder is outside your allowed folders")
+        raise HTTPError(403, "path_forbidden", "That folder is outside your allowed folders (or is a denied folder)")
     if write and not c.path_ok(u, p, write=True):
         raise HTTPError(403, "read_only_folder", "Your team may only read this folder; nothing can be created or "
                                                  "changed in it.")
@@ -1435,8 +1435,9 @@ async def admin_user(request: Request):
         bad = [k for k in BOOL_KEYS if k in ov and not isinstance(ov[k], bool)]
         if bad:
             raise HTTPError(400, "bad_request", f"policyOverrides.{bad[0]} must be true or false (without quotes)")
-        # the folder lists of one person's overrides are held to the rules of a team's (C-11, spec 031)
-        folders = {k: ov[k] for k in ("allowed_roots", "read_roots") if k in ov}
+        # the folder lists of one person's overrides are held to the rules of a team's (C-11, spec 031; deny_roots
+        # spec 048)
+        folders = {k: ov[k] for k in ("allowed_roots", "read_roots", "deny_roots") if k in ov}
         if folders:
             ov.update(_clean_policy({**folders}, c))
             # ... and a read-only folder must not lie inside what this person may write through their team
@@ -1620,7 +1621,7 @@ def _clean_policy_fields(p: dict) -> dict:
             v = [str(x).strip() for x in (v or []) if str(x).strip()][:200]
             if k in CHAT_LISTS and ANY in v:
                 v = [ANY]                     # "Any" makes the rest of the list meaningless
-            if k in ("allowed_roots", "read_roots"):
+            if k in ("allowed_roots", "read_roots", "deny_roots"):
                 bad = [r for r in v if r == ANY or not os.path.isabs(r)]
                 if bad:
                     raise HTTPError(400, "bad_folder", f"Extra folders must be absolute paths: {bad[0]}")
@@ -1630,6 +1631,20 @@ def _clean_policy_fields(p: dict) -> dict:
         # spec 031: the same folder in both lists is read-only (the lesser access), whatever order they came in
         ro = {os.path.normcase(os.path.normpath(r)) for r in out["read_roots"]}
         out["allowed_roots"] = [r for r in out["allowed_roots"] if os.path.normcase(os.path.normpath(r)) not in ro]
+    if out.get("deny_roots"):
+        # spec 048: DENY WINS - a folder that is both denied and granted is denied: it is taken out of the grant lists
+        # (a denied SUB-folder of a granted one stays: the parent stays granted, the deny overrides it for the child)
+        dn = {os.path.normcase(os.path.normpath(r)) for r in out["deny_roots"]}
+        for k in ("allowed_roots", "read_roots"):
+            if out.get(k):
+                out[k] = [r for r in out[k] if os.path.normcase(os.path.normpath(r)) not in dn]
+    if "network" in p:
+        net = str(p.get("network") or "").strip().lower()[:20]
+        if net:
+            if net not in acp_policy.NETWORK_MODES:
+                raise HTTPError(400, "bad_network", f"network must be one of: {', '.join(acp_policy.NETWORK_MODES)} "
+                                                    "(or empty for the gateway's sandbox.network)")
+            out["network"] = net
     if p.get("max_concurrent_runs") not in (None, ""):
         out["max_concurrent_runs"] = max(0, min(100, int(p.get("max_concurrent_runs") or 0)))
     for k in ("default_provider", "default_model"):

@@ -714,12 +714,16 @@ def _pin(c, u: dict, src: Path, dest_dir: Any, dest_real: str = "") -> _Pin:
 
 def _resolved_ok(c, u: dict, real: str) -> bool:
     """A resolved folder (no links, no `..`) the person may write: inside one of their writable folders as those
-    resolve (a team folder may sit behind a junction), never the system folder or a UNC path."""
+    resolve (a team folder may sit behind a junction), never the system folder or a UNC path, and never inside a
+    denied folder (spec 048: deny_roots wins over the grant of their parent)."""
     if not real or security.is_unc_path(real) or c.in_system_dir(real):
         return False
     if u["role"] == "admin":
         return os.path.isabs(real)
-    roots = [_real(r) for r in c.write_roots_for(u)]
+    wr = c.write_roots_for(u)
+    if pol._hits_deny(real, list(getattr(wr, "deny", None) or [])):
+        return False
+    roots = [_real(r) for r in wr]
     return any(r and (real == r or real.startswith(r.rstrip("\\/") + os.sep)) for r in roots)
 
 
@@ -1293,6 +1297,10 @@ async def list_route(request: Request):
         raise HTTPError(403, "denied", "Access denied by the file system")
     except (FileNotFoundError, NotADirectoryError):
         raise HTTPError(404, "not_found", "Folder not found")
+
+    deny = list(getattr(c.roots_for(u, policy), "deny", None) or [])      # spec 048: denied sub-folders are hidden
+    if deny:
+        entries = [x for x in entries if not pol._hits_deny(x["path"], deny)]
 
     def by(x):
         return x["name"].casefold() if sort == "name" else (x[sort], x["name"].casefold())

@@ -46,6 +46,10 @@ NATIVE_SECURITY_ENV = {"SECURITY_PROMPT_ENABLED_OVERRIDE"}
 SANDBOX_ENV_ALLOW = ("SystemRoot", "windir", "SystemDrive", "ComSpec", "PATHEXT", "PATH", "OS",
                      "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL",
                      "PROCESSOR_REVISION", "LOCALAPPDATA")
+# Linux (spec 048): the same allow-list idea - the system facts a program in the bubblewrap sandbox needs, and
+# nothing of the gateway's own environment (no secrets). PATH is completed below with the goose folder and read_dirs.
+SANDBOX_ENV_ALLOW_LINUX = ("PATH", "LANG", "LC_ALL", "LANGUAGE", "TERM", "TZ")
+LINUX_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Same value as profiles.GW_HINTS_FILENAME (kept here so workers.py does not import profiles).
 ISOLATED_HINTS_FILENAME = ".goose-web-hints.md"
 
@@ -494,10 +498,22 @@ class WorkerManager:
         downloads a Python nor links (spec 036: UV_PYTHON_DOWNLOADS, UV_LINK_MODE).
         Then goose.extra_env (admin-controlled) on top."""
         env: dict[str, str] = {}
-        for k in SANDBOX_ENV_ALLOW:
-            v = os.environ.get(k)
-            if v is not None:
-                env[k] = v
+        if IS_WINDOWS:
+            for k in SANDBOX_ENV_ALLOW:
+                v = os.environ.get(k)
+                if v is not None:
+                    env[k] = v
+        else:
+            # Linux (spec 048): the same allow-list idea. PATH is the fixed system PATH, completed below with the
+            # goose folder and sandbox.read_dirs; HOME and the caches are set inside the profile below; LANG/TERM/TZ
+            # are passed only when harmless. USER/LOGNAME are the gateway's account, not the member's - they are not
+            # passed (the container runs as the gateway's unprivileged user anyway).
+            env["PATH"] = LINUX_DEFAULT_PATH
+            for k in SANDBOX_ENV_ALLOW_LINUX:
+                v = os.environ.get(k)
+                if v is not None and k != "PATH":
+                    env[k] = v
+            env.setdefault("LANG", "C.UTF-8")
         for k in _ISOLATION_KEEP - {"GOOSE_DISABLE_KEYRING"}:
             if os.environ.get(k) is not None:
                 env[k] = os.environ[k]
@@ -534,9 +550,17 @@ class WorkerManager:
                     env[ep_key] = ep.replace(f"//{r['target']}/", f"//{r['listen']}/", 1)
                     break
         # The container cannot reach the account's home, TEMP or caches: keep them in the profile (granted Modify).
-        for k, sub in (("TEMP", "tmp"), ("TMP", "tmp"), ("UV_CACHE_DIR", "cache/uv"), ("PIP_CACHE_DIR", "cache/pip"),
-                       ("npm_config_cache", "cache/npm"), ("XDG_CACHE_HOME", "cache"),
-                       ("APPDATA", "appdata/Roaming"), ("USERPROFILE", ""), ("HOME", "")):
+        pairs = [("TEMP", "tmp"), ("TMP", "tmp"), ("UV_CACHE_DIR", "cache/uv"), ("PIP_CACHE_DIR", "cache/pip"),
+                 ("npm_config_cache", "cache/npm"), ("XDG_CACHE_HOME", "cache"),
+                 ("APPDATA", "appdata/Roaming"), ("USERPROFILE", ""), ("HOME", "")]
+        if not IS_WINDOWS:
+            # Linux: HOME is the profile (Goose keeps ~/.config/goose - GOOSE_PATH_ROOT names it, but tools use HOME);
+            # XDG_CONFIG_HOME / XDG_DATA_HOME / XDG_STATE_HOME stay inside the profile too.
+            pairs = [("TMPDIR", "tmp"), ("TMP", "tmp"), ("TEMP", "tmp"), ("UV_CACHE_DIR", "cache/uv"),
+                     ("PIP_CACHE_DIR", "cache/pip"), ("npm_config_cache", "cache/npm"), ("XDG_CACHE_HOME", "cache"),
+                     ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"),
+                     ("HOME", "")]
+        for k, sub in pairs:
             d = os.path.join(root, *[s for s in sub.split("/") if s])
             os.makedirs(d, exist_ok=True)
             env[k] = d
@@ -672,6 +696,15 @@ class WorkerManager:
             except Exception:
                 log.exception("sandbox event %s", action)
 
+    def _sandbox_started(self, w: Worker, detail: dict) -> None:
+        """Spec 048: a sandboxed worker came up - audit `sandbox.start` with the user, the container name and the
+        policy's counts, so an MXC container (which runs under the gateway's service account) is tied to the
+        person whose profile it serves. Never fails the start."""
+        try:
+            self._sandbox_event("sandbox.start", w, detail)
+        except Exception:
+            log.exception("sandbox start audit")
+
     def _fail_closed(self, w: Worker, reason: str) -> None:
         """Spec 025 R3: the worker is not started; never run a member's agent unsandboxed."""
         from .activity import clean_text
@@ -779,6 +812,9 @@ class WorkerManager:
         w.port, w.secret = 0, ""
         w.state, w.started_at, w.restart_pending, w.last_error = "ready", time.time(), False, ""
         log.info("worker %s ready in sandbox %s (pid %s, scheduler=%s)", w.key, spec["name"], w.proc.pid, w.scheduler)
+        self._sandbox_started(w, {"backend": "appcontainer", "container": spec["name"], "containerSid": state["sid"],
+                                  "pid": w.proc.pid, "scheduler": bool(w.scheduler),
+                                  "grants": len(grants), "log": f"worker-{w.key}.log"})
 
     async def _start_mxc(self, w: Worker) -> None:
         """Spec 025: `goose acp` inside an MXC process container (wxc-exec + a policy built from the member's sandbox
@@ -822,6 +858,14 @@ class WorkerManager:
                 log.warning("sandbox mxc: %s: hard-link scan of the member's folders stopped after %s entries / %.0f s;"
                             " starting anyway (scanned again at the next start)", w.username, seen,
                             mxc.HARDLINK_SCAN_SECONDS)
+        # Spec 048: deny_roots (deny-wins over any grant) become deniedPaths; checked like the grants (a denied
+        # folder that is protected, or that would hide the member's own profile, is dropped and reported).
+        denies, deny_refused = mxc.filter_denies(
+            spec.get("deny") or [], profile_root=spec["profile_root"], profiles_root=spec["profiles_root"],
+            system_dir=spec["system_dir"], protected_write=spec.get("protected_write") or [],
+            protected_any=spec.get("protected_any") or [])
+        for p, why in deny_refused:
+            log.warning("sandbox mxc: %s: denied folder %s refused: %s", w.username, p, why)
         network = spec.get("network") or "internet"
         targets = list(spec.get("relay_targets") or [])
         proxy_url = ""
@@ -832,6 +876,7 @@ class WorkerManager:
                 self._fail_closed(w, f"sandbox unavailable (MXC): the egress proxy could not start: {e}")
             proxy_url, w.proxy_port = proxy.url(), proxy.port
         else:
+            proxy = None
             await self.proxies.drop(w.key)
             w.proxy_port = 0
         args = [self.s.goose_binary, "acp"]
@@ -841,17 +886,29 @@ class WorkerManager:
         env = self._sandbox_env(w, "mxc")
         if proxy_url:     # FIX mxc-asyncio-socketpair: Python's socket pairs through the proxy ('' = off)
             env = with_python_shim(env, str(spec.get("python_shim") or ""))
-        policy = mxc.build_policy(command=args, cwd=cwd, env=env, grants=grants, proxy_url=proxy_url,
-                                  system_drive=os.environ.get("SystemDrive", "C:"))
+        policy_url = proxy_url
+        if not IS_WINDOWS and proxy_url:
+            # Spec 048: bubblewrap refuses credentials in runtimeConfig.networkProxy (world-readable bwrap args).
+            # The policy names the proxy WITHOUT credentials; the wrapper here adds the per-start credential to the
+            # proxy variables MXC sets and execs the agent.
+            wrapper = await asyncio.to_thread(mxc.proxy_wrapper, spec["profile_root"], proxy.credential(), proxy.port)
+            if not wrapper:
+                self._fail_closed(w, "sandbox unavailable (MXC): the Linux proxy wrapper could not be written into "
+                                     "the member's profile (a link there, or the disk is full)")
+            policy_url = proxy.url_plain()
+            args = ["/bin/sh", wrapper, *args]
+        policy = mxc.build_policy(command=args, cwd=cwd, env=env, grants=grants, proxy_url=policy_url,
+                                  system_drive=os.environ.get("SystemDrive", "C:"), denied=denies)
         pfile = state_dir / "mxc" / f"{spec['name']}.json"
         await asyncio.to_thread(mxc.write_policy, pfile, policy)
         logp = self.log_dir / f"worker-{w.key}.log"
         rotate_log(logp)
         logf = open_append_log(logp)
         marker = (f"\n==== {time.strftime('%Y-%m-%d %H:%M:%S')} start {' '.join(args[1:])} (sandbox mxc {spec['name']}, "
-                  f"wxc-exec {mxc.MXC_PIN['version']}, network {network}, proxy "
+                  f"{mxc.MXC_PIN['exe']} {mxc.MXC_PIN['version']}, network {network}, proxy "
                   f"{'127.0.0.1:' + str(w.proxy_port) if proxy_url else 'none'}, {len(policy['filesystem']['readwritePaths'])} "
-                  f"read/write + {len(policy['filesystem']['readonlyPaths'])} read-only folders) root={w.path_root}\n")
+                  f"read/write + {len(policy['filesystem']['readonlyPaths'])} read-only"
+                  + (f" + {len(denies)} denied" if denies else "") + f" folders) root={w.path_root}\n")
         logf.write(marker.encode())
         self._close_job(w)
         w.job = _Job()       # the worker's own job (wxc-exec and the container's processes), nested in self.job
@@ -876,6 +933,14 @@ class WorkerManager:
         w.state, w.started_at, w.restart_pending, w.last_error = "ready", time.time(), False, ""
         log.info("worker %s ready in MXC sandbox %s (pid %s, proxy %s, scheduler=%s)", w.key, spec["name"], w.proc.pid,
                  w.proxy_port or "none", w.scheduler)
+        # Spec 048 (logging): the container start is audited with the person it belongs to - the container runs under
+        # the gateway's service account, so this record is what ties it (and every agent.tool inside it) to the user.
+        self._sandbox_started(w, {
+            "backend": "mxc", "container": spec["name"], "pid": w.proc.pid, "network": network,
+            "proxyPort": w.proxy_port or 0, "scheduler": bool(w.scheduler),
+            "readwritePaths": len(policy["filesystem"]["readwritePaths"]),
+            "readonlyPaths": len(policy["filesystem"]["readonlyPaths"]), "deniedPaths": len(denies),
+            "policyFile": str(pfile), "log": f"worker-{w.key}.log"})
 
     async def _back_to_mxc(self, w: Worker) -> bool:
         """A worker that started on the AppContainer fallback is marked for a restart (when no run is active) once

@@ -9,16 +9,23 @@ This module is a thin façade over the two updaters, so the page and the API hav
     status(settings)              -> both states (progress lines included)
     start(settings, product=..., force=...) -> the product's own start()
 
-Nothing here knows how an update is performed: `selfupdate` runs scripts\\upgrade.ps1 and `gooseupdate` runs the
-box's goose installer. `force` means "do not wait for idle" in both, and both record that it was forced.
+Nothing here knows how an update is performed: `selfupdate` runs scripts\\upgrade.ps1 (Windows; scripts/upgrade.sh
+on Linux, spec 048) and `gooseupdate` runs the box's goose installer (Windows only - on Linux the Goose half is
+listed with the reason it cannot update from here). `force` means "do not wait for idle" in both, and both record
+that it was forced.
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from . import gooseupdate, selfupdate
 
 PRODUCTS = ("web", "goose")
+IS_WINDOWS = os.name == "nt"
+GOOSE_LINUX_REASON = ("Updating the Goose binary from the browser is available on Windows only (spec 046 C runs the "
+                      "box's goose installer script). On Linux, install goose with its own installer and point "
+                      "goose.binary in config.yaml at it.")
 
 
 class UpdatesError(RuntimeError):
@@ -38,6 +45,9 @@ def describe(settings) -> dict:
              ((f"The goose installer was not found ({gcfg['script']})." if gcfg["script"] else
                "No goose installer is configured (goose_update.script).") if not gcfg["exists"] else
               f"{gcfg['programDir']} is not writable by the gateway's account (precondition P16).")}
+    if not IS_WINDOWS:
+        # spec 048: the Goose half (gooseupdate) is the Windows box installer; on Linux it stays listed with why
+        goose = {**goose, "supported": False, "reason": GOOSE_LINUX_REASON}
     return {"products": list(PRODUCTS), "web": web, "goose": goose}
 
 
@@ -61,6 +71,8 @@ def start(settings, *, product: str, by: str, launch=None, force: bool = False, 
     if p == "web":
         return selfupdate.start(settings, tag=what.get("tag", ""), commit=what.get("commit", ""), by=by,
                                 launch=launch, force=force)
+    if not IS_WINDOWS:
+        raise UpdatesError(GOOSE_LINUX_REASON)
     return gooseupdate.start(settings, version=what.get("version", ""), by=by, launch=launch, force=force)
 
 

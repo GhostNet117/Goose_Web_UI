@@ -337,26 +337,33 @@ function userProviders(u) {
   return box;
 }
 
-// Spec 031: a team's extra folders, one row each. The switch says whether the members (and their agents) may
-// write there; off = read only. Stored as two lists: allowed_roots (read and write) and read_roots.
-function folderList(rw, ro) {
-  const rows = [...(rw || []).map((p) => ({ path: p, write: true })), ...(ro || []).map((p) => ({ path: p, write: false }))];
+// Spec 031 + spec 048: a team's extra folders, one row each. Three accesses: write (allowed_roots: read and
+// write), read (read_roots: read only) and deny (deny_roots: no access at all - DENY WINS over any grant, also for a
+// sub-folder of a folder that is read or written). `deny` is optional (older callers pass two lists).
+function folderList(rw, ro, deny) {
+  const rows = [...(rw || []).map((p) => ({ path: p, access: 'write' })), ...(ro || []).map((p) => ({ path: p, access: 'read' })),
+    ...(deny || []).map((p) => ({ path: p, access: 'deny' }))];
   const box = h('div', { class: 'stack-sm folder-list' });
+  const NEXT = { write: 'read', read: 'deny', deny: 'write' };
+  const LABEL = { write: 'Members may write here', read: 'Read only', deny: 'Denied (no access)' };
   const draw = () => box.replaceChildren(
     ...rows.map((r, i) => {
       const inp = input({ value: r.path, class: 'inp mono', placeholder: 'D:\\Shared\\Knowledge', 'aria-label': 'Folder path' });
       // taken when the field is left or Enter is pressed - not letter by letter: a half-typed path that happens to
       // name a folder (D:\\Data on the way to D:\\Data\\Team) must never be given to anyone
       inp.addEventListener('change', () => { r.path = inp.value.trim(); inp.value = r.path; });
-      return h('div', { class: 'row folder-row', 'data-access': r.write ? 'write' : 'read' }, h('div', { class: 'grow' }, inp),
-        toggle(r.write, (v) => { r.write = v; draw(); }, { text: r.write ? 'Members may write here' : 'Read only', label: 'Members may write in ' + (r.path || 'this folder') }),
+      const acc = r.access || 'read';
+      return h('div', { class: 'row folder-row', 'data-access': acc }, h('div', { class: 'grow' }, inp),
+        toggle(acc, (v) => { r.access = v ? 'write' : 'read'; draw(); }, { text: LABEL[acc] || LABEL.read, label: 'Access of members to ' + (r.path || 'this folder') }),
+        btn(acc === 'deny' ? 'Denied' : acc === 'write' ? 'Write' : 'Read', () => { r.access = NEXT[acc] || 'read'; draw(); },
+          { size: 'sm', variant: acc === 'deny' ? 'danger-soft' : 'ghost', title: 'Switch access: write (read and write) -> read only -> denied (no access at all, also inside a granted folder)' }),
         iconBtn('x', 'Remove this folder', () => { rows.splice(i, 1); draw(); }));
     }),
     rows.length ? null : h('div', { class: 'muted small' }, 'No extra folders.'),
-    h('div', null, btn('Add folder', () => { rows.push({ path: '', write: false }); draw(); const all = box.querySelectorAll('input.inp'); if (all.length) all[all.length - 1].focus(); }, { size: 'sm', icon: 'plus', variant: 'ghost' })));
+    h('div', null, btn('Add folder', () => { rows.push({ path: '', access: 'read' }); draw(); const all = box.querySelectorAll('input.inp'); if (all.length) all[all.length - 1].focus(); }, { size: 'sm', icon: 'plus', variant: 'ghost' })));
   draw();
-  const list = (w) => [...new Set(rows.filter((r) => r.write === w).map((r) => r.path.trim()).filter(Boolean))];
-  return { el: box, get: () => ({ write: list(true), read: list(false) }) };
+  const list = (a) => [...new Set(rows.filter((r) => (r.access || 'read') === a).map((r) => r.path.trim()).filter(Boolean))];
+  return { el: box, get: () => ({ write: list('write'), read: list('read'), deny: list('deny') }) };
 }
 
 // Spec 033: the providers of a team in ONE list, one switch per provider.
@@ -579,7 +586,14 @@ function teamsTab(body) {
       give: (id, item) => giveProvider(id, item), take: (id, item) => takeProvider(id, item), fromOther: () => libraryPicker(t, loadItems, 'provider', () => teamItems) });
     const modes = anyList('Allowed approval modes', pol.allowed_modes, 'Approve = ask before every tool call (the only mode the prompt guard can see); Auto and Smart approve run tools without asking.', MODE_CHOICES);
     const share = input({ value: pol.share_folder || '', placeholder: t.teamFolder || '' });
-    const folders = folderList(pol.allowed_roots, pol.read_roots);
+    const folders = folderList(pol.allowed_roots, pol.read_roots, pol.deny_roots);
+    // spec 048: the team's own MXC network mode (empty = the gateway's sandbox.network)
+    const netSel = select([
+      { value: '', label: 'Gateway default (sandbox.network)' },
+      { value: 'none', label: 'No network - only relayed services (allowed models, host tools)' },
+      { value: 'internet', label: 'Internet only (no private / LAN addresses)' },
+      { value: 'internet+lan', label: 'Internet + private (LAN) addresses' },
+    ], pol.network || '', { class: 'inp' });
     const maxRuns = input({ type: 'number', min: '0', value: pol.max_concurrent_runs ?? '', placeholder: '3', class: 'inp inp-sm' });
     const members = multiPick(users.filter((u) => u.role !== 'admin' || (t.members || []).includes(u.id)).map((u) => ({ value: u.id, label: u.displayName || u.username, sub: u.username + (u.team && u.team !== t.id ? ' · now in ' + teamName(u.team) + ' (moves here)' : '') })), t.members || [], { empty: 'No users' });
     const hp = multiPick(hints.map((x) => ({ value: x.id, label: x.name, sub: x.description || '' })), t.hints || [], { empty: 'Hints library is empty' });
@@ -619,8 +633,9 @@ function teamsTab(body) {
       const sel = pm.get(); const fl = folders.get();
       return { name: name.value.trim(), description: desc.value.trim(),
         policy: { ...pol, allowed_providers: sel.providers, allowed_models: sel.models, allowed_modes: modes.get(),
-          allowed_roots: fl.write, read_roots: fl.read, provider_groups: sel.groups,
+          allowed_roots: fl.write, read_roots: fl.read, deny_roots: fl.deny, provider_groups: sel.groups,
           default_provider: sel.defaultProvider, default_model: sel.defaultModel, share_folder: share.value.trim(),
+          network: netSel.value || '',
           max_concurrent_runs: maxRuns.value === '' ? null : Number(maxRuns.value), guard: ge.get() },
         members: members.get(), hints: hp.get() };
     };
@@ -699,7 +714,7 @@ function teamsTab(body) {
       if (g.id === 'hints') parts.unshift(field('Team hints', hp.el, 'Team hints come last in every member\'s hints and take precedence over personal hints.'));
       if (g.id === 'models') parts.unshift(pm.el);
       if (g.id === 'modes') parts.push(modes.el);
-      if (g.id === 'folders') parts.push(h('div', { class: 'stack-sm' }, h('div', { class: 'muted small' }, 'Members can always reach their own workspace and the team folder. Nothing else unless listed here.'), field('Team folder', share, 'Shared by all members. Leave empty for the default: ' + (t.teamFolder || '')), field('Extra folders', folders.el, 'Absolute paths. "Members may write here" on: the members and their agents can change the folder. Off = read only: they can open it, start a chat there and let the agent read it; nothing is created or changed in it, and files cannot be attached to a chat that works there. A read-only folder cannot lie inside a folder this team can write.'), field('Max concurrent runs', maxRuns, 'Per user. Empty = the default (3). 0 = unlimited.')));
+      if (g.id === 'folders') parts.push(h('div', { class: 'stack-sm' }, h('div', { class: 'muted small' }, 'Members can always reach their own workspace and the team folder. Nothing else unless listed here.'), field('Team folder', share, 'Shared by all members. Leave empty for the default: ' + (t.teamFolder || '')), field('Extra folders', folders.el, 'Absolute paths. Write: the members and their agents can change the folder (and every sub-folder, including ones made later). Read: they can open it, start a chat there and let the agent read it; nothing is created or changed in it, and files cannot be attached to a chat that works there. Denied: no access at all - DENY WINS over any read or write grant, also for a sub-folder of a folder this team is given (use it to take one sub-folder away while the rest stays shared). In the MXC sandbox the deny is enforced by MXC itself (deniedPaths, Windows and Linux); a read-only folder cannot lie inside a folder this team can write.'), field('Sandbox network (this team)', netSel, 'MXC sandbox members only. Empty = the gateway\'s sandbox.network. None = no internet at all, only the gateway\'s relayed local services (the model gateway, host tools, sandbox.relays). Internet = public addresses only. Internet + LAN = also private addresses (use it only if the team really needs a LAN service). Every destination still goes through the member\'s egress proxy and is audited (sandbox.egress).'), field('Max concurrent runs', maxRuns, 'Per user. Empty = the default (3). 0 = unlimited.')));
       if (g.id === 'ext') parts.push(field('Host tools', hostBox));
       if (g.kinds) {
         itemBoxes[g.id] = h('div', null, spinner(14));

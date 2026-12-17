@@ -448,6 +448,9 @@ class SessionState:
     # Goose asks about is refused until the user writes again - and the result checks still running.
     tainted: Any = None
     result_checks: set = field(default_factory=set)
+    # Spec 048 (logging): toolCallId -> {tool, ext, at, status, ended} of the tool calls this chat reported, so each
+    # call is audited once when it starts (agent.tool) and once when it completes or fails (agent.tool.end)
+    tool_audit: OrderedDict = field(default_factory=OrderedDict)
 
     def running(self) -> bool:
         return self.prompts > 0 or bool(self.run_id) or self.status in ("working", "needs_you")
@@ -1630,8 +1633,9 @@ class Upstream:
                 pol.check_recipe(recipe, client.policy, enabled or {})
                 # her profile, her allowed folders, and the folders of the recipes her teams gave her (Goose reads
                 # those through GOOSE_RECIPE_PATH; they are outside the profile)
-                mine = [self.hub.profile_root_for(self.username), *(client.roots or []),
-                        *self.hub.recipe_dirs_for(self.username)]
+                mine = pol.Roots([self.hub.profile_root_for(self.username), *(client.roots or []),
+                                  *self.hub.recipe_dirs_for(self.username)],
+                                 getattr(client.roots, "deny", None) or [])
                 await asyncio.to_thread(self._check_sub_recipes, recipe, client.policy, enabled or {}, base, 0, [0],
                                         mine)
             except pol.Denied:
@@ -1700,7 +1704,7 @@ class Upstream:
             if not path or "\x00" in path:
                 raise pol.Denied("a sub-recipe of this recipe has no readable path")
             p = path if os.path.isabs(path) else os.path.join(base or "", path)
-            if security.is_unc_path(p) or not pol.path_allowed(p, [r for r in (roots or []) if r]):
+            if security.is_unc_path(p) or not pol.path_allowed(p, pol.roots_of(roots)):
                 raise pol.Denied(f"the sub-recipe '{path[:120]}' is not in one of your folders, so it cannot be "
                                  "checked")
             try:
@@ -1713,7 +1717,7 @@ class Upstream:
                     # S-5: the path was judged before it was opened. Where the open really ended (a link put in
                     # between) is asked of the open file; elsewhere than in the member's folders = not read.
                     final = security.final_path(fh.fileno())
-                    if final is not None and not pol.path_allowed(final, [r for r in (roots or []) if r]):
+                    if final is not None and not pol.path_allowed(final, pol.roots_of(roots)):
                         raise OSError("the file that was opened is not in one of the member's folders")
                     blob = fh.read(1_048_577)
                 if len(blob) > 1_048_576:
@@ -2420,10 +2424,144 @@ class Upstream:
             ev = agent_tool_event(u)
             if ev:   # B-4: the model starting extensions / sub-agents / schedules leaves a trace
                 self.hub.audit_agent(self, s.sid, ev[0], ev[1])
+            self._audit_tool(s, u, "start")
+        elif kind == "tool_call_update" and not replaying:
+            # Spec 048 (logging): the completion (or failure) of a tool call - one record per call with its duration,
+            # status and a short result summary, attributed to the profile's owner.
+            self._audit_tool(s, u, "update")
         elif kind == "usage_update":
             cost = u.get("cost") or {}
             s.usage = {"used": u.get("used"), "contextLimit": u.get("size"), "cost": cost.get("amount")}
             self._herd_dirty.add(s.sid)
+
+    # ------------------------------------------------------------ spec 048: every agent tool call is audited
+    def _sandbox_where(self) -> dict:
+        """Where this profile's agent runs, for audit records: the sandbox backend and the MXC container/model name
+        of the worker (attribution: an action inside an MXC container, which runs under the gateway's service
+        account, is recorded with the user who owns the profile - and names the container it happened in)."""
+        try:
+            w = self.worker
+        except Exception:
+            return {}
+        out: dict[str, Any] = {}
+        if getattr(w, "backend", ""):
+            out["sandbox"] = w.backend
+        name = str((w.sandbox or {}).get("name") or "")
+        if name and getattr(w, "backend", "") == "mxc":
+            out["container"] = name
+        return out
+
+    _SECRET_KEY_WORDS = ("key", "token", "secret", "password", "passwd", "authorization", "credential", "cookie",
+                         "apikey", "api_key", "bearer", "private")
+
+    @classmethod
+    def _args_preview(cls, raw: Any, limit: int = 400) -> str:
+        """A short, sanitized summary of a tool call's arguments for the audit trail (never the whole input: a file's
+        content or a command's output stays out). Values under secret-looking keys are replaced; every string is
+        cleaned (activity.clean_text: one line, control characters escaped) and the whole preview is capped."""
+        from .activity import clean_text
+        if not isinstance(raw, dict) or not raw:
+            return ""
+        picked: dict[str, str] = {}
+        for k in list(raw)[:12]:
+            name = str(k)[:60]
+            v = raw[k]
+            lname = name.lower()
+            if any(w in lname for w in cls._SECRET_KEY_WORDS):
+                picked[name] = "[redacted]"
+                continue
+            if isinstance(v, (dict, list)):
+                try:
+                    s = json.dumps(v, separators=(",", ":"), default=str)
+                except (TypeError, ValueError):
+                    s = str(type(v).__name__)
+            else:
+                s = str(v)
+            picked[name] = clean_text(s, 160)
+        text = "; ".join(f"{k}={v}" for k, v in picked.items())
+        return clean_text(text, limit)
+
+    @classmethod
+    def _result_size(cls, u: dict) -> int:
+        """How many characters the tool call's result carried (content text or rawOutput). The text itself is never
+        put in the audit trail: a tool result can hold a file's content, a secret or an injection (E-1: the audit
+        must not become a second copy of what the guard stopped)."""
+        parts: list[str] = []
+        for item in (u.get("content") or []) if isinstance(u.get("content"), list) else []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "content" and isinstance(item.get("content"), dict):
+                c = item["content"]
+                if c.get("type") == "text" and c.get("text"):
+                    parts.append(str(c["text"]))
+            elif item.get("type") == "text" and item.get("text"):
+                parts.append(str(item["text"]))
+        if not parts and u.get("rawOutput") is not None:
+            ro = u.get("rawOutput")
+            parts.append(json.dumps(ro, default=str) if isinstance(ro, (dict, list)) else str(ro))
+        return sum(len(p) for p in parts)
+
+    def _audit_tool(self, s: SessionState, u: dict, phase: str) -> None:
+        """Spec 048: one audit record when an agent starts a tool call (`agent.tool`) and one when it ends
+        (`agent.tool.end`: completed | failed, with its duration). Attributed to the profile's owner (audit_agent),
+        and tied to the sandbox the worker runs in (backend and MXC container name) so an action inside an MXC
+        container is attributable to the person logged into Goose Web, not only to the gateway's service account."""
+        if self.hub.on_audit is None:
+            return
+        from .activity import clean_text
+        tid = str(u.get("toolCallId") or "")
+        kind = u.get("sessionUpdate") or ""
+        status = str(u.get("status") or "")
+        if phase == "start":
+            if not tid:
+                return
+            tc = (u.get("_meta") or {}).get("goose") or {} if isinstance(u.get("_meta"), dict) else {}
+            tc = tc.get("toolCall") if isinstance(tc.get("toolCall"), dict) else {}
+            tool, ext = guardmod.tool_identity(u, None)
+            if tc.get("toolName"):
+                tool, ext = str(tc["toolName"]), str(tc.get("extensionName") or ext)
+            try:
+                s.tool_audit[tid] = {"tool": tool[:200], "ext": ext[:100], "at": time.time(),
+                                     "status": status or "pending"}
+            except Exception:
+                pass
+            while len(s.tool_audit) > 500:
+                s.tool_audit.popitem(last=False)
+            detail: dict[str, Any] = {"profile": self.key, "sessionId": s.sid, "callId": tid[:120],
+                                      "tool": tool[:200], "extension": ext[:100], "kind": str(u.get("kind") or "")[:40],
+                                      "title": clean_text(u.get("title") or "", 160), "status": status or "pending"}
+            detail.update(self._sandbox_where())
+            args = self._args_preview(u.get("rawInput"))
+            if args:
+                detail["args"] = args
+            if u.get("locations"):
+                try:
+                    locs = [clean_text(x, 200) for x in (u["locations"] if isinstance(u["locations"], list) else
+                                                         [u["locations"]])][:5]
+                    detail["locations"] = locs
+                except Exception:
+                    pass
+            self.hub.audit_agent(self, s.sid, "agent.tool", detail)
+            return
+        # phase == "update": only a completion or failure is recorded (in_progress repeats are not)
+        if status not in ("completed", "failed"):
+            return
+        info = s.tool_audit.pop(tid, None) if tid else None
+        if info is None:
+            # a call whose start this gateway never saw (a chat loaded mid-run): record what the update says
+            info = {"tool": "", "ext": "", "at": 0.0, "status": ""}
+        if not info.get("tool"):
+            tool, ext = guardmod.tool_identity(u, None)
+            info["tool"], info["ext"] = tool, ext
+        detail = {"profile": self.key, "sessionId": s.sid, "callId": tid[:120], "tool": info["tool"][:200],
+                  "extension": info["ext"][:100], "status": status, "title": clean_text(u.get("title") or "", 160)}
+        detail.update(self._sandbox_where())
+        if info.get("at"):
+            detail["durationMs"] = int(max(0.0, time.time() - float(info["at"])) * 1000)
+        n = self._result_size(u)
+        if n:
+            detail["resultChars"] = n          # only the size: never the tool result's text (see _result_size)
+        self.hub.audit_agent(self, s.sid, "agent.tool.end", detail)
 
     def _set_status(self, s: SessionState, status: str, error: str = "") -> None:
         changed = s.status != status or s.error != error

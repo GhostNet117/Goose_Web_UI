@@ -48,11 +48,22 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .security import is_unc_path
+
 log = logging.getLogger("goose_web.mxc")
 IS_WINDOWS = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
 
+# Linux (spec 048): the same npm package pins the same executor for Linux, `lxc-exec` - built with the bubblewrap
+# backend (the Linux default): unprivileged user namespaces, bind-mount filesystem policy (readwrite, readonly and
+# DENIED paths), private network namespace with slirp4netns and a loopback proxy (runtimeConfig.networkProxy; the
+# proxy URL must not carry credentials on Linux, so the per-member proxy accepts a per-member token header instead).
+# Sizes/SHA-256 read from the package @microsoft/mxc-sdk 1.0.1 on 2026-12-17 (integrity identical on both systems).
 CONTRACT = "1.0.0"
-MXC_PIN: dict[str, Any] = {
+# The pinned executor for this system: `wxc-exec.exe` on Windows and `lxc-exec` on Linux, both from the same npm
+# package @microsoft/mxc-sdk 1.0.1 (one integrity hash covers both; each file has its own SHA-256 and size). Linux
+# has no Authenticode: the npm sha512 integrity and the file's SHA-256 are the pin.
+_PIN_WINDOWS: dict[str, Any] = {
     "package": "@microsoft/mxc-sdk",
     "version": "1.0.1",
     "url": "https://registry.npmjs.org/@microsoft/mxc-sdk/-/mxc-sdk-1.0.1.tgz",
@@ -68,6 +79,16 @@ MXC_PIN: dict[str, Any] = {
     # install must be listed here, or the folder check refuses to run the executor.
     "extra_files": {},
 }
+_PIN_LINUX: dict[str, Any] = {
+    **_PIN_WINDOWS,
+    "member": "package/bin/x64/lxc-exec",
+    "exe": "lxc-exec",
+    "exe_sha256": "5bd6bdf45bc6c0ecc9bccf372762b571de1f468142c4b2ff80fdb4c540922f26",
+    "exe_size": 12_426_568,
+    "signer": "",
+    "extra_files": {},
+}
+MXC_PIN: dict[str, Any] = _PIN_LINUX if IS_LINUX else _PIN_WINDOWS
 INSTALL_RECORD = "install.json"    # written by install(); data, never loaded as code
 # CreateProcess image-load mitigations for wxc-exec (MX-8): PreferSystem32Images | MicrosoftSignedOnly |
 # NoRemoteImages (PROCESS_CREATION_MITIGATION_POLICY_*_ALWAYS_ON)
@@ -207,7 +228,7 @@ def verify_exe(path: Path, pinned: PinnedFile | None = None, expected: tuple[str
         if own:
             pf.close()
     if size != want_size or digest != want_sha:
-        return (f"{path} does not match the pinned {path.name} of wxc-exec {MXC_PIN['version']} (SHA-256 "
+        return (f"{path} does not match the pinned {path.name} of {MXC_PIN['exe']} {MXC_PIN['version']} (SHA-256 "
                 f"{digest[:16]}..., {size:,} bytes; expected {want_sha[:16]}..., {want_size:,} bytes); it is "
                 "not run. Reinstall: goose-web sandbox install-mxc --force")
     return ""
@@ -312,6 +333,10 @@ def authenticode(path: Path, timeout: float = SIGNATURE_TIMEOUT) -> dict:
 
 
 def signature_problem(sig: dict) -> str:
+    if not IS_WINDOWS:
+        # Linux: the executor is pinned by the npm package's sha512 integrity and the file's SHA-256 only (no
+        # code signature exists for ELF binaries). verify_install() is the control.
+        return ""
     if sig.get("status") != "Valid":
         return f"the Authenticode signature of wxc-exec.exe is {sig.get('status')!r}, not Valid"
     if sig.get("subject") != MXC_PIN["signer"]:
@@ -385,7 +410,7 @@ def install(settings, *, file: str | None = None, force: bool = False, if_missin
         folder = verify_install(final)
         sig_problem = folder or signature_problem(sign(exe))
         if not sig_problem:
-            log(f"wxc-exec.exe {MXC_PIN['version']} is installed and verified ({exe}); nothing to do.")
+            log(f"{MXC_PIN['exe']} {MXC_PIN['version']} is installed and verified ({exe}); nothing to do.")
             return installed_info(settings) or {"exe": str(exe)}
         if if_missing:
             log(f"The installed executor fails its check ({sig_problem}); installing it again.")
@@ -418,6 +443,8 @@ def install(settings, *, file: str | None = None, force: bool = False, if_missin
         new = stage / MXC_PIN["version"]
         new.mkdir()
         _extract_member(tgz, new / MXC_PIN["exe"])
+        if not IS_WINDOWS:
+            os.chmod(new / MXC_PIN["exe"], 0o755)       # the executor must be executable (Linux)
         problem = verify_exe(new / MXC_PIN["exe"])
         if problem:
             raise MxcError(problem.replace(" Reinstall: goose-web sandbox install-mxc --force", " Nothing was installed."))
@@ -441,8 +468,8 @@ def install(settings, *, file: str | None = None, force: bool = False, if_missin
                 os.replace(old, final)
             raise
         _rmtree(old)
-        log(f"Installed wxc-exec.exe {MXC_PIN['version']} in {final} (SHA-256 {MXC_PIN['exe_sha256']}, signed by "
-            f"{sig['subject']}).")
+        log(f"Installed {MXC_PIN['exe']} {MXC_PIN['version']} in {final} (SHA-256 {MXC_PIN['exe_sha256']}"
+            + (f", signed by {sig['subject']}" if sig.get("subject") else "") + ").")
         AVAILABILITY.invalidate()
         return record
     finally:
@@ -475,14 +502,17 @@ def build_problem(build: tuple[int, int]) -> str:
 
 
 def run_probe(exe: Path, timeout: float = PROBE_TIMEOUT) -> tuple[dict, str]:
-    """(probe JSON, problem) from `wxc-exec --probe`, started like a worker's executor (MX-8): every pinned file
-    verified through write-denied handles held until it runs, the folder checked, the image-load mitigations on,
-    in a kill-on-close job of its own."""
+    """(probe JSON, problem). Windows: `wxc-exec --probe`, started like a worker's executor (MX-8): every pinned
+    file verified through write-denied handles held until it runs, the folder checked, the image-load mitigations
+    on, in a kill-on-close job of its own. Linux: `lxc-exec --available-backends` (the executor has no --probe) -
+    the JSON list of backends this host can run, with their capabilities."""
     from .activity import clean_text
     from .workers import _Job
     job = _Job() if IS_WINDOWS else None
+    args = ["--probe"] if IS_WINDOWS else ["--available-backends"]
+    what = "wxc-exec --probe" if IS_WINDOWS else "lxc-exec --available-backends"
     try:
-        p = start_verified(Path(exe), ["--probe"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        p = start_verified(Path(exe), args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, jobs=[job] if IS_WINDOWS else [])
     except MxcError as e:
         if job is not None:
@@ -491,13 +521,13 @@ def run_probe(exe: Path, timeout: float = PROBE_TIMEOUT) -> tuple[dict, str]:
     except OSError as e:
         if job is not None:
             job.close()
-        return {}, f"wxc-exec --probe could not run ({e})"
+        return {}, f"{what} could not run ({e})"
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         p.kill()
         p.communicate()
-        return {}, f"wxc-exec --probe did not answer within {timeout:.0f} s"
+        return {}, f"{what} did not answer within {timeout:.0f} s"
     finally:
         if job is not None:
             job.close()
@@ -506,12 +536,33 @@ def run_probe(exe: Path, timeout: float = PROBE_TIMEOUT) -> tuple[dict, str]:
         data = json.loads(out_s or "")
     except ValueError:
         tail = (err_s or out_s or "").strip().splitlines()[-1:] or ["no output"]
-        return {}, f"wxc-exec --probe exited with {p.returncode}: {clean_text(tail[0], 300)}"
-    return (data if isinstance(data, dict) else {}), ""
+        return {}, f"{what} exited with {p.returncode}: {clean_text(tail[0], 300)}"
+    if IS_WINDOWS:
+        return (data if isinstance(data, dict) else {}), ""
+    # Linux: the answer is a list of {backend, capabilities, warnings}; the bubblewrap backend is the one
+    # build_policy() asks for (containment: bubblewrap).
+    backends = data if isinstance(data, list) else []
+    bw = next((b for b in backends if isinstance(b, dict) and b.get("backend") == "bubblewrap"), None)
+    return {"backends": [b.get("backend") for b in backends if isinstance(b, dict)],
+            "bubblewrap": bool(bw), "capabilities": list((bw or {}).get("capabilities") or []),
+            "warnings": list((bw or {}).get("warnings") or []),
+            "tier": "base-container" if bw else None, "probes": {}}, ""
 
 
 def probe_problems(data: dict) -> list[str]:
     out = []
+    if not IS_WINDOWS:
+        # Linux (bubblewrap): the backend must be available and must advertise proxy enforcement - a proxy-only
+        # egress policy that the host cannot enforce is refused at launch (no silent fallback to an open network).
+        if not data.get("bubblewrap"):
+            return ["this Linux host has no bubblewrap backend for lxc-exec (install bubblewrap: "
+                    "apt-get install bubblewrap slirp4netns util-linux iptables iproute2)"]
+        if "proxyEnforcement" not in (data.get("capabilities") or []):
+            w = "; ".join(str(x) for x in (data.get("warnings") or [])[:3])
+            out.append("bubblewrap here cannot enforce a proxy-only network (needs bubblewrap 0.11+, slirp4netns, "
+                       "unshare --map-current-user --keep-caps, iptables nft backend, ip6tables, iproute2, and "
+                       "unprivileged user namespaces allowed" + (f": {w}" if w else "") + ")")
+        return out
     if data.get("tier") != "base-container":
         out.append(f"probe tier is {data.get('tier')!r}, not 'base-container'")
     probes = data.get("probes") if isinstance(data.get("probes"), dict) else {}
@@ -591,29 +642,41 @@ class Availability:
         if problems:
             st["reason"] = "; ".join(problems)
             return st
-        if not IS_WINDOWS:
-            st["reason"] = "MXC process containers need Windows"
+        if not (IS_WINDOWS or IS_LINUX):
+            st["reason"] = "MXC process containers need Windows or Linux"
             return st
-        bp = build_problem(b)
-        if bp:
-            st["reason"] = bp
-            return st
+        if IS_LINUX:
+            st["build"] = linux_build()
+        else:
+            bp = build_problem(b)
+            if bp:
+                st["reason"] = bp
+                return st
         vp = verify_install(exe.parent)
         if vp:
             st["reason"] = vp
             return st
-        st["signature"] = sig = self._signature(exe)
-        sp = signature_problem(sig)
-        if sp:
-            st["reason"] = sp + "; it is not run (goose-web sandbox install-mxc --force)"
-            return st
+        if IS_WINDOWS:
+            st["signature"] = sig = self._signature(exe)
+            sp = signature_problem(sig)
+            if sp:
+                st["reason"] = sp + "; it is not run (goose-web sandbox install-mxc --force)"
+                return st
         data, pp = run_probe(exe)
         st["probe"] = {"tier": data.get("tier"), "warnings": data.get("warnings") or [],
                        "probes": data.get("probes") or {}} if data else {}
+        if not IS_WINDOWS and data:
+            if data.get("warnings") and st["probe"]["tier"] is None:
+                st["probe"]["warnings"] = data.get("warnings") or []
         problems = [pp] if pp else probe_problems(data)
         if problems:
             st["reason"] = "; ".join(problems)
             return st
+        if IS_LINUX:
+            apparmor = apparmor_problem()
+            if apparmor:
+                st["reason"] = apparmor
+                return st
         st["available"] = True
         return st
 
@@ -690,10 +753,26 @@ def canonical_path(p: str) -> tuple[str, str]:
     """(canonical absolute local path, '') or ('', why it cannot be granted). MX-6: \\\\?\\X:\\ prefixes removed,
     '/' -> '\\', trailing dots and spaces of every component removed (Windows ignores them), normalised; device
     paths (\\\\.\\, \\\\?\\GLOBALROOT, volume GUIDs), UNC paths (\\\\server\\share, \\\\?\\UNC\\...) and alternate
-    data streams refused."""
+    data streams refused. On Linux: an absolute POSIX path with '.' and repeated '/' segments removed and no '..'
+    segment (MXC/bubblewrap rejects '..' in policy paths); '//' (an authority/unc-like form) refused."""
     raw = str(p or "").strip()
     if not raw or "\x00" in raw:
         return "", "an empty path"
+    if not IS_WINDOWS:
+        if is_unc_path(raw):
+            return "", "a network (unc-like) path; MXC grants only local folders"
+        if not raw.startswith("/"):
+            return "", "not an absolute path"
+        if raw.startswith("//"):
+            return "", "a network (unc-like) path; MXC grants only local folders"
+        parts: list[str] = []
+        for c in raw.split("/"):
+            if c in ("", "."):
+                continue
+            if c == "..":
+                return "", "the path contains '..' (write the fully resolved path)"
+            parts.append(c)
+        return ("/" + "/".join(parts)) if parts else "/", ""
     s = raw.replace("/", "\\")
     if s.startswith("\\\\"):
         if s[2:4] == "?\\":
@@ -893,6 +972,62 @@ def members_python(settings, native_roots: list[str] | None = None) -> str:
     return ""
 
 
+def deny_problem(path: str, *, profile_root: str, profiles_root: str, system_dir: str,
+                 protected_write: list[str] = (), protected_any: list[str] = ()) -> str:
+    """'' when `path` may be a deniedPaths entry (spec 048), else why not. A denied folder makes the container unable
+    to reach it at all, even inside a granted folder, so denying what every container plainly needs would stop the
+    member's agent from working: refused are the member's own profile, the profiles root (and above), the Goose Web
+    system folder, the MXC/install folders and the native Goose profile - and anything above them (a denied folder
+    may not be a parent of a protected folder, or of the profile, either: denying a whole drive would make the
+    sandbox empty). Both the given path and the link-resolved form are checked (canonical_path, like grant_problem)."""
+    if not path:
+        return "not an absolute path"
+    canon, why = canonical_path(path)
+    if why:
+        return why
+    real = _real(canon)
+    if real.startswith("\\\\"):
+        return "it resolves to a network (UNC) or device path"
+    for c in (canon, real):
+        drive, rest = os.path.splitdrive(c)
+        if rest in ("", "\\", "/"):
+            return "a drive or share root"
+    forms = {_norm(canon), _norm(real)}
+    own = _forms(profile_root)
+    roots = _forms(profiles_root)
+    sysd = _forms(system_dir)
+    if any(_under(f, o) or _under(o, f) for f in forms for o in own):
+        return "the member's own profile (or a folder above it) cannot be denied"
+    if any(_under(f, r) or _under(r, f) for f in forms for r in roots):
+        return "the profiles root (or a folder above it) cannot be denied"
+    if any(_under(f, s) or _under(s, f) for f in forms for s in sysd):
+        return "the gateway's system folder (or a folder above it) cannot be denied"
+    for p in [*protected_any, *protected_write]:
+        if p and any(_under(f, q) or _under(q, f) for f in forms for q in _forms(p)):
+            return "a protected folder (the Goose Web install, MXC executor or native Goose profile) or a folder " \
+                   "above it cannot be denied"
+    return ""
+
+
+def filter_denies(denies: list[str] | tuple, **ctx) -> tuple[list[str], list[tuple[str, str]]]:
+    """(kept [resolved paths], refused [(path, why)]) for a member's deny_roots (spec 048: the deny list of the
+    policy roots), each checked with deny_problem. Sorted, unique, in canonical form MXC takes as deniedPaths."""
+    kept: list[str] = []
+    refused: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for d in sorted((str(x) for x in (denies or []) if x), key=_norm):
+        why = deny_problem(d, **ctx)
+        if why:
+            refused.append((d, why))
+            continue
+        r = resolved(d)
+        k = os.path.normcase(r)
+        if k not in seen:
+            seen.add(k)
+            kept.append(r)
+    return sorted(kept, key=_norm), refused
+
+
 def filter_grants(grants: dict[str, str], **ctx) -> tuple[dict[str, str], list[tuple[str, str]]]:
     """(kept {resolved path: mode}, refused [(path, why)]). Modify wins over read for one (resolved) path."""
     kept: dict[str, str] = {}
@@ -918,9 +1053,14 @@ def _drive_root(p: str) -> str:
 
 
 def build_policy(*, command: list[str], cwd: str, env: dict[str, str], grants: dict[str, str], proxy_url: str = "",
-                 system_drive: str = "") -> dict:
+                 system_drive: str = "", denied: list[str] | tuple = ()) -> dict:
     """The MXC request (contract 1.0.0) for one worker start. Pure and deterministic: same input, same JSON.
-    `grants` must already be filtered (filter_grants). proxy_url '' = no network at all."""
+    `grants` must already be filtered (filter_grants). proxy_url '' = no network at all. `denied`: paths the
+    container may not reach at all even inside a granted folder (deniedPaths; spec 048) - a denied child overrides
+    a read or write grant of its parent on both backends."""
+    if not IS_WINDOWS:
+        return _build_policy_linux(command=command, cwd=cwd, env=env, grants=grants, proxy_url=proxy_url,
+                                   denied=denied)
     rw = sorted((p for p, m in grants.items() if m == "modify"), key=os.path.normcase)
     ro = sorted((p for p, m in grants.items() if m == "read"), key=os.path.normcase)
     drives = {_drive_root(p) for p in rw + ro + [cwd]} | {_drive_root(system_drive or "C:") or "C:\\"}
@@ -929,13 +1069,17 @@ def build_policy(*, command: list[str], cwd: str, env: dict[str, str], grants: d
         envl["LOCALAPPDATA"] = os.environ.get("LOCALAPPDATA") or cwd   # presence only; MXC sets the container's own
     if proxy_url:
         envl["NODE_USE_ENV_PROXY"] = "1"    # Node >= 24 honours HTTP(S)_PROXY with it (MXC sets those two)
+    fs: dict[str, Any] = {"readwritePaths": rw, "readonlyPaths": ro}
+    dp = sorted({canonical_path(d)[0] or os.path.normpath(d) for d in denied if d}, key=os.path.normcase)
+    if dp:
+        fs["deniedPaths"] = dp
     policy: dict[str, Any] = {
         "version": CONTRACT,
         "containment": "processcontainer",
         "process": {"commandLine": subprocess.list2cmdline(command), "cwd": cwd, "timeout": 0,
                     "inheritDefaultEnv": False,
                     "env": [f"{k}={v}" for k, v in sorted(envl.items(), key=lambda kv: kv[0].upper())]},
-        "filesystem": {"readwritePaths": rw, "readonlyPaths": ro},
+        "filesystem": fs,
         "network": ({"egress": {"default": "deny"}, "ingress": {"default": "allow", "hostLoopback": "allow"}}
                     if proxy_url else
                     {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}}),
@@ -945,6 +1089,107 @@ def build_policy(*, command: list[str], cwd: str, env: dict[str, str], grants: d
     }
     if proxy_url:
         policy["runtimeConfig"] = {"networkProxy": proxy_url}
+    return policy
+
+
+def proxy_wrapper(profile_root: str, credential: str, port: int) -> str:
+    """Linux (spec 048): write the per-start proxy credential wrapper into the member's profile and return its path
+    ('' when it cannot be written safely). MXC's bubblewrap backend refuses credentials in
+    runtimeConfig.networkProxy - it passes the proxy URL to bwrap as a `--setenv` argument, world-readable through
+    /proc/<pid>/cmdline - and MXC itself sets HTTP_PROXY / HTTPS_PROXY / ALL_PROXY for the container (the proxy on
+    slirp's 10.0.2.2 gateway, without a credential). So the policy asks for the proxy WITHOUT credentials, and the
+    command runs through this small shell wrapper, which adds the credential to those variables and then execs the
+    agent (`exec "$@"`). The script lives in the member's own profile (0700, readable only inside this member's
+    container); the credential is rotated at every worker start and revoked at stop (egress.EgressProxy)."""
+    import shlex
+    import stat as _stat
+    if not credential or ":" not in credential or any(c in credential for c in "'\n\r\x00"):
+        return ""
+    folder = Path(profile_root) / ".goose-web" / "proxy"
+    target = folder / "exec.sh"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(folder, 0o700)
+        except OSError:
+            pass
+        # never write through a link, and the folder must be the one in the profile (not a link elsewhere)
+        if os.path.islink(folder) or os.path.islink(target):
+            return ""
+        text = (
+            "#!/bin/sh\n"
+            "# Goose Web: Linux MXC proxy credential wrapper (spec 048). Written at every worker start into the\n"
+            "# member's profile; do not edit - it is rewritten. MXC's bubblewrap backend cannot carry the egress\n"
+            "# proxy's credential in runtimeConfig.networkProxy (it would show in bwrap's command line). MXC sets\n"
+            "# HTTP_PROXY / HTTPS_PROXY / ALL_PROXY to the member's proxy without it; this wrapper adds the\n"
+            "# per-start credential and runs the agent.\n"
+            f"_gw_proxy_port={int(port)}\n"
+            f"_gw_cred={shlex.quote(credential)}\n"
+            "_gw_p=\"${HTTP_PROXY:-${http_proxy:-}}\"\n"
+            "case \"$_gw_p\" in\n"
+            "  http://*)\n"
+            "    _gw_rest=\"${_gw_p#http://}\"\n"
+            "    _gw_url=\"http://${_gw_cred}@${_gw_rest}\"\n"
+            "    HTTP_PROXY=\"$_gw_url\"; HTTPS_PROXY=\"$_gw_url\"; ALL_PROXY=\"$_gw_url\"\n"
+            "    http_proxy=\"$_gw_url\"; https_proxy=\"$_gw_url\"; all_proxy=\"$_gw_url\"; ftp_proxy=\"$_gw_url\"\n"
+            "    export HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy ftp_proxy\n"
+            "    ;;\n"
+            "esac\n"
+            "exec \"$@\"\n"
+        )
+        tmp = folder / f".exec.sh.{secrets.token_hex(4)}.tmp"
+        tmp.write_text(text, encoding="utf-8")
+        os.chmod(tmp, 0o700)
+        os.replace(tmp, target)
+        return str(target)
+    except OSError:
+        return ""
+
+
+def _build_policy_linux(*, command: list[str], cwd: str, env: dict[str, str], grants: dict[str, str],
+                        proxy_url: str = "", denied: list[str] | tuple = ()) -> dict:
+    """The MXC request (contract 1.0.0) for the bubblewrap backend on Linux (spec 048). Differences from Windows,
+    measured against lxc-exec 1.0.1 on Ubuntu 26.04:
+      * containment "bubblewrap"; no processContainer / ui sections (bubblewrap does not implement UI policy:
+        there is no clipboard, input injection, desktop or IME surface to restrict);
+      * the workload runs as the caller's own UID (the gateway's unprivileged account); a sandbox directory of its
+        own (the profile) is its writable home; /tmp and everything else not granted is invisible or read-only;
+      * runtimeConfig.networkProxy is accepted only WITHOUT credentials in the URL and only on 127.0.0.1/localhost
+        - the per-member egress proxy is named here without its credential, and the command runs through
+        proxy_wrapper (credentials added to the proxy variables inside the container);
+      * networkProxy requires egress.default=deny with no rules and the ingress hostLoopback=deny (the proxy is
+        reached through slirp's 10.0.2.2 gateway, never the host loopback directly);
+      * deniedPaths hides a child of a granted folder completely (checked: a denied sub-folder of a readwrite and
+        of a readonly grant is not readable at all);
+      * commandLine is quoted for POSIX sh (shlex.join): lxc-exec runs it with /bin/sh -c."""
+    import shlex
+    rw = sorted((p for p, m in grants.items() if m == "modify"), key=os.path.normcase)
+    ro = sorted((p for p, m in grants.items() if m == "read"), key=os.path.normcase)
+    envl = {k: str(v) for k, v in env.items() if k and "=" not in k and k.upper() not in PROXY_ENV}
+    if proxy_url:
+        envl.setdefault("NODE_USE_ENV_PROXY", "1")   # Node >= 24 honours HTTP(S)_PROXY with it (MXC sets those two)
+    fs: dict[str, Any] = {"readwritePaths": rw, "readonlyPaths": ro}
+    dp = sorted({canonical_path(d)[0] or os.path.normpath(d) for d in denied if d}, key=os.path.normcase)
+    if dp:
+        fs["deniedPaths"] = dp
+    policy: dict[str, Any] = {
+        "version": CONTRACT,
+        "containment": "bubblewrap",
+        "process": {"commandLine": shlex.join(command), "cwd": cwd, "timeout": 0,
+                    "inheritDefaultEnv": False,
+                    "env": [f"{k}={v}" for k, v in sorted(envl.items(), key=lambda kv: kv[0].upper())]},
+        "filesystem": fs,
+        "network": {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}},
+    }
+    if proxy_url:
+        # never with credentials (bubblewrap refuses them; proxy_wrapper carries them): scheme://host:port only
+        from urllib.parse import urlsplit, urlunsplit
+        u = urlsplit(proxy_url)
+        host = u.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        plain = urlunsplit((u.scheme or "http", f"{host}:{u.port}" if u.port else host, "", "", ""))
+        policy["runtimeConfig"] = {"networkProxy": plain}
     return policy
 
 
@@ -1040,6 +1285,11 @@ HOST_ENV_KEYS = ("SystemRoot", "windir", "SystemDrive", "ComSpec", "LOCALAPPDATA
 
 def host_env() -> dict:
     """The executor's own (host-side) environment: system locations only, never the gateway's secrets."""
+    if not IS_WINDOWS:
+        # Linux: the executor (lxc-exec, bubblewrap) looks up bwrap, slirp4netns, unshare, nsenter, iptables and ip
+        # on PATH - fixed system folders only, never the gateway's environment.
+        return {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME": os.environ.get("HOME", "/nonexistent"), "LANG": "C.UTF-8"}
     env = {k: os.environ[k] for k in HOST_ENV_KEYS if os.environ.get(k)}
     sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     env["PATH"] = os.pathsep.join([os.path.join(sysroot, "System32"), sysroot])
@@ -1084,8 +1334,14 @@ def start_verified(exe: Path, args: list[str], *, stdin, stdout, stderr, jobs: l
         popen = _HardenedPopen if IS_WINDOWS else subprocess.Popen
         if IS_WINDOWS and desktop:
             popen = type("_HardenedPopenOnDesktop", (_HardenedPopen,), {"desktop": desktop})
-        proc = popen([str(exe), *args], stdin=stdin, stdout=stdout, stderr=stderr, env=host_env(),  # nosec B603
-                     creationflags=flags, cwd=os.environ.get("SystemRoot") if IS_WINDOWS else None)
+        popen_kw = dict(stdin=stdin, stdout=stdout, stderr=stderr, env=host_env())  # nosec B603
+        if IS_WINDOWS:
+            popen_kw.update(creationflags=flags, cwd=os.environ.get("SystemRoot"))
+        else:
+            # Linux: the executor runs as the gateway's unprivileged user; the policy file was written by the
+            # gateway (same user), so it reads it. PATH comes from host_env().
+            popen_kw.update(start_new_session=True, cwd="/")
+        proc = popen([str(exe), *args], **popen_kw)
         if not IS_WINDOWS:
             return proc
         try:
@@ -1263,8 +1519,63 @@ def explain_exit(code: int | None, stderr_text: str) -> str:
                         f"{clean_text(err.get('message'), 400)}")
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
+    if not IS_WINDOWS:
+        tail = [x.strip() for x in (stderr_text or "").splitlines() if x.strip()][-1:]
+        return f"lxc-exec exited with code {code}" + (f": {clean_text(tail[0], 300)}" if tail else "")
     c = (code or 0) & 0xFFFFFFFF
     if c in NTSTATUS_TEXT:
         return NTSTATUS_TEXT[c]
     tail = [x.strip() for x in (stderr_text or "").splitlines() if x.strip()][-1:]
     return f"wxc-exec exited with code {code}" + (f": {clean_text(tail[0], 300)}" if tail else "")
+
+
+# ------------------------------------------------------------------ Linux: kernel build, AppArmor (spec 048)
+def linux_build() -> str:
+    """Kernel release of this Linux (os.uname().release), '' elsewhere."""
+    if not IS_LINUX:
+        return ""
+    try:
+        return os.uname().release
+    except Exception:
+        return ""
+
+
+def apparmor_profile_name() -> str:
+    return "goose-web-lxc-exec"
+
+
+def apparmor_profile_path() -> str:
+    """The AppArmor profile file scripts/install.sh writes. The profile is needed on hosts with
+    kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 24.04+): a process that is not otherwise confined gets the
+    restrictive `unprivileged_userns` profile when it creates a user namespace, which bubblewrap's private network
+    namespace (unshare --user --net) is refused under; the profile for lxc-exec allows userns for that one binary
+    (as Ubuntu's own bwrap-userns-restrict does for /usr/bin/bwrap)."""
+    return f"/etc/apparmor.d/{apparmor_profile_name()}"
+
+
+def apparmor_problem() -> str:
+    """'' when MXC's bubblewrap backend can create user and network namespaces here, else the reason (for availability
+    and `sandbox status`). Checks the sysctl and, when the restriction is on, that the lxc-exec AppArmor profile is
+    loaded. Also checks bwrap itself exists."""
+    if not IS_LINUX:
+        return ""
+    if not shutil.which("bwrap"):
+        return "bubblewrap is not installed (apt-get install bubblewrap slirp4netns util-linux iptables iproute2)"
+    try:
+        with open("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "r", encoding="ascii") as fh:
+            restrict = fh.read().strip() == "1"
+    except OSError:
+        restrict = False
+    if restrict:
+        # the profile must be loaded (apparmor_parser -r /etc/apparmor.d/goose-web-lxc-exec, done by install.sh)
+        loaded = False
+        try:
+            with open("/sys/kernel/security/apparmor/profiles", "r", encoding="utf-8", errors="replace") as fh:
+                loaded = any(apparmor_profile_name() in line for line in fh)
+        except OSError:
+            loaded = False
+        if not loaded:
+            return (f"kernel.apparmor_restrict_unprivileged_userns is 1 and the AppArmor profile "
+                    f"{apparmor_profile_name()} is not loaded: run scripts/install.sh (writes "
+                    f"{apparmor_profile_path()} and runs apparmor_parser -r on it)")
+    return ""

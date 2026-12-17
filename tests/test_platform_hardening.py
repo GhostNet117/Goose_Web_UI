@@ -285,18 +285,29 @@ def test_requirements_lock_is_hashed_and_covers_pyproject():
 
 
 def test_windows_only_release():
-    """1.13: Linux, macOS and Docker are not shipped (no per-user sandbox there yet) and serve refuses them."""
-    for gone in ("docker", "scripts/install.sh", ".dockerignore"):
+    """Spec 048: Windows and Linux are shipped (Linux: MXC bubblewrap backend, scripts/install.sh + upgrade.sh);
+    macOS and Docker are not, and serve refuses them."""
+    for gone in ("docker", ".dockerignore"):
         assert not (REPO / gone).exists(), gone
+    for needed in ("scripts/install.sh", "scripts/upgrade.sh", "scripts/goose-web.service"):
+        assert (REPO / needed).is_file(), needed
     from goose_web import __main__ as cli
-    assert "Windows only" in cli.WINDOWS_ONLY
+    assert "Windows and Linux only" in cli.WINDOWS_ONLY
+    assert cli.platform_supported() is True
 
 
 def test_serve_refuses_other_systems(monkeypatch, capsys):
     from goose_web import __main__ as cli
-    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
     assert cli.cmd_serve(None, None) == 3
-    assert "Windows only" in capsys.readouterr().err
+    assert "macOS has no per-user sandbox" in capsys.readouterr().err
+
+
+def test_platform_supported_windows_and_linux(monkeypatch):
+    from goose_web import __main__ as cli
+    for plat, ok in (("win32", True), ("linux", True), ("darwin", False), ("freebsd13", False)):
+        monkeypatch.setattr(cli.sys, "platform", plat)
+        assert cli.platform_supported() is ok, plat
 
 
 def test_github_actions_pinned_by_sha():

@@ -1,5 +1,70 @@
 # Changelog
 
+## 1.31.0 - 2026-12-17
+
+**Linux: the gateway runs as a service with MXC (bubblewrap), and the admin gets finer sandbox controls - denied
+sub-folders, per-team network - plus an audit record for every agent tool call.** (Spec 048.)
+
+### Linux (server install) - new
+
+- **Linux is a supported platform.** `goose-web serve` runs on Linux (macOS and other platforms are still refused:
+  no per-user sandbox there). The MXC sandbox backend works on Linux through the same pinned npm package
+  (`@microsoft/mxc-sdk` 1.0.1, the `lxc-exec` binary), whose bubblewrap backend gives every isolated member a
+  user-namespace sandbox: the profile, team folder and extra folders read/write, program folders read-only,
+  nothing else - and **deniedPaths** hides a sub-folder of a granted folder completely.
+- **Installer and service**: `scripts/install.sh` (apt packages, `goose` system user, git clone + hash-locked
+  venv, starter config, systemd unit `goose-web.service`, AppArmor profile `goose-web-lxc-exec` for hosts with
+  `kernel.apparmor_restrict_unprivileged_userns=1`, a polkit rule for the update button) and
+  `scripts/goose-web.service`. The gateway runs as an unprivileged account (root is refused, as on Windows).
+- **The Update button works on Linux**: `selfupdate` runs `scripts/upgrade.sh` under bash (`-Ref <commit> -Detached
+  -WaitHours N [-Force] -Log <path>` - the twin of `upgrade.ps1`: waits for idle, backs up config + database,
+  `git checkout --detach`, `pip --require-hashes`, `sandbox install-mxc`, `check`, `systemctl restart`, healthz).
+  `-Detached` hands the upgrade to a transient systemd unit (`goose-web-upgrade.service`, allowed by the polkit
+  rule) so the gateway's restart cannot kill it; `scripts/install.sh` installs that rule. `bash` is required.
+- **Linux sandbox details**: MXC's bubblewrap backend refuses credentials in `runtimeConfig.networkProxy` (bwrap
+  arguments are readable in /proc): the policy names the proxy without them and the agent runs through a small
+  per-start wrapper in `<profile>/.goose-web/proxy/exec.sh` that adds the rotated credential to the proxy
+  variables MXC sets; `shlex`-quoted command line; a Linux allow-list for the sandboxed environment (HOME, XDG
+  dirs, TMPDIR inside the profile; no Windows names); the egress proxy gains `url_plain()` / `credential()`.
+- On Linux the Goose half of the Updates page (the Windows box installer) is listed with the reason it cannot
+  run there.
+
+### Denied folders (`deny_roots`) - new policy key
+
+- A team (or a person's override) can mark folders a member may **not reach at all**; **DENY WINS** over any read
+  or write grant - also for a *sub-folder* of a granted folder, so one folder can be taken away while the rest
+  stays shared. Enforced everywhere: the file API (listing hides it; every route refuses), the chat-folder
+  firewall (`policy.path_allowed` - `Roots` slices keep the deny list), and the MXC sandbox as `deniedPaths` on
+  **Windows and Linux** (the child overrides the parent's readwrite/readonly mount; `mxc.filter_denies` refuses a
+  deny that would hide the member's own profile, the profiles root, the system folder or a protected folder).
+- Admin > Teams > Folders: each row has a three-way access - Write / Read / Denied. Validation (`check_team_folders`,
+  `deny_grant_problem`), warnings (a deny outside every grant restricts nothing), and the same checks for a
+  person's overrides. A folder that is both granted and denied is removed from the grant lists when saved.
+
+### Per-team network (`network`) - new team policy key
+
+- Each team can set its sandbox network mode: `none` (only relayed services: allowed models, host tools, relays),
+  `internet` (default) or `internet+lan`. Empty = the gateway's `sandbox.network`. Chosen per team in Admin >
+  Teams > Folders; `context.sandbox_spec` uses it for that member's egress proxy. Every destination still goes
+  through the member's egress proxy and is audited.
+
+### Logging: every agent tool call, tied to the user
+
+- Every tool call the agent makes is now audited: **`agent.tool`** when it starts (tool, extension, call id, kind,
+  title, a sanitized arguments preview - secret-looking keys redacted - and the locations) and
+  **`agent.tool.end`** when it completes or fails (status, duration, result **size** only - never the result text).
+  Records are attributed to the profile's owner (not the gateway's service account) and name the sandbox and the
+  MXC container (`sandbox`, `container`) the worker runs in.
+- A sandboxed worker start is audited as **`sandbox.start`** with the user, the container name, pid, network, proxy
+  port and the policy's read-write / read-only / denied folder counts - the record that ties an MXC container
+  (which runs as the gateway's service account) to the person logged into Goose Web.
+
+### Other
+
+- `sandbox_config_problems` on Linux refuses `backend: appcontainer` / `fallback: appcontainer` with the Linux
+  reason; `goose-web sandbox devices` explains it is Windows-only.
+- `sandbox status` / `check` show the Linux MXC state (bubblewrap backend, capabilities, kernel, AppArmor).
+
 ## 1.30.0 - 2026-12-14
 
 **Sandboxed members reach external models; the guard is a boundary; Goose Web and Goose update in one place.**

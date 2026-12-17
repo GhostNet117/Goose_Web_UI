@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+# goose-web installer for Linux (Ubuntu 22.04+ / Debian 12+ / Ubuntu 26.04) - the twin of scripts/install.ps1.
+#
+#   sudo bash scripts/install.sh [--repo-url URL] [--dir /opt/goose-web] [--user goose]
+#                                [--data /var/lib/goose-web] [--admin NAME] [--no-service]
+#
+# Installs: the apt packages (python3-venv, python3-pip, git, bubblewrap, slirp4netns, util-linux, iptables,
+# iproute2, busybox-static, curl, ca-certificates), the unprivileged system user (default "goose"), the git
+# clone with its virtualenv (.venv, hash-locked dependencies, editable package), a starter config.yaml in
+# <data>/profiles/_system/ (written once, never overwritten), the systemd unit goose-web.service (from
+# scripts/goose-web.service with @USER@, @DIR@, @DATA@ filled in) and the AppArmor profile
+# /etc/apparmor.d/goose-web-lxc-exec for the MXC sandbox executor (needed when the kernel restricts
+# unprivileged user namespaces: /proc/sys/kernel/apparmor_restrict_unprivileged_userns = 1).
+#
+# Safe to run again: an existing clone is fetched, an existing virtualenv and config.yaml are kept.
+set -euo pipefail
+set -E
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+
+usage_text() {
+    cat <<'EOF'
+Usage: sudo bash scripts/install.sh [options]
+
+  --repo-url URL   git repository to clone (default https://github.com/GhostNet117/Goose_Web_UI.git)
+  --dir PATH       install folder for the git clone and its virtualenv (default /opt/goose-web)
+  --user NAME      unprivileged system user that runs the gateway (default goose)
+  --data PATH      data folder: profiles, database, logs (default /var/lib/goose-web)
+  --admin NAME     also run "init --admin NAME" (prints the initial password once)
+  --no-service     do not install or start the systemd unit goose-web.service
+  -h, --help       show this help
+EOF
+}
+
+die_usage() {
+    printf 'install.sh: %s\n\n' "$*" >&2
+    usage_text >&2
+    exit 2
+}
+
+say()  { printf '\n==> %s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+die()  { trap - ERR 2>/dev/null || true; printf 'install.sh: FAILED: %s\n' "$*" >&2; exit 1; }
+on_err() {
+    local rc=$? line="${1:-?}"
+    trap - ERR 2>/dev/null || true
+    printf 'install.sh: FAILED: unexpected error at line %s (exit %s)\n' "$line" "$rc" >&2
+    exit 1
+}
+
+# Run a command, capture its combined output in CAP_OUT and return its exit code.
+capture() {
+    local rc=0
+    CAP_OUT="$( trap - ERR; "$@" 2>&1 )" || rc=$?
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------------------------------- arguments
+REPO_URL="https://github.com/GhostNet117/Goose_Web_UI.git"
+DIR="/opt/goose-web"
+USER_NAME="goose"
+DATA="/var/lib/goose-web"
+ADMIN=""
+NO_SERVICE=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --repo-url)   [ $# -ge 2 ] || die_usage "--repo-url needs a value"; REPO_URL="$2"; shift 2 ;;
+        --repo-url=*) REPO_URL="${1#*=}"; shift ;;
+        --dir)        [ $# -ge 2 ] || die_usage "--dir needs a value"; DIR="$2"; shift 2 ;;
+        --dir=*)      DIR="${1#*=}"; shift ;;
+        --user)       [ $# -ge 2 ] || die_usage "--user needs a value"; USER_NAME="$2"; shift 2 ;;
+        --user=*)     USER_NAME="${1#*=}"; shift ;;
+        --data)       [ $# -ge 2 ] || die_usage "--data needs a value"; DATA="$2"; shift 2 ;;
+        --data=*)     DATA="${1#*=}"; shift ;;
+        --admin)      [ $# -ge 2 ] || die_usage "--admin needs a value"; ADMIN="$2"; shift 2 ;;
+        --admin=*)    ADMIN="${1#*=}"; shift ;;
+        --no-service) NO_SERVICE=1; shift ;;
+        -h|--help)    usage_text; exit 0 ;;
+        *)            die_usage "unknown option: $1" ;;
+    esac
+done
+
+# -DIR and -DATA end up in the systemd unit and in sed: plain absolute paths only. USER_NAME is a user name.
+for v in "$DIR" "$DATA"; do
+    if ! [[ "$v" =~ ^/[A-Za-z0-9._/@+-]+$ ]]; then
+        die_usage "path must be absolute and contain only letters, digits and . _ / @ + -: $v"
+    fi
+done
+if ! [[ "$USER_NAME" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    die_usage "invalid --user '$USER_NAME'"
+fi
+if ! [[ "$REPO_URL" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@~%+-]*$ ]]; then
+    die_usage "invalid --repo-url"
+fi
+if [ -n "$ADMIN" ] && ! [[ "$ADMIN" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+    die_usage "invalid --admin name"
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    die "run as root: sudo bash $0 $*"
+fi
+
+trap 'on_err $LINENO' ERR
+TMP_UNIT=""
+cleanup() { if [ -n "${TMP_UNIT:-}" ] && [ -f "${TMP_UNIT:-}" ]; then rm -f -- "$TMP_UNIT"; fi; }
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------------------------------- packages
+install_packages() {
+    local pkgs=(python3-venv python3-pip git bubblewrap slirp4netns util-linux iptables iproute2 busybox-static curl ca-certificates)
+    if ! command -v apt-get >/dev/null 2>&1; then
+        warn "apt-get not found: install these packages yourself: ${pkgs[*]}"
+        return 0
+    fi
+    local missing=() p
+    for p in "${pkgs[@]}"; do
+        if ! dpkg -s "$p" >/dev/null 2>&1; then missing+=("$p"); fi
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+        say "Packages: all already installed"
+        return 0
+    fi
+    say "Installing packages: ${missing[*]}"
+    export DEBIAN_FRONTEND=noninteractive
+    if ! apt-get install -y --no-install-recommends "${missing[@]}"; then
+        say "apt-get install failed; updating the package lists and trying once more"
+        apt-get update -qq || warn "apt-get update failed"
+        apt-get install -y --no-install-recommends "${missing[@]}" || die "apt-get install failed: ${missing[*]}"
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------------- user
+ensure_user() {
+    if ! getent group "$USER_NAME" >/dev/null 2>&1; then
+        groupadd --system "$USER_NAME" || die "could not create group $USER_NAME"
+    fi
+    if ! id -u "$USER_NAME" >/dev/null 2>&1; then
+        useradd -r -m -d "/home/$USER_NAME" -s /bin/bash -g "$USER_NAME" "$USER_NAME" || die "could not create user $USER_NAME"
+        say "Created system user $USER_NAME (home /home/$USER_NAME)"
+    else
+        say "Service user $USER_NAME already exists"
+    fi
+}
+run_as_user() {   # run a command as the service user, with its own HOME (this script runs as root)
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$USER_NAME" -- env HOME="$USER_HOME" USER="$USER_NAME" LOGNAME="$USER_NAME" "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo -u "$USER_NAME" env HOME="$USER_HOME" USER="$USER_NAME" LOGNAME="$USER_NAME" "$@"
+    else
+        su -s /bin/bash "$USER_NAME" -c "$(printf '%q ' "$@")"
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------------- main
+install_packages
+ensure_user
+USER_HOME="$( getent passwd "$USER_NAME" | cut -d: -f6 )" || USER_HOME=""
+if [ -z "$USER_HOME" ]; then USER_HOME="/home/$USER_NAME"; fi
+
+say "Code: $REPO_URL -> $DIR"
+export GIT_TERMINAL_PROMPT=0
+if [ -d "$DIR/.git" ]; then
+    say "Updating the existing clone in $DIR"
+    git -C "$DIR" fetch --tags --prune origin || die "git fetch failed in $DIR"
+    if git -C "$DIR" symbolic-ref -q HEAD >/dev/null 2>&1; then
+        if git -C "$DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+            git -C "$DIR" merge --ff-only '@{u}' || warn "could not fast-forward $DIR to its upstream; keeping the current checkout"
+        else
+            warn "the clone in $DIR is on a branch without upstream; keeping the current checkout"
+        fi
+    else
+        say "The clone is at a detached commit ($(git -C "$DIR" rev-parse --short HEAD 2>/dev/null || echo '?')); keeping it (upgrade with scripts/upgrade.sh)"
+    fi
+elif [ -e "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null || true)" ]; then
+    die "$DIR exists and is not a git clone; move it away or choose another --dir"
+else
+    mkdir -p -- "$(dirname -- "$DIR")"
+    git clone "$REPO_URL" "$DIR" || die "git clone $REPO_URL failed"
+fi
+say "Code checked out: $DIR"
+
+VENV="$DIR/.venv"
+PY="$VENV/bin/python"
+say "Virtualenv: $VENV"
+if [ ! -x "$PY" ]; then
+    python3 -m venv "$VENV" || die "python3 -m venv failed (is python3-venv installed?)"
+else
+    say "Keeping the existing virtualenv"
+fi
+[ -f "$DIR/requirements.lock" ] || die "requirements.lock is missing in $DIR"
+say "Installing the locked dependencies (pip --require-hashes -r requirements.lock)"
+"$PY" -m pip install --require-hashes -r "$DIR/requirements.lock" || die "dependency installation failed (pip --require-hashes -r requirements.lock)"
+say "Installing goose-web (editable, --no-deps)"
+"$PY" -m pip install --no-deps -e "$DIR" || die "package installation failed (pip --no-deps -e $DIR)"
+
+SYS_DIR="$DATA/profiles/_system"
+CFG="$SYS_DIR/config.yaml"
+say "Data: $DATA"
+mkdir -p -- "$SYS_DIR" || die "could not create $SYS_DIR"
+if [ ! -f "$CFG" ]; then
+    cat > "$CFG" <<EOF
+# goose-web configuration (see docs/CONFIGURATION.md). Environment overrides: GOOSE_WEB__SECTION__KEY.
+server:
+  host: "0.0.0.0"
+  port: 8710
+  public_url: ""
+  tls: "auto"            # auto | self-signed | files | off (Admin > System > HTTPS overrides it)
+paths:
+  profiles_root: "$DATA/profiles"
+EOF
+    chmod 0640 "$CFG" 2>/dev/null || true
+    say "Wrote the starter config $CFG"
+else
+    say "Keeping the existing config $CFG"
+fi
+chmod 0750 "$DATA" "$DATA/profiles" "$SYS_DIR" 2>/dev/null || true
+
+say "Ownership: $USER_NAME:$USER_NAME on $DIR and $DATA"
+chown -R "$USER_NAME:$USER_NAME" "$DIR" "$DATA" || die "chown failed"
+chmod +x "$DIR/scripts/upgrade.sh" "$DIR/scripts/install.sh" 2>/dev/null || true
+
+# ---------------------------------------------------------------------------------------------------- --admin init
+if [ -n "$ADMIN" ]; then
+    say "Initialising the database and the first admin '$ADMIN' (a random initial password is printed once)"
+    rc=0
+    capture run_as_user "$PY" -m goose_web --config "$CFG" init --admin "$ADMIN" || rc=$?
+    printf '%s\n' "$CAP_OUT"
+    if [ "$rc" -ne 0 ]; then die "init failed (exit $rc)"; fi
+fi
+
+# ---------------------------------------------------------------------------------------------------- AppArmor
+# Needed when the kernel restricts unprivileged user namespaces to profiles
+# (/proc/sys/kernel/apparmor_restrict_unprivileged_userns = 1, Ubuntu 24.04+ and derivatives): the MXC
+# sandbox executor (lxc-exec) creates user namespaces. Content as shipped with Goose Web.
+APPARMOR_FILE=/etc/apparmor.d/goose-web-lxc-exec
+say "AppArmor profile: $APPARMOR_FILE"
+mkdir -p /etc/apparmor.d
+cat > "$APPARMOR_FILE" <<'EOF'
+abi <abi/5.0>,
+include <tunables/global>
+
+profile goose-web-lxc-exec /opt/goose-web/vendor/mxc/*/lxc-exec flags=(attach_disconnected,mediate_deleted) {
+  allow capability,
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+  allow pix /**,
+  include if exists <local/goose-web-lxc-exec>
+}
+EOF
+chmod 0644 "$APPARMOR_FILE" 2>/dev/null || true
+if command -v apparmor_parser >/dev/null 2>&1; then
+    if apparmor_parser -r "$APPARMOR_FILE"; then
+        say "Loaded the AppArmor profile goose-web-lxc-exec"
+    else
+        warn "apparmor_parser -r $APPARMOR_FILE failed; the MXC sandbox needs this profile when /proc/sys/kernel/apparmor_restrict_unprivileged_userns is 1"
+    fi
+else
+    warn "apparmor_parser not found: wrote $APPARMOR_FILE but did not load it (install apparmor, then run: apparmor_parser -r $APPARMOR_FILE)"
+fi
+if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+    say "apparmor_restrict_unprivileged_userns = $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo '?')"
+fi
+
+# ---------------------------------------------------------------------------------------------------- polkit
+# The Update button (Admin > Settings > Updates) runs scripts/upgrade.sh as the service user. -Detached hands the
+# upgrade to a transient unit (goose-web-upgrade.service) so the gateway's restart (KillMode=control-group) cannot
+# kill it, and the upgrade restarts goose-web.service. Both are polkit actions of systemd1.manage-units: this rule
+# lets the service user do exactly these two, and nothing else.
+POLKIT_DIR=/etc/polkit-1/rules.d
+POLKIT_FILE="$POLKIT_DIR/50-goose-web.rules"
+if [ -d /etc/polkit-1 ] || command -v polkitd >/dev/null 2>&1 || [ -d /usr/lib/polkit-1 ]; then
+    say "polkit rule: $POLKIT_FILE (lets $USER_NAME restart goose-web.service and start the upgrade unit)"
+    mkdir -p "$POLKIT_DIR"
+    cat > "$POLKIT_FILE" <<EOF
+// Goose Web (Linux, spec 048): the gateway's own service account may restart its service and start the
+// detached upgrade unit (scripts/upgrade.sh -Detached). Nothing else - any other unit or verb is refused.
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "$USER_NAME") { return; }
+    if (action.id === "org.freedesktop.systemd1.manage-units") {
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if ((unit === "goose-web.service" || unit === "goose-web-upgrade.service") &&
+            (verb === "restart" || verb === "start" || verb === "stop")) {
+            return polkit.Result.YES;
+        }
+    }
+});
+EOF
+    chmod 0644 "$POLKIT_FILE" 2>/dev/null || true
+    systemctl try-reload-or-restart polkit.service >/dev/null 2>&1 || \
+        systemctl kill -s HUP polkit.service >/dev/null 2>&1 || \
+        warn "could not reload polkit; rebooting (or: systemctl restart polkit) loads $POLKIT_FILE"
+else
+    warn "polkit not found: without $POLKIT_FILE the Update button's -Detached upgrade falls back to a detached session that the service restart may kill; see docs/ADMINISTRATION.md (Linux)"
+fi
+
+# ---------------------------------------------------------------------------------------------------- systemd
+UNIT_DST=/etc/systemd/system/goose-web.service
+if [ "$NO_SERVICE" = 1 ]; then
+    say "Skipping the systemd unit and the service (--no-service)"
+else
+    UNIT_SRC="$DIR/scripts/goose-web.service"
+    if [ ! -f "$UNIT_SRC" ]; then UNIT_SRC="$SCRIPT_DIR/goose-web.service"; fi
+    if [ ! -f "$UNIT_SRC" ]; then die "goose-web.service template not found (looked in $DIR/scripts and $SCRIPT_DIR)"; fi
+    TMP_UNIT="$(mktemp)" || die "mktemp failed"
+    sed -e "s|@DIR@|$DIR|g" -e "s|@DATA@|$DATA|g" -e "s|@USER@|$USER_NAME|g" "$UNIT_SRC" > "$TMP_UNIT" || die "could not render the unit from $UNIT_SRC"
+    install -m 0644 "$TMP_UNIT" "$UNIT_DST" || die "could not install $UNIT_DST"
+    rm -f -- "$TMP_UNIT"; TMP_UNIT=""
+    say "Installed $UNIT_DST"
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || warn "systemctl daemon-reload failed"
+        systemctl enable --now goose-web.service || die "systemctl enable --now goose-web failed (see: journalctl -u goose-web)"
+        say "Enabled and started goose-web.service"
+    else
+        warn "systemd is not running here: the unit is installed but not enabled; start it with: systemctl daemon-reload && systemctl enable --now goose-web"
+    fi
+fi
+
+# ---------------------------------------------------------------------------------------------------- next steps
+cat <<EOF
+
+Goose Web is installed.
+
+  Code:       $DIR
+  Virtualenv: $VENV
+  Config:     $CFG
+  Data:       $DATA
+  User:       $USER_NAME
+  Service:    goose-web.service (systemd unit /etc/systemd/system/goose-web.service)
+
+Next steps:
+  1. Create the database and the first administrator (prints the initial password once), unless you passed --admin:
+       sudo -u $USER_NAME $VENV/bin/python -m goose_web --config $CFG init --admin NAME
+     (a chosen password instead of a generated one: add --password-file FILE or --password-file - for stdin)
+  2. Install the MXC sandbox executor (needed by sandboxed members; scripts/upgrade.sh also does this):
+       sudo -u $USER_NAME $VENV/bin/python -m goose_web --config $CFG sandbox install-mxc --if-missing
+  3. Run the diagnostics:
+       sudo -u $USER_NAME $VENV/bin/python -m goose_web --config $CFG check
+  4. Open https://<host>:8710/ - the gateway makes its own HTTPS certificate at first start (tls status).
+EOF
