@@ -1152,6 +1152,13 @@ def _team_lines(settings) -> list[str]:
             # spec 047: a team folder or extra folder stored as a network (UNC) path (left out for the members)
             errs += [w["text"] for w in _pol.team_warnings(pol, hints=1, members=n)
                      if w.get("code") == "network_folder"]
+            # spec 048 (review round 1 finding 4): deny_roots need the MXC backend; AppContainer fails closed, so
+            # a team with denied folders and sandbox.backend appcontainer has members who cannot start an agent
+            if _pol.deny_list(pol):
+                from .config import sandbox_backend as _sb_backend
+                errs += [w["text"] for w in _pol.team_warnings(pol, hints=1, members=n,
+                                                              sandbox_backend=_sb_backend(settings))
+                         if w.get("code") == "deny_needs_mxc"]
             for e in errs:
                 out.append(f"[!!] team {t['name']} ({n} member(s)): {e}")
             if not errs:

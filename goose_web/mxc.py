@@ -830,6 +830,35 @@ def resolved(p: str) -> str:
     return _real(c if not why else p)
 
 
+def _plain_inside(root: str | Path, target: str | Path) -> bool:
+    """True when `target` lies inside `root` and NO path component from `root` (included) down to `target`
+    (included) is a symbolic link, junction or mount point - and the link-resolved paths agree (spec 048,
+    review round 1 finding 3). Used before the gateway writes into a member's profile on their behalf
+    (the member's agent can replace a folder there with a link to anywhere the gateway account can write)."""
+    try:
+        r = Path(os.path.abspath(str(root)))
+        t = Path(os.path.abspath(str(target)))
+        rel = t.relative_to(r)
+    except (OSError, ValueError):
+        return False
+    cur = r
+    for part in ("", *rel.parts):
+        if part:
+            cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if os.path.islink(cur) or (getattr(st, "st_file_attributes", 0) & 0x400):    # 0x400 = reparse point
+            return False
+    if not r.is_dir():
+        return False
+    rr, rt = os.path.realpath(str(r)), os.path.realpath(str(t))
+    return rt == rr or rt.startswith(rr.rstrip("\\/") + os.sep)
+
+
 def grant_problem(path: str, mode: str, *, profile_root: str, profiles_root: str, system_dir: str,
                   protected_write: list[str] = (), protected_any: list[str] = ()) -> str:
     """'' when `path` may be granted with `mode` ('modify' | 'read') to the member whose profile is `profile_root`,
@@ -1105,17 +1134,22 @@ def proxy_wrapper(profile_root: str, credential: str, port: int) -> str:
     import stat as _stat
     if not credential or ":" not in credential or any(c in credential for c in "'\n\r\x00"):
         return ""
-    folder = Path(profile_root) / ".goose-web" / "proxy"
+    root = Path(profile_root)
+    folder = root / ".goose-web" / "proxy"
     target = folder / "exec.sh"
     try:
+        # The member's agent has Modify on its profile root and can replace `.goose-web` (or `proxy`) with a
+        # link. Refuse unless no component from the profile down to the file is a link and the file really
+        # lies inside the profile - checked before anything is created or chmod'ed (review round 1, finding 3).
+        if not root.is_dir() or not _plain_inside(root, target):
+            return ""
         folder.mkdir(parents=True, exist_ok=True)
+        if not _plain_inside(root, target):
+            return ""
         try:
             os.chmod(folder, 0o700)
         except OSError:
             pass
-        # never write through a link, and the folder must be the one in the profile (not a link elsewhere)
-        if os.path.islink(folder) or os.path.islink(target):
-            return ""
         text = (
             "#!/bin/sh\n"
             "# Goose Web: Linux MXC proxy credential wrapper (spec 048). Written at every worker start into the\n"
@@ -1140,6 +1174,12 @@ def proxy_wrapper(profile_root: str, credential: str, port: int) -> str:
         tmp = folder / f".exec.sh.{secrets.token_hex(4)}.tmp"
         tmp.write_text(text, encoding="utf-8")
         os.chmod(tmp, 0o700)
+        if not _plain_inside(root, target):     # still the profile's own folder right before the swap
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return ""
         os.replace(tmp, target)
         return str(target)
     except OSError:

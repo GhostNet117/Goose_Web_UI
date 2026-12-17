@@ -320,8 +320,10 @@ class Ctx:
         if relays:   # the AppContainer relay forwarder runs on the gateway's base Python (not needed with MXC)
             read_dirs = read_dirs + [rl.python_for_container()[1]]
         # Spec 048: folders the member may not reach at all, even inside a granted folder (policy deny_roots; DENY
-        # WINS). The MXC policy builder makes them deniedPaths (Windows and Linux); the AppContainer backend has no
-        # deny primitive (its grants are an ACL on the folder: the file API and the firewall still refuse them).
+        # WINS). The MXC policy builder makes them deniedPaths (Windows and Linux). The AppContainer backend has no
+        # deny primitive (its grants are an allow entry inherited by everything below the folder), so a worker with
+        # deny_roots does not start in AppContainer - it fails closed (workers._start_sandboxed, review round 1
+        # finding 4); the file API and the chat firewall still refuse them everywhere.
         deny = list(getattr(roots, "deny", None) or [])
         # Spec 025: both backends' facts; the worker picks the backend at start (MXC, or the AppContainer fallback).
         # Every value is stable between calls: a changed spec marks the worker for a restart when it is quiet.

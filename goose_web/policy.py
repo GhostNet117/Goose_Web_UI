@@ -473,7 +473,7 @@ def check_session_choice(policy: dict, load_result: dict | None) -> None:
 def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set | None = None,
                   extension_items: set | None = None, command_items: set | None = None,
                   sandbox: bool | None = None, host_tool_items: dict | None = None,
-                  host_tools_reach: bool | None = None) -> list[dict]:
+                  host_tools_reach: bool | None = None, sandbox_backend: str | None = None) -> list[dict]:
     """What the admin should know about a team's experience (Experience page). level: err | warn | info.
     `provider_items`: the ids of the providers this team has as library items (None = not looked at);
     `extension_items`: the names of its extension items; `command_items`: those of them that start a program
@@ -558,6 +558,11 @@ def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set
                 "Denied folders outside every folder this team is granted (their own workspace and the team folder "
                 "are granted to every member): " + ", ".join(loose[:5]) + (" ..." if len(loose) > 5 else "") +
                 " - these restrict nothing today (members could not open them anyway).")})
+        if sandbox_backend == "appcontainer":
+            out.append({"level": "warn", "code": "deny_needs_mxc", "text": (
+                "Denied folders need the MXC sandbox backend, but sandbox.backend is 'appcontainer' (or the fallback "
+                "is): the AppContainer backend cannot enforce a denied folder, so this team's members' agents do not "
+                "start there (fail closed). Use 'mxc' or remove the denied folders.")})
     if str(p.get("network") or "") in NETWORK_MODES:
         out.append({"level": "info", "text": (
             f"This team's sandbox network is '{p['network']}' (its own setting, instead of sandbox.network): "
@@ -801,6 +806,24 @@ def deny_list(policy: dict) -> list[str]:
     """The policy's deny_roots: absolute local folders, no "*", no network paths (spec 048)."""
     return list(dict.fromkeys(str(r) for r in (policy or {}).get("deny_roots") or []
                               if r and r != ANY and not is_unc_path(str(r))))
+
+
+def holds_deny(path: str, deny: list[str]) -> bool:
+    """True if `path` is, lies inside, or CONTAINS a denied folder (lexical form and with links resolved).
+    Spec 048, review round 1 finding 2: the deny list names absolute paths, so renaming or moving an ANCESTOR
+    of a denied folder would leave the deny pointing at a path that no longer exists and hand the member back
+    the folder the administrator denied. The file browser refuses to rename, move or delete such a folder."""
+    if not deny:
+        return False
+    np, rp = _norm(path), _real(path)
+    for d in deny:
+        dn = _norm(d)
+        if _within(np, dn) or _within(dn, np):
+            return True
+        dr = _real(d)
+        if rp is not None and dr is not None and (_within(rp, dr) or _within(dr, rp)):
+            return True
+    return False
 
 
 def path_allowed(path: str, roots: list[str]) -> bool:

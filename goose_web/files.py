@@ -347,12 +347,19 @@ def _is_top(path: Any, tops: list[str]) -> bool:
     return bool(r) and any(t == r or t.startswith(r.rstrip("\\/") + os.sep) for t in reals)
 
 
-def _protect(c, u: dict, src: Path, tops: list[str]) -> None:
+def _protect(c, u: dict, src: Path, tops: list[str], policy: dict | None = None) -> None:
     """What may not be renamed, moved or deleted: a top folder (a location, any team's or person's folder) or a
     folder holding one; for members a Goose hints file and anything in or named `.agents`, `.goose` or `.claude` (the
-    administrator's)."""
+    administrator's); spec 048 (review round 1, finding 2): a folder that is, holds or lies inside a folder the
+    policy denies (deny_roots names absolute paths - moving an ancestor of a denied folder would leave the deny
+    pointing at a path that no longer exists and give the member back what the administrator denied)."""
     if _is_top(src, tops):
         raise HTTPError(403, "denied", "A location's top folder cannot be renamed, moved or deleted.")
+    deny = list(getattr(c.roots_for(u, policy), "deny", None) or [])
+    if deny and pol.holds_deny(str(src), deny):
+        raise HTTPError(403, "denied", "This folder is, holds or lies inside a folder your administrator denied; it "
+                                       "cannot be renamed, moved or deleted from the file browser. Ask your "
+                                       "administrator.")
     api = _api()
     api._refuse_hint_name(u, src.name)
     if u["role"] != "admin":     # F-7: also by its long name (an 8.3 alias such as GOOSEH~1 names the same file)
@@ -1584,7 +1591,7 @@ async def rename_route(request: Request):
     src = _check(c, u, _arg_path(b.get("path")), write=True)
     name = clean_name(b.get("name"))
     tops = await asyncio.to_thread(_tops, c, u, policy)
-    _protect(c, u, src, tops)
+    _protect(c, u, src, tops, policy)
     await _protect_tree(u, src)
     if not os.path.lexists(src):
         raise HTTPError(404, "not_found", NOT_FOUND)
@@ -1627,7 +1634,7 @@ async def move_route(request: Request):
     for raw in paths:
         try:
             src = _check(c, u, _arg_path(raw), write=True)
-            _protect(c, u, src, tops)
+            _protect(c, u, src, tops, policy)
             await _protect_tree(u, src)
             try:
                 st = os.lstat(src)
@@ -1702,7 +1709,7 @@ async def delete_route(request: Request):
     for raw in paths:
         try:
             src = _check(c, u, _arg_path(raw), write=True)
-            _protect(c, u, src, tops)
+            _protect(c, u, src, tops, policy)
             await _protect_tree(u, src)
             if not os.path.lexists(src):
                 raise HTTPError(404, "not_found", NOT_FOUND)

@@ -718,6 +718,8 @@ async def fs_list(request: Request):
     if not p.is_dir():
         raise HTTPError(404, "not_found", "Folder not found")
 
+    deny = list(getattr(c.roots_for(u), "deny", None) or [])     # spec 048: denied sub-folders are hidden here too
+
     def scan():
         out = []
         with os.scandir(p) as it:
@@ -725,6 +727,8 @@ async def fs_list(request: Request):
                 if i >= 5000:
                     break
                 if files_api.is_recycle_name(e.name):    # spec 041: never listed
+                    continue
+                if deny and acp_policy._hits_deny(e.path, deny):    # review round 1 finding 5: as files.list_route
                     continue
                 try:
                     st = e.stat()
@@ -1711,7 +1715,14 @@ def _team_view(c: Ctx, t: dict) -> dict:
                     if isinstance(e, dict) and e.get("type") in ("builtin", "platform") and e.get("name")},
                 command_items={r["name"] for r in ext_rows
                                if acp_policy.is_command_extension((r.get("payload") or {}).get("entry"))},
-                sandbox=_sandbox_on(c), **_host_tool_view(c, t))}
+                sandbox=_sandbox_on(c), sandbox_backend=_sandbox_backend_name(c), **_host_tool_view(c, t))}
+
+
+def _sandbox_backend_name(c: Ctx) -> str:
+    """sandbox.backend (spec 048, review round 1 finding 4): the team page warns that AppContainer cannot enforce
+    deny_roots; "" when the sandbox is off (the warning is about sandboxed members)."""
+    from .config import sandbox_backend
+    return sandbox_backend(c.settings) if _sandbox_on(c) else ""
 
 
 def _host_tool_view(c: Ctx, t: dict) -> dict:

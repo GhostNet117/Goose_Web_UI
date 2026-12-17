@@ -8,9 +8,12 @@
 # iproute2, busybox-static, curl, ca-certificates), the unprivileged system user (default "goose"), the git
 # clone with its virtualenv (.venv, hash-locked dependencies, editable package), a starter config.yaml in
 # <data>/profiles/_system/ (written once, never overwritten), the systemd unit goose-web.service (from
-# scripts/goose-web.service with @USER@, @DIR@, @DATA@ filled in) and the AppArmor profile
+# scripts/goose-web.service with @USER@, @DIR@, @DATA@ filled in), the AppArmor profile
 # /etc/apparmor.d/goose-web-lxc-exec for the MXC sandbox executor (needed when the kernel restricts
-# unprivileged user namespaces: /proc/sys/kernel/apparmor_restrict_unprivileged_userns = 1).
+# unprivileged user namespaces: /proc/sys/kernel/apparmor_restrict_unprivileged_userns = 1), the fixed
+# root-owned update worker (scripts/upgrade-worker.sh -> /usr/local/lib/goose-web/upgrade-worker.sh, units
+# goose-web-upgrade.service and goose-web-upgrade.path) and a polkit rule letting the service user restart /
+# start / stop goose-web.service only.
 #
 # Safe to run again: an existing clone is fetched, an existing virtualenv and config.yaml are kept.
 set -euo pipefail
@@ -271,26 +274,76 @@ if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
     say "apparmor_restrict_unprivileged_userns = $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo '?')"
 fi
 
+# ---------------------------------------------------------------------------------------------------- upgrade worker
+# The Update button (Admin > Settings > Updates) runs scripts/upgrade.sh as the service user. -Detached writes a
+# request file <system_dir>/update/request.json; the fixed, root-owned .path unit goose-web-upgrade.path sees it
+# and starts the oneshot goose-web-upgrade.service, which runs upgrade-worker.sh as the service user in its own
+# cgroup - so the gateway's restart (KillMode=control-group) cannot kill it. The unit's command never changes and
+# the request carries only a commit, a wait, a force flag and a log path (security review round 1, finding 1:
+# the earlier design let the service account start an arbitrary transient unit through polkit).
+UPGRADE_WORKER=/usr/local/lib/goose-web/upgrade-worker.sh
+say "Upgrade worker: $UPGRADE_WORKER (+ units goose-web-upgrade.service, goose-web-upgrade.path)"
+mkdir -p -- "$(dirname -- "$UPGRADE_WORKER")"
+if [ -f "$DIR/scripts/upgrade-worker.sh" ]; then
+    install -m 0755 -o root -g root "$DIR/scripts/upgrade-worker.sh" "$UPGRADE_WORKER" || die "could not install $UPGRADE_WORKER"
+elif [ -f "$SCRIPT_DIR/upgrade-worker.sh" ]; then
+    install -m 0755 -o root -g root "$SCRIPT_DIR/upgrade-worker.sh" "$UPGRADE_WORKER" || die "could not install $UPGRADE_WORKER"
+else
+    die "scripts/upgrade-worker.sh not found (looked in $DIR/scripts and $SCRIPT_DIR)"
+fi
+SYS_DIR_FOR_UNITS="$DATA/profiles/_system"
+cat > /etc/systemd/system/goose-web-upgrade.service <<EOF
+# Goose Web update worker (spec 048): fixed, root-owned oneshot. Triggered by goose-web-upgrade.path when the
+# gateway writes $SYS_DIR_FOR_UNITS/update/request.json. Runs the upgrade as the service user, in its own cgroup.
+[Unit]
+Description=Goose Web update worker
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=$USER_NAME
+Group=$USER_NAME
+WorkingDirectory=$DIR
+Environment=GOOSE_WEB_INSTALL_DIR=$DIR
+Environment=GOOSE_WEB_CONFIG=$SYS_DIR_FOR_UNITS/config.yaml
+ExecStart=$UPGRADE_WORKER
+TimeoutStartSec=0
+EOF
+cat > /etc/systemd/system/goose-web-upgrade.path <<EOF
+# Goose Web update trigger (spec 048): starts goose-web-upgrade.service when the request file appears.
+[Unit]
+Description=Goose Web update trigger
+[Path]
+PathExists=$SYS_DIR_FOR_UNITS/update/request.json
+Unit=goose-web-upgrade.service
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 /etc/systemd/system/goose-web-upgrade.service /etc/systemd/system/goose-web-upgrade.path
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || warn "systemctl daemon-reload failed"
+    systemctl enable --now goose-web-upgrade.path || warn "could not enable goose-web-upgrade.path; the Update button's detached upgrade will fall back to a session that the restart may kill"
+fi
+
 # ---------------------------------------------------------------------------------------------------- polkit
-# The Update button (Admin > Settings > Updates) runs scripts/upgrade.sh as the service user. -Detached hands the
-# upgrade to a transient unit (goose-web-upgrade.service) so the gateway's restart (KillMode=control-group) cannot
-# kill it, and the upgrade restarts goose-web.service. Both are polkit actions of systemd1.manage-units: this rule
-# lets the service user do exactly these two, and nothing else.
+# The upgrade worker restarts goose-web.service with "systemctl restart" (its own user, the service user). This
+# rule allows the service user that one action on that one unit - restart, start or stop - and nothing else:
+# no other unit, no other verb, no transient units.
 POLKIT_DIR=/etc/polkit-1/rules.d
 POLKIT_FILE="$POLKIT_DIR/50-goose-web.rules"
 if [ -d /etc/polkit-1 ] || command -v polkitd >/dev/null 2>&1 || [ -d /usr/lib/polkit-1 ]; then
-    say "polkit rule: $POLKIT_FILE (lets $USER_NAME restart goose-web.service and start the upgrade unit)"
+    say "polkit rule: $POLKIT_FILE (lets $USER_NAME restart/start/stop goose-web.service only)"
     mkdir -p "$POLKIT_DIR"
     cat > "$POLKIT_FILE" <<EOF
-// Goose Web (Linux, spec 048): the gateway's own service account may restart its service and start the
-// detached upgrade unit (scripts/upgrade.sh -Detached). Nothing else - any other unit or verb is refused.
+// Goose Web (Linux, spec 048): the gateway's own service account (and the update worker running as it) may
+// restart, start or stop the goose-web.service unit. Nothing else: no other unit, no other verb, no transient
+// units (security review round 1, finding 1).
 polkit.addRule(function(action, subject) {
     if (subject.user !== "$USER_NAME") { return; }
     if (action.id === "org.freedesktop.systemd1.manage-units") {
         var unit = action.lookup("unit");
         var verb = action.lookup("verb");
-        if ((unit === "goose-web.service" || unit === "goose-web-upgrade.service") &&
-            (verb === "restart" || verb === "start" || verb === "stop")) {
+        if (unit === "goose-web.service" && (verb === "restart" || verb === "start" || verb === "stop")) {
             return polkit.Result.YES;
         }
     }
@@ -301,7 +354,7 @@ EOF
         systemctl kill -s HUP polkit.service >/dev/null 2>&1 || \
         warn "could not reload polkit; rebooting (or: systemctl restart polkit) loads $POLKIT_FILE"
 else
-    warn "polkit not found: without $POLKIT_FILE the Update button's -Detached upgrade falls back to a detached session that the service restart may kill; see docs/ADMINISTRATION.md (Linux)"
+    warn "polkit not found: without $POLKIT_FILE the Update button's detached upgrade falls back to a detached session that the service restart may kill; see docs/ADMINISTRATION.md (Linux)"
 fi
 
 # ---------------------------------------------------------------------------------------------------- systemd

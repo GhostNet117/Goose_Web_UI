@@ -137,6 +137,157 @@ def test_files_listing_hides_a_denied_child_and_refuses_it(env, tmp_path):
         assert r.status_code == 200
 
 
+# ------------------------------------------------------------------ round 1 fixes (spec 048)
+def test_deny_cannot_be_escaped_by_renaming_or_moving_an_ancestor(env, tmp_path):
+    """Review round 1 finding 2: deny_roots name absolute paths; renaming or moving an ANCESTOR of a denied folder
+    used to leave the deny pointing at a path that no longer existed. _protect now refuses it."""
+    s, db, pr, c = env
+    from tests.test_team_profiles import client_for, sign_in, team, user
+    rw = tmp_path / "shared"
+    (rw / "proj" / "secret").mkdir(parents=True)
+    (rw / "proj" / "public.txt").write_text("ok", encoding="utf-8")
+    (rw / "proj" / "secret" / "key.txt").write_text("s3cret", encoding="utf-8")
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    tid = team(db, "Dev", {**ANYCHAT, "allowed_roots": [str(rw), str(other)],
+                           "deny_roots": [str(rw / "proj" / "secret")], "files": True, "files_manage": True})
+    dee = user(db, "dee")
+    db.set_user_team(dee["id"], tid)
+    dee = db.user_by_id(dee["id"])
+    pr.ensure_layout(dee)
+    csrf = {"X-CSRF-Token": "t"}
+    with client_for(c) as tc:
+        h = {**sign_in(tc, c, dee), **csrf}
+        r = tc.post("/api/files/rename", json={"path": str(rw / "proj"), "name": "proj2"}, headers=h)
+        assert r.status_code == 403 and r.json().get("error", "denied") == "denied", r.text
+        assert (rw / "proj" / "secret").is_dir() and not (rw / "proj2").exists()
+        r = tc.post("/api/files/move", json={"paths": [str(rw / "proj")], "to": str(other)}, headers=h)
+        assert r.status_code == 200 and r.json()["failed"] and r.json()["failed"][0]["path"] == str(rw / "proj")
+        assert (rw / "proj" / "secret").is_dir() and not (other / "proj").exists()
+        # the denied folder itself cannot be moved or renamed either
+        r = tc.post("/api/files/rename", json={"path": str(rw / "proj" / "secret"), "name": "x"}, headers=h)
+        assert r.status_code == 403
+        # deleting an ancestor is refused the same way (it would take the denied folder with it)
+        r = tc.post("/api/files/delete", json={"paths": [str(rw / "proj")]}, headers=h)
+        assert r.status_code == 200 and r.json()["failed"] and (rw / "proj" / "secret").is_dir()
+        # a sibling folder that neither holds nor lies inside a denied folder is still ordinary
+        r = tc.post("/api/files/rename", json={"path": str(rw / "proj" / "public.txt"), "name": "public2.txt"},
+                    headers=h)
+        assert r.status_code == 200, r.text
+
+
+def test_folder_picker_listing_hides_a_denied_child(env, tmp_path):
+    """Review round 1 finding 5: /api/fs/list (the folder picker) now filters denied entries like files.list_route."""
+    s, db, pr, c = env
+    from tests.test_team_profiles import client_for, sign_in, team, user
+    rw = tmp_path / "cases"
+    (rw / "hr").mkdir(parents=True)
+    (rw / "public").mkdir()
+    tid = team(db, "SOC", {**ANYCHAT, "allowed_roots": [str(rw)], "deny_roots": [str(rw / "hr")]})
+    dee = user(db, "dee")
+    db.set_user_team(dee["id"], tid)
+    dee = db.user_by_id(dee["id"])
+    pr.ensure_layout(dee)
+    with client_for(c) as tc:
+        h = sign_in(tc, c, dee)
+        r = tc.get("/api/fs/list", params={"path": str(rw)}, headers=h)
+        assert r.status_code == 200, r.text
+        names = [e["name"] for e in r.json()["entries"]]
+        assert "public" in names and "hr" not in names
+
+
+def test_proxy_wrapper_refuses_a_linked_component_above_the_proxy_folder(tmp_path):
+    """Review round 1 finding 3: a linked `.goose-web` (not only a linked `proxy` folder) is refused, and nothing
+    is created through the link."""
+    real = tmp_path / "real"
+    real.mkdir()
+    prof = tmp_path / "carol"
+    prof.mkdir()
+    link = prof / ".goose-web"
+    try:
+        os.symlink(str(real), str(link))
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links not available")
+    assert mxc.proxy_wrapper(str(prof), "gw:tok", 1) == ""
+    assert not (real / "proxy").exists()
+    # a linked `proxy` folder under a real `.goose-web`
+    prof2 = tmp_path / "dave"
+    (prof2 / ".goose-web").mkdir(parents=True)
+    try:
+        os.symlink(str(real), str(prof2 / ".goose-web" / "proxy"))
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links not available")
+    assert mxc.proxy_wrapper(str(prof2), "gw:tok", 1) == ""
+    assert not (real / "exec.sh").exists()
+    # the plain profile still works
+    prof3 = tmp_path / "erin"
+    prof3.mkdir()
+    w = mxc.proxy_wrapper(str(prof3), "gw:tok", 1234)
+    assert w and Path(w).is_file() and Path(w).resolve().is_relative_to(prof3.resolve())
+
+
+def test_appcontainer_refuses_a_member_with_denied_folders(env, tmp_path, monkeypatch):
+    """Review round 1 finding 4: the AppContainer backend cannot enforce deny_roots, so a worker with denied folders
+    fails closed there instead of starting with the denied folder open. The team warning names it."""
+    from goose_web import workers as wk
+    from goose_web import policy as P
+    from goose_web.workers import SandboxUnavailable
+    s, db, pr, c = env
+    deny = str(tmp_path / "shared" / "hr")
+    (tmp_path / "alice").mkdir()
+
+    def spec(deny_list):
+        return {"name": "GooseWeb.t.alice.abc", "profile_root": str(tmp_path / "alice"), "relays": [], "grants": {},
+                "caps": [], "backend": "appcontainer", "config_problems": [], "network": "internet",
+                "relay_targets": [], "mxc_grants": {}, "deny": deny_list, "path_dirs": [], "python_shim": "",
+                "profiles_root": str(tmp_path / "profiles"), "system_dir": str(s.system_dir),
+                "protected_write": [], "protected_any": []}
+
+    wm = wk.WorkerManager(s)
+    events = []
+    wm.on_sandbox_event = lambda action, w, detail: events.append((action, w.key, detail))
+    started = []
+
+    async def fake_start_appcontainer(ww):
+        started.append(ww)
+
+    monkeypatch.setattr(wm, "_start_appcontainer", fake_start_appcontainer)
+    w = wm.register("alice", "alice", None, False, [], sandbox=spec([deny]))
+    with pytest.raises(SandboxUnavailable):
+        asyncio.run(wm._start_sandboxed(w))
+    assert started == [] and w.state == "crashed"
+    assert "deny_roots" in w.last_error and "AppContainer" in w.last_error
+    assert events and events[-1][0] == "sandbox.unavailable"
+    # no denied folders: the AppContainer start is attempted as before
+    w2 = wm.register("bob", "bob", None, False, [], sandbox=spec([]))
+    asyncio.run(wm._start_sandboxed(w2))
+    assert started == [w2]
+    asyncio.run(wm.shutdown())
+    # the team warning (only with sandbox.backend appcontainer)
+    base = {**ANYCHAT, "deny_roots": [deny]}
+    ws = P.team_warnings(base, hints=1, members=1, sandbox=True, sandbox_backend="appcontainer")
+    assert any(w2.get("code") == "deny_needs_mxc" for w2 in ws)
+    ws = P.team_warnings(base, hints=1, members=1, sandbox=True, sandbox_backend="mxc")
+    assert not any(w2.get("code") == "deny_needs_mxc" for w2 in ws)
+
+
+def test_linux_update_handoff_uses_the_fixed_worker_not_a_transient_unit():
+    """Review round 1 finding 1: upgrade.sh -Detached must not start a transient unit through systemd-run; it writes
+    the request file for the fixed root-owned worker, and install.sh installs that worker plus a polkit rule that
+    names only goose-web.service."""
+    repo = Path(__file__).resolve().parents[1]
+    up = (repo / "scripts" / "upgrade.sh").read_text(encoding="utf-8")
+    assert "systemd-run" not in "\n".join(x for x in up.splitlines() if not x.lstrip().startswith("#"))
+    assert "request.json" in up and "goose-web-upgrade.path" in up
+    inst = (repo / "scripts" / "install.sh").read_text(encoding="utf-8")
+    assert "upgrade-worker.sh" in inst and "goose-web-upgrade.path" in inst
+    pol = inst[inst.index("polkit.addRule"):inst.index("EOF", inst.index("polkit.addRule"))]
+    assert 'unit === "goose-web.service"' in pol and "goose-web-upgrade" not in pol
+    worker = (repo / "scripts" / "upgrade-worker.sh").read_text(encoding="utf-8")
+    assert "[0-9a-f]{40}" in worker and "exec bash" in worker
+    assert (repo / "scripts" / "upgrade-worker.sh").is_file()
+
+
 # ------------------------------------------------------------------ deny_roots: the MXC policy builder
 def test_filter_denies_and_deny_problem(tmp_path):
     prof = tmp_path / "profiles" / "alice"

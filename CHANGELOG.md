@@ -19,8 +19,12 @@ sub-folders, per-team network - plus an audit record for every agent tool call.*
 - **The Update button works on Linux**: `selfupdate` runs `scripts/upgrade.sh` under bash (`-Ref <commit> -Detached
   -WaitHours N [-Force] -Log <path>` - the twin of `upgrade.ps1`: waits for idle, backs up config + database,
   `git checkout --detach`, `pip --require-hashes`, `sandbox install-mxc`, `check`, `systemctl restart`, healthz).
-  `-Detached` hands the upgrade to a transient systemd unit (`goose-web-upgrade.service`, allowed by the polkit
-  rule) so the gateway's restart cannot kill it; `scripts/install.sh` installs that rule. `bash` is required.
+  `-Detached` writes a request file (`<system_dir>/update/request.json`: commit, wait, force, log path - never a
+  command); the fixed, root-owned `.path` unit `goose-web-upgrade.path` starts the oneshot
+  `goose-web-upgrade.service`, which runs `scripts/upgrade-worker.sh` (installed as
+  `/usr/local/lib/goose-web/upgrade-worker.sh`) as the service user in its own cgroup, so the gateway's restart
+  cannot kill it. `scripts/install.sh` installs the worker and units, plus a polkit rule that lets the service
+  user restart/start/stop `goose-web.service` only. `bash` is required.
 - **Linux sandbox details**: MXC's bubblewrap backend refuses credentials in `runtimeConfig.networkProxy` (bwrap
   arguments are readable in /proc): the policy names the proxy without them and the agent runs through a small
   per-start wrapper in `<profile>/.goose-web/proxy/exec.sh` that adds the rotated credential to the proxy
@@ -40,6 +44,12 @@ sub-folders, per-team network - plus an audit record for every agent tool call.*
 - Admin > Teams > Folders: each row has a three-way access - Write / Read / Denied. Validation (`check_team_folders`,
   `deny_grant_problem`), warnings (a deny outside every grant restricts nothing), and the same checks for a
   person's overrides. A folder that is both granted and denied is removed from the grant lists when saved.
+- A denied folder cannot be escaped through the Files page: renaming, moving or deleting a folder that holds (or
+  lies inside) a denied one is refused, because a deny names an absolute path and moving an ancestor would leave
+  it pointing at nothing. Both listings hide a denied sub-folder (`/api/files/list` and the folder picker
+  `/api/fs/list`). The AppContainer backend cannot enforce a denied folder (its grant is inherited), so a
+  member with denied folders fails closed there instead of starting: use the MXC backend. The team page and
+  `goose-web check` say so.
 
 ### Per-team network (`network`) - new team policy key
 

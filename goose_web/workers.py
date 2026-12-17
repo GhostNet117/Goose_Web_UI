@@ -736,6 +736,14 @@ class WorkerManager:
                       w.key, st["reason"])
             self._sandbox_event("sandbox.fallback", w, {"from": "mxc", "to": "appcontainer",
                                                         "reason": st["reason"][:300]})
+        # Spec 048, review round 1 finding 4: the AppContainer backend has no deny primitive (its grants are an
+        # allow entry on the folder, inherited by everything below it), so deny_roots cannot be enforced there.
+        # Fail closed rather than let the agent read what the administrator denied: use the MXC backend.
+        deny = list(spec.get("deny") or [])
+        if deny:
+            self._fail_closed(w, f"denied folders (policy deny_roots, {len(deny)}) cannot be enforced in the "
+                                 "AppContainer sandbox: they need the MXC backend (sandbox.backend: mxc). Remove the "
+                                 "denied folders from the team or use MXC")
         await self.proxies.drop(w.key)
         await self._start_appcontainer(w)
 

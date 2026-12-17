@@ -24,19 +24,24 @@
 #   9. waits up to 120 s for http(s)://127.0.0.1:<server.port>/healthz to answer 200
 #  10. prints "[HH:MM:SS] Upgraded <old> -> <new> (commit <short>)"
 #
-# -Detached hands the rest of the upgrade to a transient systemd unit of its own (goose-web-upgrade.service,
-# started with `systemd-run --unit=goose-web-upgrade --collect`), which is in its own cgroup and survives the
-# gateway's restart (goose-web.service has KillMode=control-group: a child left in its cgroup would be killed by
-# the very restart the upgrade does). The installer writes the polkit rule that lets the service user start that
-# one unit and restart goose-web.service. Where systemd-run is not allowed or not present, it falls back to
-# re-executing this script in a new session (setsid), stdin/stdout to /dev/null, stderr appended to -Log,
-# inherited descriptors closed - which only survives the restart when it was not started from inside the service.
+# -Detached hands the rest of the upgrade to a fixed, root-owned systemd oneshot unit of its own
+# (goose-web-upgrade.service, triggered by the .path unit goose-web-upgrade.path when the request file
+# <system dir>/update/request.json appears). That unit runs in its own cgroup and survives the gateway's restart
+# (goose-web.service has KillMode=control-group: a child left in its cgroup would be killed by the very restart
+# the upgrade does). The installer writes the unit, its .path unit and the root-owned worker
+# (scripts/upgrade-worker.sh -> /usr/local/lib/goose-web/upgrade-worker.sh), plus a polkit rule that lets the
+# service user restart/start/stop goose-web.service only. The request file carries a commit, a wait, a force
+# flag and a log path - never a command (security review round 1, finding 1: the earlier `systemd-run` design
+# let the service account start an arbitrary transient unit). Where the worker is not installed (no systemd, no
+# .path unit), it falls back to re-executing this script in a new session (setsid), stdin/stdout to /dev/null,
+# stderr appended to -Log, inherited descriptors closed - which only survives the restart when it was not
+# started from inside the service.
 #
 # Never changed: config.yaml, the database content (migrations run when the new version opens it), profiles.
 #
-# NOTE: when this script is started from inside goose-web.service without the systemd-run step (no polkit
-# rule), the detached child stays in the service's cgroup and is killed by "systemctl restart goose-web".
-# Run the upgrade outside the service, or install the polkit rule (scripts/install.sh writes it).
+# NOTE: when this script is started from inside goose-web.service without the installed worker, the detached
+# child stays in the service's cgroup and is killed by "systemctl restart goose-web".
+# Run the upgrade outside the service, or install the worker (scripts/install.sh does).
 set -euo pipefail
 set -E
 
@@ -227,30 +232,35 @@ detach_exec() {   # runs in the forked child: close inherited descriptors, then 
 
 trap 'on_err $LINENO' ERR
 
-UPGRADE_UNIT="${UPGRADE_UNIT:-goose-web-upgrade}"
-
 if [ "$DETACHED" = 1 ]; then
     cd -- "$INSTALL_DIR" 2>/dev/null || cd -- "$SCRIPT_DIR" 2>/dev/null || true
     CHILD=( "${BASH:-bash}" "$SELF" -Ref "$REF" -WaitHours "$WAIT_HOURS" -Log "$LOG" )
     if [ "$FORCE" = 1 ]; then CHILD+=( -Force ); fi
-    # First choice on a systemd host: the upgrade runs as a transient unit of its own (goose-web-upgrade.service),
-    # NOT in the gateway's cgroup. With the unit's KillMode=control-group a process left in goose-web.service's
-    # cgroup is killed by the "systemctl restart goose-web" the upgrade itself does a few steps later. The
-    # installer writes the polkit rule that lets the service account start this one unit and restart goose-web.
-    if [ -z "${GOOSE_WEB_UPGRADE_NO_SYSTEMD:-}" ] && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
-        ME="$(id -un 2>/dev/null || echo '')"
-        GRP="$(id -gn 2>/dev/null || echo '')"
-        rc=0
-        ( trap - ERR
-          systemd-run --unit="$UPGRADE_UNIT" --collect --quiet \
-              --property="WorkingDirectory=$INSTALL_DIR" \
-              --uid="$ME" --gid="$GRP" \
-              "${CHILD[@]}" ) </dev/null >/dev/null 2>>"$LOG" || rc=$?
-        if [ "$rc" -eq 0 ]; then
-            say "Detached upgrade started (transient unit $UPGRADE_UNIT.service). Log: $LOG"
-            exit 0
+    # First choice on a systemd host: hand the upgrade to the installed, root-owned worker unit
+    # (goose-web-upgrade.path -> goose-web-upgrade.service -> upgrade-worker.sh). It runs in its own cgroup, NOT
+    # in the gateway's (KillMode=control-group would kill a child left there at the restart this upgrade does).
+    # The request file carries a commit, a wait, a force flag and a log path - never a command. A rename into
+    # place after a completed write, so the .path unit never sees a half-written request.
+    UPDATE_DIR="$SYSTEM_DIR/update"
+    REQ="$UPDATE_DIR/request.json"
+    if [ -z "${GOOSE_WEB_UPGRADE_NO_SYSTEMD:-}" ] && [ -f /etc/systemd/system/goose-web-upgrade.path ] && \
+            [ -d /run/systemd/system ]; then
+        if mkdir -p -- "$UPDATE_DIR" 2>/dev/null; then
+            TMPREQ="$UPDATE_DIR/.request.$$.tmp"
+            rc=0
+            ( trap - ERR
+              printf 'REF=%s\nWAIT_HOURS=%s\nFORCE=%s\nLOG=%s\n' "$REF" "$WAIT_HOURS" "$FORCE" "$LOG" > "$TMPREQ" \
+                  && chmod 0600 "$TMPREQ" \
+                  && mv -f -- "$TMPREQ" "$REQ" ) 2>>"$LOG" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+                say "Detached upgrade requested (unit goose-web-upgrade.service will run it). Log: $LOG"
+                exit 0
+            fi
+            rm -f -- "$TMPREQ" 2>/dev/null || true
+            say "could not write the update request $REQ (exit $rc); falling back to a detached session"
+        else
+            say "could not create $UPDATE_DIR; falling back to a detached session"
         fi
-        say "systemd-run could not start the transient unit (exit $rc; polkit rule missing?); falling back to a detached session"
     fi
     # Fallback: re-execute in a new session detached from the caller: stdin from /dev/null, stdout to /dev/null
     # (say() appends to the log itself), stderr appended to the log. The caller's stdout/stderr pipes are
