@@ -177,15 +177,18 @@ say "Code: $REPO_URL -> $DIR"
 export GIT_TERMINAL_PROMPT=0
 if [ -d "$DIR/.git" ]; then
     say "Updating the existing clone in $DIR"
-    git -C "$DIR" fetch --tags --prune origin || die "git fetch failed in $DIR"
-    if git -C "$DIR" symbolic-ref -q HEAD >/dev/null 2>&1; then
-        if git -C "$DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
-            git -C "$DIR" merge --ff-only '@{u}' || warn "could not fast-forward $DIR to its upstream; keeping the current checkout"
+    # a re-run: the clone is owned by the service user, and root's git refuses another owner's repository unless it
+    # is named safe for this one command (as scripts/upgrade.sh already does)
+    gitc() { git -c "safe.directory=$DIR" -C "$DIR" "$@"; }
+    gitc fetch --tags --prune origin || die "git fetch failed in $DIR"
+    if gitc symbolic-ref -q HEAD >/dev/null 2>&1; then
+        if gitc rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+            gitc merge --ff-only '@{u}' || warn "could not fast-forward $DIR to its upstream; keeping the current checkout"
         else
             warn "the clone in $DIR is on a branch without upstream; keeping the current checkout"
         fi
     else
-        say "The clone is at a detached commit ($(git -C "$DIR" rev-parse --short HEAD 2>/dev/null || echo '?')); keeping it (upgrade with scripts/upgrade.sh)"
+        say "The clone is at a detached commit ($(gitc rev-parse --short HEAD 2>/dev/null || echo '?')); keeping it (upgrade with scripts/upgrade.sh)"
     fi
 elif [ -e "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null || true)" ]; then
     die "$DIR exists and is not a git clone; move it away or choose another --dir"
