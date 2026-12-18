@@ -118,8 +118,51 @@ fi
 
 trap 'on_err $LINENO' ERR
 TMP_UNIT=""
-cleanup() { if [ -n "${TMP_UNIT:-}" ] && [ -f "${TMP_UNIT:-}" ]; then rm -f -- "$TMP_UNIT"; fi; }
+TP_ROOT=""
+cleanup() {
+    if [ -n "${TMP_UNIT:-}" ] && [ -f "${TMP_UNIT:-}" ]; then rm -f -- "$TMP_UNIT"; fi
+    if [ -n "${TP_ROOT:-}" ] && [ -d "${TP_ROOT:-}" ]; then rm -rf -- "$TP_ROOT"; fi
+}
 trap cleanup EXIT
+
+# ---------------------------------------------------------------------------------------------------- trusted copy
+# Root installs and runs some files from the project (the update workers, the service-unit template). After the
+# first install the clone at $DIR belongs to the service account, so a file read from it is that account's input:
+# a re-run must not install a root-executed file from there (security review round 3, new loop, finding 1).
+# trusted_copy NAME: print a path to scripts/NAME that the service account cannot have changed - the root-owned
+# folder this script was run from when it holds that file, else the project repository fetched by ROOT at the exact
+# commit the install folder is checked out to (or at HEAD of the default branch on a fresh install).
+trusted_copy() {
+    local name="$1" f
+    for f in "$SCRIPT_DIR/$name" "$SCRIPT_DIR/scripts/$name"; do
+        if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c '%u' -- "$f")" = "0" ] && [ "$(stat -c '%u' -- "$(dirname -- "$f")")" = "0" ]; then
+            printf '%s\n' "$f"; return 0
+        fi
+    done
+    if [ -z "$TP_ROOT" ]; then
+        TP_ROOT="$(mktemp -d /root/goose-web-trusted.XXXXXX 2>/dev/null || mktemp -d)" || die "mktemp failed"
+        chmod 0700 -- "$TP_ROOT" 2>/dev/null || true
+        local ref="" got=""
+        if [ -d "$DIR/.git" ]; then
+            # the commit the install folder is checked out to, read AS the service user (never root's git in it)
+            got="$(run_as_user git -C "$DIR" rev-parse HEAD 2>/dev/null || true)"
+            ref="$got"
+        fi
+        say "Fetching a root-trusted copy of the project's scripts from $REPO_URL${ref:+ at ${ref:0:12}}"
+        export GIT_TERMINAL_PROMPT=0
+        if [ -n "$ref" ] && [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            git init -q --bare "$TP_ROOT/repo" || die "could not create a trusted copy folder"
+            git -C "$TP_ROOT/repo" fetch -q --depth 1 "$REPO_URL" "$ref" || die "could not fetch $REPO_URL at $ref for a root-trusted copy"
+            git -C "$TP_ROOT/repo" archive --format=tar "$FETCH_HEAD" scripts | tar -x -C "$TP_ROOT" || die "could not unpack the trusted copy"
+        else
+            git clone -q --depth 1 --no-tags "$REPO_URL" "$TP_ROOT/repo" || die "could not fetch $REPO_URL for a root-trusted copy"
+            tar -C "$TP_ROOT/repo" -cf - scripts | tar -x -C "$TP_ROOT" || die "could not unpack the trusted copy"
+        fi
+    fi
+    f="$TP_ROOT/scripts/$name"
+    [ -f "$f" ] || return 1
+    printf '%s\n' "$f"
+}
 
 # ---------------------------------------------------------------------------------------------------- packages
 install_packages() {
@@ -308,12 +351,11 @@ fi
 UPGRADE_WORKER=/usr/local/lib/goose-web/upgrade-worker.sh
 say "Upgrade worker: $UPGRADE_WORKER (+ units goose-web-upgrade.service, goose-web-upgrade.path)"
 mkdir -p -- "$(dirname -- "$UPGRADE_WORKER")"
-if [ -f "$DIR/scripts/upgrade-worker.sh" ]; then
-    install -m 0755 -o root -g root "$DIR/scripts/upgrade-worker.sh" "$UPGRADE_WORKER" || die "could not install $UPGRADE_WORKER"
-elif [ -f "$SCRIPT_DIR/upgrade-worker.sh" ]; then
-    install -m 0755 -o root -g root "$SCRIPT_DIR/upgrade-worker.sh" "$UPGRADE_WORKER" || die "could not install $UPGRADE_WORKER"
+SRC="$(trusted_copy upgrade-worker.sh || true)"
+if [ -n "$SRC" ]; then
+    install -m 0755 -o root -g root "$SRC" "$UPGRADE_WORKER" || die "could not install $UPGRADE_WORKER"
 else
-    die "scripts/upgrade-worker.sh not found (looked in $DIR/scripts and $SCRIPT_DIR)"
+    die "upgrade-worker.sh not found in a root-trusted copy of the project (not in $SCRIPT_DIR, not in $REPO_URL)"
 fi
 SYS_DIR_FOR_UNITS="$DATA/profiles/_system"
 cat > /etc/systemd/system/goose-web-upgrade.service <<EOF
@@ -372,12 +414,11 @@ if [ ! -d "$(dirname -- "$GOOSE_UPDATE_BINARY")" ]; then
     warn "$(dirname -- "$GOOSE_UPDATE_BINARY") does not exist: the Goose update worker is pinned to $GOOSE_UPDATE_BINARY and will only work once that folder exists"
 fi
 say "Goose update worker: $GOOSE_UPDATE_WORKER (+ units goose-web-goose-update.service, goose-web-goose-update.path; binary $GOOSE_UPDATE_BINARY, repo $GOOSE_UPDATE_REPO)"
-if [ -f "$DIR/scripts/goose-update-worker.sh" ]; then
-    install -m 0755 -o root -g root "$DIR/scripts/goose-update-worker.sh" "$GOOSE_UPDATE_WORKER" || die "could not install $GOOSE_UPDATE_WORKER"
-elif [ -f "$SCRIPT_DIR/goose-update-worker.sh" ]; then
-    install -m 0755 -o root -g root "$SCRIPT_DIR/goose-update-worker.sh" "$GOOSE_UPDATE_WORKER" || die "could not install $GOOSE_UPDATE_WORKER"
+SRC="$(trusted_copy goose-update-worker.sh || true)"
+if [ -n "$SRC" ]; then
+    install -m 0755 -o root -g root "$SRC" "$GOOSE_UPDATE_WORKER" || die "could not install $GOOSE_UPDATE_WORKER"
 else
-    warn "scripts/goose-update-worker.sh not found (looked in $DIR/scripts and $SCRIPT_DIR); the Goose update button will stay unavailable on this host"
+    warn "goose-update-worker.sh not found in a root-trusted copy of the project (not in $SCRIPT_DIR, not in $REPO_URL); the Goose update button will stay unavailable on this host"
 fi
 cat > /etc/systemd/system/goose-web-goose-update.service <<EOF
 # Goose binary update worker (spec 049): fixed, root-owned oneshot. Triggered by goose-web-goose-update.path when
@@ -448,9 +489,8 @@ UNIT_DST=/etc/systemd/system/goose-web.service
 if [ "$NO_SERVICE" = 1 ]; then
     say "Skipping the systemd unit and the service (--no-service)"
 else
-    UNIT_SRC="$DIR/scripts/goose-web.service"
-    if [ ! -f "$UNIT_SRC" ]; then UNIT_SRC="$SCRIPT_DIR/goose-web.service"; fi
-    if [ ! -f "$UNIT_SRC" ]; then die "goose-web.service template not found (looked in $DIR/scripts and $SCRIPT_DIR)"; fi
+    UNIT_SRC="$(trusted_copy goose-web.service || true)"
+    if [ -z "$UNIT_SRC" ]; then die "goose-web.service template not found in a root-trusted copy of the project (not in $SCRIPT_DIR, not in $REPO_URL)"; fi
     TMP_UNIT="$(mktemp)" || die "mktemp failed"
     sed -e "s|@DIR@|$DIR|g" -e "s|@DATA@|$DATA|g" -e "s|@USER@|$USER_NAME|g" "$UNIT_SRC" > "$TMP_UNIT" || die "could not render the unit from $UNIT_SRC"
     install -m 0644 "$TMP_UNIT" "$UNIT_DST" || die "could not install $UNIT_DST"

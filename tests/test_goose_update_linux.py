@@ -426,6 +426,17 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     for line in code.splitlines():
         if '"$PY"' in line and "pip install" in line or ('-m venv' in line and "venv" in line and "$VENV" in line):
             assert "run_as_user" in line, line
+    # review round 6 (new loop), finding 1: root-executed files (workers, unit template) are installed only from a
+    # root-trusted copy (trusted_copy: the root-owned folder install.sh ran from, else the repo fetched by root),
+    # never from the service-account-owned clone at $DIR
+    assert "trusted_copy()" in inst and 'stat -c \'%u\' -- "$f")" = "0"' in inst
+    assert 'SRC="$(trusted_copy upgrade-worker.sh || true)"' in inst
+    assert 'SRC="$(trusted_copy goose-update-worker.sh || true)"' in inst
+    assert 'UNIT_SRC="$(trusted_copy goose-web.service || true)"' in inst
+    assert 'install -m 0755 -o root -g root "$DIR/scripts/' not in inst
+    assert 'install -m 0755 -o root -g root "$SCRIPT_DIR/' not in inst
+    assert 'git -C "$TP_ROOT/repo" fetch -q --depth 1 "$REPO_URL" "$ref"' in inst
+    assert 'run_as_user git -C "$DIR" rev-parse HEAD' in inst
 
 
 def test_linux_worker_config_reads_the_pinned_unit(tmp_path, monkeypatch):
