@@ -31,13 +31,22 @@ SYSTEM_DIR="$(dirname -- "$CONFIG")"
 REQ="${GOOSE_WEB_REQUEST_FILE:-$SYSTEM_DIR/update/goose-request.json}"
 BINARY="${GOOSE_UPDATE_BINARY:-/usr/local/bin/goose}"
 REPO="${GOOSE_UPDATE_REPO:-block/goose}"
-LOG=""
+LOG=""          # <system>/logs/<basename>: the file the gateway reads for progress (published, never appended to
+                # in place: <system> belongs to the goose account, so a pre-made symlink there must never be followed)
+LOG_BASE=""     # private root-only copy of the lines (under $TMP); published to LOG by rm + O_EXCL create
+TMP=""
 
 log() { printf 'goose-update-worker: %s\n' "$*" >&2; }
+publish_log() {   # write our lines to LOG without ever following or overwriting anything that is there
+    [ -n "$LOG" ] && [ -n "$LOG_BASE" ] && [ -f "$LOG_BASE" ] || return 0
+    rm -f -- "$LOG" 2>/dev/null || true                    # removes a symlink itself, never its target
+    ( set -C; cat -- "$LOG_BASE" > "$LOG" ) 2>/dev/null || true   # O_EXCL: an entry re-created in between fails
+}
 say() {   # one log line "[HH:MM:SS] ..." into the log file (when known) and stderr
     local line
     line="[$(date +%H:%M:%S)] $*"
-    if [ -n "$LOG" ]; then printf '%s\n' "$line" >> "$LOG" 2>/dev/null || true; fi
+    if [ -n "$LOG_BASE" ]; then printf '%s\n' "$line" >> "$LOG_BASE" 2>/dev/null || true; fi
+    publish_log
     printf '%s\n' "$line" >&2
 }
 fail() {
@@ -65,19 +74,25 @@ while IFS= read -r line; do
     esac
 done <<< "$BODY"
 
-# --- the log file: <system>/logs/goose-update-*.log only; anything else: our own name ------------------------
-case "$LOGF" in
-    "$SYSTEM_DIR"/logs/goose-update-*.log) ;;
-    *) LOGF="$SYSTEM_DIR/logs/goose-update-worker-$(date +%Y%m%d-%H%M%S).log" ;;
-esac
-if [[ "$LOGF" =~ ^/[A-Za-z0-9._/@+-]+$ ]]; then
-    mkdir -p -- "$(dirname -- "$LOGF")" 2>/dev/null || true
-    LOG="$LOGF"
-fi
-
-TMP=""
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/goose-update.XXXXXX" 2>/dev/null)" || { log "mktemp failed"; exit 1; }
+chmod 0700 -- "$TMP" 2>/dev/null || true
+LOG_BASE="$TMP/worker.log"
+: > "$LOG_BASE" 2>/dev/null || LOG_BASE=""
 cleanup() { if [ -n "${TMP:-}" ] && [ -d "${TMP:-}" ]; then rm -rf -- "$TMP" 2>/dev/null || true; fi; }
 trap cleanup EXIT
+
+# --- the log file: a plain file name (never a path) directly inside <system>/logs ----------------------------
+# The request may name this machine's log only by BASE NAME (goose-update-<something>.log): no '/', no '..'. The
+# folder is fixed here (<system>/logs, and only when it is a real folder, not a link); the worker never appends to
+# a file in a folder the goose account owns - publish_log writes its own lines to a fresh O_EXCL file.
+LOG_DIR="$SYSTEM_DIR/logs"
+if [ -d "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
+    BASE="$(basename -- "$LOGF" 2>/dev/null || true)"
+    if [[ "$BASE" =~ ^goose-update-[A-Za-z0-9][A-Za-z0-9._-]*\.log$ ]] && [[ "$BASE" != *".."* ]]; then :; else
+        BASE="goose-update-worker-$(date +%Y%m%d-%H%M%S).log"
+    fi
+    LOG="$LOG_DIR/$BASE"
+fi
 
 # --- validation ----------------------------------------------------------------------------------------------
 if [[ "$VERSION" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then :; else fail "invalid VERSION in the request"; fi
@@ -96,8 +111,6 @@ case "$(uname -m)" in
     *)             fail "no Linux build is published for this processor ($(uname -m))" ;;
 esac
 ASSET="goose-${ARCH}-unknown-linux-gnu.tar.gz"
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/goose-update.XXXXXX" 2>/dev/null)" || fail "mktemp failed"
 
 say "Checking GitHub for goose $VERSION ($ASSET in $REPO)"
 if ! curl -fsS --max-time 60 --proto '=https' -H 'Accept: application/vnd.github+json' \
