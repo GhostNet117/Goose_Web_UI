@@ -358,6 +358,7 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     """The root-owned worker: a request can name only a version and a log file; the binary path and repository
     are pinned in the unit; the worker itself asks GitHub, checks the release's digest, and replaces atomically."""
     w = (REPO / "scripts" / "goose-update-worker.sh").read_text(encoding="utf-8")
+    inst = (REPO / "scripts" / "install.sh").read_text(encoding="utf-8")
     assert w.startswith("#!/bin/bash")
     assert "eval " not in w                                             # never runs a command from the request
     assert 'rm -f -- "$REQ"' in w and w.index('rm -f -- "$REQ"') < w.index("VERSION=")  # request removed first
@@ -388,8 +389,16 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     assert "os.O_DIRECTORY | os.O_NOFOLLOW" in w and "dir_fd=dfd" in w
     assert "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW" in w
     assert 'os.unlink(name, dir_fd=dfd)' in w and 'os.open(name, flags, 0o644, dir_fd=dfd)' in w
+    # review round 3: every ancestor is walked with O_NOFOLLOW|O_DIRECTORY (a symlinked profiles/_system is refused)
+    assert 'for part in parts:' in w and 'os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)' in w
+    assert 'if d.startswith("/") and ".." not in parts and parts:' in w
+    # review round 3 (finding 1): the pinned repo and binary come only from the operator flags / fixed defaults -
+    # never from config.yaml (which the service account owns)
+    assert 'GOOSE_UPDATE_BINARY="${GOOSE_UPDATE_BINARY_FLAG:-/usr/local/bin/goose}"' in inst
+    assert 'GOOSE_UPDATE_REPO="${GOOSE_UPDATE_REPO_FLAG:-block/goose}"' in inst
+    gsec = inst[inst.index("goose-update worker\n# Spec 049"):inst.index("say \"Goose update worker:")]
+    assert "load_settings" not in gsec and "GOOSE_WEB_CONFIG" not in gsec and '"$PY"' not in gsec
     # root unit pins the path + repo from install.sh; the service runs as root (no User= line)
-    inst = (REPO / "scripts" / "install.sh").read_text(encoding="utf-8")
     assert "goose-update-worker.sh" in inst and "/usr/local/lib/goose-web/goose-update-worker.sh" in inst
     assert "goose-web-goose-update.service" in inst and "goose-web-goose-update.path" in inst
     assert "PathExists=$SYS_DIR_FOR_UNITS/update/goose-request.json" in inst

@@ -39,8 +39,9 @@ sub-folders, per-team network - plus an audit record for every agent tool call.*
   oneshot `goose-web-goose-update.service` (`scripts/goose-update-worker.sh`, units `goose-web-goose-update.service`
   / `.path`, installed by `scripts/install.sh`) started by the request file
   `<system_dir>/update/goose-request.json`, which names only `VERSION` and `LOG`. The unit pins the only binary path
-  (`GOOSE_UPDATE_BINARY`, from `goose.binary` at install time or `install.sh --goose-binary`) and repository
-  (`GOOSE_UPDATE_REPO`, `goose_update.repository` or `--goose-update-repo`) the worker ever uses: the worker itself
+  (`GOOSE_UPDATE_BINARY` = `install.sh --goose-binary PATH`, default `/usr/local/bin/goose`) and repository
+  (`GOOSE_UPDATE_REPO` = `install.sh --goose-update-repo OWNER/NAME`, default `block/goose`; never read from
+  config.yaml - only the operator sets them) the worker ever uses: the worker itself
   asks GitHub for the newest release of that repository, requires the tag `v<version>`, the asset's size and
   `digest`, a download URL on `https://github.com/`, and an archive holding exactly one plain `goose` file; it
   installs it root:root 0755, confirms `--version`, renames it over the pinned binary atomically and writes

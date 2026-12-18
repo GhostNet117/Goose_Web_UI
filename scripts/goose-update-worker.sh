@@ -42,14 +42,25 @@ publish_log() {   # write our lines into LOG_DIR/LOG_FILE without ever following
     # "$LOG_DIR/$BASE" is a symlink race (the folder can be swapped for a link while curl runs). Bind the publish to
     # ONE directory handle opened with O_DIRECTORY|O_NOFOLLOW and do the unlink + O_CREAT|O_EXCL|O_NOFOLLOW create
     # with dir_fd against that handle: a swapped folder entry makes the open fail, never redirect root elsewhere.
+    # Review round 3 (low): O_NOFOLLOW guards the last component only - an ancestor the service account owns
+    # (profiles, _system) could be renamed and symlinked. Walk from / with O_NOFOLLOW|O_DIRECTORY on EVERY
+    # component, so any symlinked (or swapped) ancestor makes the open fail and nothing is written.
     [ -n "$LOG_DIR" ] && [ -n "$LOG_FILE" ] && [ -n "$LOG_BASE" ] && [ -f "$LOG_BASE" ] || return 0
     python3 - "$LOG_DIR" "$LOG_FILE" "$LOG_BASE" 2>/dev/null <<'PY' || true
 import errno, os, sys
 d, name, src = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-except OSError:
-    sys.exit(0)                      # the folder is gone or is a link now: write nothing
+parts = [p for p in d.split("/") if p]
+if d.startswith("/") and ".." not in parts and parts:
+    try:
+        dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        for part in parts:
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+    except OSError:
+        sys.exit(0)                  # a component is a link, missing or swapped: write nothing
+else:
+    sys.exit(0)
 try:
     try:
         os.unlink(name, dir_fd=dfd)  # removes a file OR a symlink entry itself, never its target

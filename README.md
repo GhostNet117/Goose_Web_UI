@@ -140,8 +140,10 @@ The gateway runs as the unprivileged `goose` user under systemd (`systemctl stat
 binary (`x86_64-unknown-linux-gnu`) at `goose.binary` in the config (for example `/usr/local/bin/goose`). Admin >
 Settings > Updates updates both halves of the stack from the browser on Linux too: **Goose Web** through
 `scripts/upgrade.sh` (the root-owned update worker) and **Goose** through the root-owned goose-update worker
-(`install.sh` installs it; it replaces the binary from the release's `goose-x86_64-unknown-linux-gnu.tar.gz`, whose
-SHA-256 must match the release's `digest`). Details: [ADMINISTRATION 3.3](docs/ADMINISTRATION.md).
+(`install.sh` installs it, pinned to `/usr/local/bin/goose` and `block/goose` unless given `--goose-binary PATH` /
+`--goose-update-repo OWNER/NAME`; it downloads the release's `goose-x86_64-unknown-linux-gnu.tar.gz` itself, whose
+SHA-256 must match the release's `digest`, and replaces the pinned binary). Set `goose.binary` in config.yaml to the
+same path. Details: [ADMINISTRATION 3.3](docs/ADMINISTRATION.md).
 
 ## Quick start
 

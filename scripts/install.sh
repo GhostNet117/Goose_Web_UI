@@ -32,10 +32,11 @@ Usage: sudo bash scripts/install.sh [options]
   --user NAME      unprivileged system user that runs the gateway (default goose)
   --data PATH      data folder: profiles, database, logs (default /var/lib/goose-web)
   --admin NAME     also run "init --admin NAME" (prints the initial password once)
-  --goose-binary PATH   the goose binary the root-owned Goose update worker may replace (default: goose.binary
-                        from config.yaml, else /usr/local/bin/goose)
-  --goose-update-repo OWNER/NAME   the GitHub repository its releases come from (default: goose_update.repository,
-                        else block/goose)
+  --goose-binary PATH   the goose binary the root-owned Goose update worker may replace (default /usr/local/bin/goose;
+                        never read from config.yaml, which the service account owns - pass the path here, or set
+                        goose.binary in config.yaml to the same path so the Updates page matches the pin)
+  --goose-update-repo OWNER/NAME   the GitHub repository the Goose update worker installs releases from (default
+                        block/goose; only the operator can change it)
   --no-service     do not install or start the systemd unit goose-web.service
   -h, --help       show this help
 EOF
@@ -342,35 +343,22 @@ fi
 # <system>/update/goose-request.json (VERSION and LOG only - never a command, a path, a URL or a hash);
 # goose-web-goose-update.path sees the file and starts the root-owned oneshot goose-web-goose-update.service, which
 # runs goose-update-worker.sh as root. The worker's target binary and release repository are PINNED in this unit
-# (GOOSE_UPDATE_BINARY, GOOSE_UPDATE_REPO, from config.yaml goose.binary / goose_update.repository, or the
-# --goose-binary / --goose-update-repo flags): the worker asks GitHub for the newest release of that repository,
-# checks the asset's SHA-256 against the release's own digest, checks the binary's --version and renames it over the
-# pinned path as root:root 0755. A forged request can only ask root to install the newest official release there.
+# (GOOSE_UPDATE_BINARY, GOOSE_UPDATE_REPO) - and come ONLY from the operator (--goose-binary PATH /
+# --goose-update-repo OWNER/NAME) or the fixed defaults (/usr/local/bin/goose, block/goose). They are never read
+# from config.yaml, which the service account owns and could rewrite (security review round 3, finding 1): the
+# worker asks GitHub for the newest release of the pinned repository, checks the asset's SHA-256 against the
+# release's own digest, checks the binary's --version and renames it over the pinned path as root:root 0755.
 GOOSE_UPDATE_WORKER=/usr/local/lib/goose-web/goose-update-worker.sh
-GOOSE_UPDATE_BINARY="${GOOSE_UPDATE_BINARY_FLAG:-}"
-GOOSE_UPDATE_REPO="${GOOSE_UPDATE_REPO_FLAG:-}"
-if [ -z "$GOOSE_UPDATE_BINARY" ] || [ -z "$GOOSE_UPDATE_REPO" ]; then
-    # what the gateway's own config says (read through the venv's goose_web; anything unreadable: the defaults)
-    cap="$( trap - ERR; GOOSE_WEB_CONFIG="$CFG" "$PY" - <<'PY' 2>/dev/null
-from goose_web.config import load_settings
-s = load_settings()
-b = str(s.get("goose", "binary", "") or "")
-print(b if b.startswith("/") else "")
-print(str(s.get("goose_update", "repository", "block/goose") or "block/goose"))
-PY
-)" || cap=""
-    [ -n "$GOOSE_UPDATE_BINARY" ] || GOOSE_UPDATE_BINARY="$(printf '%s\n' "$cap" | sed -n 1p)"
-    [ -n "$GOOSE_UPDATE_REPO" ] || GOOSE_UPDATE_REPO="$(printf '%s\n' "$cap" | sed -n 2p)"
-fi
-[ -n "$GOOSE_UPDATE_BINARY" ] || GOOSE_UPDATE_BINARY="/usr/local/bin/goose"
-[ -n "$GOOSE_UPDATE_REPO" ] || GOOSE_UPDATE_REPO="block/goose"
-if ! [[ "$GOOSE_UPDATE_BINARY" =~ ^/[A-Za-z0-9._/@+-]+$ ]] || [ "$(basename -- "$GOOSE_UPDATE_BINARY")" != "goose" ]; then
-    warn "goose.binary ($GOOSE_UPDATE_BINARY) is not an absolute path ending in /goose: the Goose update worker is pinned to /usr/local/bin/goose instead"
-    GOOSE_UPDATE_BINARY="/usr/local/bin/goose"
+GOOSE_UPDATE_BINARY="${GOOSE_UPDATE_BINARY_FLAG:-/usr/local/bin/goose}"
+GOOSE_UPDATE_REPO="${GOOSE_UPDATE_REPO_FLAG:-block/goose}"
+if ! [[ "$GOOSE_UPDATE_BINARY" =~ ^/[A-Za-z0-9._/@+-]+$ ]] || [[ "$GOOSE_UPDATE_BINARY" == *".."* ]] || [ "$(basename -- "$GOOSE_UPDATE_BINARY")" != "goose" ]; then
+    die "invalid --goose-binary '$GOOSE_UPDATE_BINARY': an absolute path ending in /goose (fixed when a root worker is installed)"
 fi
 if ! [[ "$GOOSE_UPDATE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-    warn "goose_update.repository ($GOOSE_UPDATE_REPO) is not owner/name: the Goose update worker is pinned to block/goose instead"
-    GOOSE_UPDATE_REPO="block/goose"
+    die "invalid --goose-update-repo '$GOOSE_UPDATE_REPO': owner/name of a GitHub repository"
+fi
+if [ ! -d "$(dirname -- "$GOOSE_UPDATE_BINARY")" ]; then
+    warn "$(dirname -- "$GOOSE_UPDATE_BINARY") does not exist: the Goose update worker is pinned to $GOOSE_UPDATE_BINARY and will only work once that folder exists"
 fi
 say "Goose update worker: $GOOSE_UPDATE_WORKER (+ units goose-web-goose-update.service, goose-web-goose-update.path; binary $GOOSE_UPDATE_BINARY, repo $GOOSE_UPDATE_REPO)"
 if [ -f "$DIR/scripts/goose-update-worker.sh" ]; then

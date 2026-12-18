@@ -228,7 +228,7 @@ sudo bash /opt/goose-web/scripts/install.sh --admin alice
 | Unit | `/etc/systemd/system/goose-web.service` from `scripts/goose-web.service` (`User=goose`, `Restart=on-failure`, `KillMode=control-group`; deliberately no `NoNewPrivileges`/`PrivateUsers`/`PrivateTmp` - the bubblewrap sandbox needs user namespaces), `daemon-reload`, `enable --now` |
 | AppArmor | `/etc/apparmor.d/goose-web-lxc-exec`, loaded with `apparmor_parser -r`: needed when `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 24.04+), where an unconfined process may not create the user namespace the bubblewrap backend needs for its proxy mode |
 | Update worker | `scripts/upgrade-worker.sh` -> `/usr/local/lib/goose-web/upgrade-worker.sh` (root-owned, 0755), unit `goose-web-upgrade.service` (oneshot, `User=goose`) and `.path` unit `goose-web-upgrade.path` (`PathExists=<system_dir>/update/request.json`), enabled |
-| Goose update worker | (spec 049) `scripts/goose-update-worker.sh` -> `/usr/local/lib/goose-web/goose-update-worker.sh` (root-owned, 0755), unit `goose-web-goose-update.service` (oneshot, **root**, pins `GOOSE_UPDATE_BINARY` = `goose.binary` from config.yaml or `--goose-binary` and `GOOSE_UPDATE_REPO` = `goose_update.repository` or `--goose-update-repo`) and `.path` unit `goose-web-goose-update.path` (`PathExists=<system_dir>/update/goose-request.json`), enabled: the Goose half of Updates (20.2) |
+| Goose update worker | (spec 049) `scripts/goose-update-worker.sh` -> `/usr/local/lib/goose-web/goose-update-worker.sh` (root-owned, 0755), unit `goose-web-goose-update.service` (oneshot, **root**, pins `GOOSE_UPDATE_BINARY` = `install.sh --goose-binary PATH`, default `/usr/local/bin/goose`, and `GOOSE_UPDATE_REPO` = `install.sh --goose-update-repo OWNER/NAME`, default `block/goose` - never read from config.yaml) and `.path` unit `goose-web-goose-update.path` (`PathExists=<system_dir>/update/goose-request.json`), enabled: the Goose half of Updates (20.2) |
 | polkit | `/etc/polkit-1/rules.d/50-goose-web.rules`: the `goose` user may restart, start or stop **`goose-web.service` only** (the update worker restarts the gateway); no other unit, no transient units |
 
 Programs the sandboxed agents run (`goose`, `uv`, `npx`, Python) are found on PATH or in `sandbox.read_dirs`; the
@@ -3011,10 +3011,12 @@ reads the newest `goose` release and picks this host's asset (`goose-x86_64-unkn
   written atomically 0600). The fixed, root-owned `.path` unit `goose-web-goose-update.path` starts the oneshot
   `goose-web-goose-update.service` (root; `scripts/install.sh` installs both and
   `/usr/local/lib/goose-web/goose-update-worker.sh` from `scripts/goose-update-worker.sh`). **The unit pins the
-  only path and repository the worker will ever use**: `Environment=GOOSE_UPDATE_BINARY=` (from `goose.binary` in
-  config.yaml at install time, or `install.sh --goose-binary PATH`; default `/usr/local/bin/goose`) and
-  `Environment=GOOSE_UPDATE_REPO=` (`goose_update.repository` or `--goose-update-repo OWNER/NAME`, default
-  `block/goose`). The worker removes the request first, validates `VERSION` (shape) and `LOG`
+  only path and repository the worker will ever use**: `Environment=GOOSE_UPDATE_BINARY=` (`install.sh --goose-binary
+  PATH`; default `/usr/local/bin/goose`) and `Environment=GOOSE_UPDATE_REPO=` (`install.sh --goose-update-repo
+  OWNER/NAME`; default `block/goose`). They come only from the operator who runs `install.sh` - never from
+  config.yaml, which the service account owns (a re-run of `install.sh` therefore cannot be steered by the gateway's
+  account). Set `goose.binary` in config.yaml to the same path so the Updates page matches the pin (a mismatch is
+  shown with that reason). The worker removes the request first, validates `VERSION` (shape) and `LOG`
   (`<system_dir>/logs/goose-update-*.log`), then **itself** asks GitHub for the newest release of the pinned
   repository, requires the tag to be `v<version>`, finds the asset by exact name for `uname -m`, requires the
   release's `digest` (`sha256:<hex>`) and a plausible size, downloads it with `curl --proto '=https'` (URL must be
