@@ -152,7 +152,8 @@ esac
 ASSET="goose-${ARCH}-unknown-linux-gnu.tar.gz"
 
 say "Checking GitHub for goose $VERSION ($ASSET in $REPO)"
-if ! curl -fsS --max-time 60 --proto '=https' -H 'Accept: application/vnd.github+json' \
+# -L follows the 301 a renamed repository gives (block/goose -> aaif-goose/goose); --proto-redir keeps it on https.
+if ! curl -fsSL --max-time 60 --proto '=https' --proto-redir '=https' -H 'Accept: application/vnd.github+json' \
         "https://api.github.com/repos/$REPO/releases/latest" -o "$TMP/release.json" 2>/dev/null; then
     fail "GitHub could not be asked for the newest release of $REPO"
 fi

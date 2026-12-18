@@ -371,6 +371,7 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     assert 'REPO="${GOOSE_UPDATE_REPO:-block/goose}"' in w
     assert 'basename -- "$BINARY")" = "goose"' in w                     # only a path ending in /goose
     assert "api.github.com/repos/$REPO/releases/latest" in w and "--proto '=https'" in w
+    assert "curl -fsSL --max-time 60 --proto '=https' --proto-redir '=https' -H 'Accept: application/vnd.github+json'" in w
     assert 'url.startswith("https://github.com/")' in w                # the download URL must be on github.com
     assert "sha256sum" in w and 'if [ "$GOT" != "$DIGEST" ]' in w
     assert 'if [ "$TAG" != "v$VERSION" ]' in w
