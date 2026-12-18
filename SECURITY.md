@@ -18,7 +18,7 @@ the repository's **Security** tab. Do not open a public issue, pull request or d
 
 Include:
 
-- the goose-web version (`goose-web version`), the Goose version, and the Windows version
+- the goose-web version (`goose-web version`), the Goose version, and the OS version (Windows build, or Linux distribution and kernel)
 - the steps to reproduce, and what an attacker gains
 - any relevant configuration, with secrets removed
 
@@ -51,7 +51,11 @@ Out of scope (report these upstream or to the relevant vendor):
 The threat model, verified controls, findings and the deployment hardening checklist are in
 [docs/SECURITY-ASSESSMENT.md](docs/SECURITY-ASSESSMENT.md) (the project's security assessment for v1.0.0).
 
-Main hardening defaults: the gateway binds to `127.0.0.1`, non-admin users' agents run in their own Windows
-AppContainer, the first admin
-gets a random password that is shown once and must be changed at first sign-in, the `Host` header is checked
-against an allow-list, and Python dependencies are installed from a hash-locked `requirements.lock`.
+Main hardening defaults: the gateway binds to `127.0.0.1` and refuses to run elevated (root is refused on Linux),
+non-admin users' agents run in their own MXC sandbox by default on Windows (build 26100.9278+) and Linux
+(bubblewrap; the Windows AppContainer backend is the alternative), the sandbox fails closed when it cannot run, the
+first admin gets a random password that is shown once and must be changed at first sign-in, the `Host` header is
+checked against an allow-list, every agent tool call is audited against the signed-in member (`agent.tool` /
+`agent.tool.end`), and Python dependencies are installed from a hash-locked `requirements.lock`. The README's
+[How security is achieved](README.md#how-security-is-achieved) section lists every layer and the document that
+holds its detail.

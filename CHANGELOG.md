@@ -102,6 +102,23 @@ sub-folders, per-team network - plus an audit record for every agent tool call.*
   Verified on the Linux test host: service start, goose 1.64.0 worker, two teams, a real bubblewrap member worker with
   `deniedPaths` and the proxy wrapper, `sandbox.start` audit attributed to the member.
 
+### Docs and landing page (spec 050)
+
+- `README.md` is now a landing page: a hero with the project's own logo and badges (CI, version, licence, platforms,
+  Python), a first heading and first paragraph that say plainly what Goose Web is (a multi-team, highly secure,
+  all-in-one Enterprise wrapper for Goose with built-in protections), a "What sets it apart" list, a table of
+  contents, a capability table, and two new reference sections - **How security is achieved** (the ten layers with
+  the mechanism that enforces each, a risk -> control table and how the project is kept secure) and **Technical
+  capability documentation** (platform matrix, sandbox and folder-grant semantics, network and model gateway,
+  prompt-injection defence, identity, audit, updates, interface). No claim is new: each one points at
+  ADMINISTRATION, SECURITY-ASSESSMENT or the code.
+- `SECURITY.md`: a report asks for the OS version (Windows build, or Linux distribution and kernel); the hardening
+  defaults paragraph now names the MXC sandbox on Windows and Linux and the `agent.tool` audit, and links the new
+  README section.
+- `docs/ADMINISTRATION.md` 3.3: the `install.sh` re-run note matches the reviewed script - the root-trusted copy of
+  the workers and unit template is always the default-branch tip, never a revision chosen from the service-account
+  clone.
+
 ## 1.30.0 - 2026-12-14
 
 **Sandboxed members reach external models; the guard is a boundary; Goose Web and Goose update in one place.**
