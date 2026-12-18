@@ -410,6 +410,12 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     assert "Environment=GOOSE_UPDATE_BINARY=$GOOSE_UPDATE_BINARY" in svc
     assert "Environment=GOOSE_UPDATE_REPO=$GOOSE_UPDATE_REPO" in svc
     assert "install -m 0755 -o root -g root" in inst
+    # review round 4 (new loop), finding 1: a re-run updates the service-user-owned clone AS the service user - root
+    # never tells git to trust that clone (its hooks/config would run as root)
+    code = "\n".join(x for x in inst.splitlines() if not x.lstrip().startswith("#"))   # commands, not comments
+    assert "safe.directory" not in code and "-c safe.directory" not in code
+    assert 'git_user() { run_as_user env GIT_TERMINAL_PROMPT=0 git -C "$DIR" "$@"; }' in inst
+    assert "git_user fetch --tags --prune origin" in inst and "git_user merge --ff-only '@{u}'" in inst
 
 
 def test_linux_worker_config_reads_the_pinned_unit(tmp_path, monkeypatch):

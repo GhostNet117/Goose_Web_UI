@@ -177,18 +177,20 @@ say "Code: $REPO_URL -> $DIR"
 export GIT_TERMINAL_PROMPT=0
 if [ -d "$DIR/.git" ]; then
     say "Updating the existing clone in $DIR"
-    # a re-run: the clone is owned by the service user, and root's git refuses another owner's repository unless it
-    # is named safe for this one command (as scripts/upgrade.sh already does)
-    gitc() { git -c "safe.directory=$DIR" -C "$DIR" "$@"; }
-    gitc fetch --tags --prune origin || die "git fetch failed in $DIR"
-    if gitc symbolic-ref -q HEAD >/dev/null 2>&1; then
-        if gitc rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
-            gitc merge --ff-only '@{u}' || warn "could not fast-forward $DIR to its upstream; keeping the current checkout"
+    # A re-run: the clone is OWNED by the service user, so its .git/config, remotes and hooks are that account's
+    # input. Root's git must therefore not be told to trust it (security review round 4, finding 1: naming it safe
+    # for root would run the clone's hooks and merge its upstream as root). Run these git commands AS the service
+    # user, the way scripts/upgrade.sh does: a hook runs as goose, never as root.
+    git_user() { run_as_user env GIT_TERMINAL_PROMPT=0 git -C "$DIR" "$@"; }
+    git_user fetch --tags --prune origin || die "git fetch failed in $DIR"
+    if git_user symbolic-ref -q HEAD >/dev/null 2>&1; then
+        if git_user rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+            git_user merge --ff-only '@{u}' || warn "could not fast-forward $DIR to its upstream; keeping the current checkout"
         else
             warn "the clone in $DIR is on a branch without upstream; keeping the current checkout"
         fi
     else
-        say "The clone is at a detached commit ($(gitc rev-parse --short HEAD 2>/dev/null || echo '?')); keeping it (upgrade with scripts/upgrade.sh)"
+        say "The clone is at a detached commit ($(git_user rev-parse --short HEAD 2>/dev/null || echo '?')); keeping it (upgrade with scripts/upgrade.sh)"
     fi
 elif [ -e "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null || true)" ]; then
     die "$DIR exists and is not a git clone; move it away or choose another --dir"
