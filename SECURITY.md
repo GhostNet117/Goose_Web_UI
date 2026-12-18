@@ -7,8 +7,9 @@
 | 1.x | Yes |
 | < 1.0 | No |
 
-Fixes go into the latest 1.x release. Since 1.13.0 Goose Web supports Windows only; Linux, macOS and Docker setups
-of earlier releases are not supported (see the [README](README.md#windows-only)).
+Fixes go into the latest 1.x release. Since 1.31.0 Goose Web supports Windows and Linux (x86_64, systemd service;
+see the [README](README.md#windows-and-linux)). macOS and Docker are not supported (releases up to 1.12.0 in the git
+history contain an old Linux/macOS installer and Docker files, unsupported).
 
 ## Reporting a vulnerability
 

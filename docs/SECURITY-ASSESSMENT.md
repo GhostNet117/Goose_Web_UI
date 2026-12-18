@@ -1,7 +1,7 @@
 # Security assessment: Goose AI Web Interface (goose-web v1.0.0)
 
-> Since 1.13.0 Goose Web supports Windows only; statements about Linux, macOS and Docker below describe earlier
-> versions.
+> 1.13.0 - 1.30.0 supported Windows only; since 1.31.0 Windows and Linux are supported. Statements about Linux,
+> macOS and Docker below describe earlier versions unless an addendum says otherwise (see section 29 for 1.31.0).
 
 - **Version:** goose-web 1.0.0
 - **Date:** 2026-11-06
@@ -2971,3 +2971,85 @@ Records: the release's review-loop record and findings JSON for spec 046 (the re
 - Not verified here: a browser click-through of the new Model gateway card and the two-product Updates card; a live
   sandboxed member turn through the gateway on the deployed box (deferred to the deploy - `modelgw.enabled` is off
   by default and only the deploy enables it).
+
+## 29. Addendum: 1.31.0 (2026-12-17) - Linux support (MXC bubblewrap), denied sub-folders, per-team network, per-tool-call audit
+
+**Scope:** the 1.31.0 changes on top of 1.30.0: `goose_web/mxc.py` (Linux executor pin, bubblewrap policy builder,
+proxy wrapper, deny helpers), `goose_web/policy.py` (`deny_roots`, `Roots`, `holds_deny`, POSIX folder validation,
+`network`), `goose_web/api.py`, `goose_web/context.py`, `goose_web/workers.py` (Linux sandbox env, wrapper launch,
+`deniedPaths`, `sandbox.start`, AppContainer deny fail-closed), `goose_web/hub.py` (`agent.tool` /
+`agent.tool.end`), `goose_web/files.py`, `goose_web/app.py`, `goose_web/selfupdate.py`, `goose_web/updates.py`,
+`goose_web/config.py`, `goose_web/__main__.py`, `goose_web/egress.py`, `goose_web/static/js/views/admin.js`; new
+`scripts/install.sh`, `scripts/goose-web.service`, `scripts/upgrade.sh`, `scripts/upgrade-worker.sh`; docs and tests.
+
+### 29.1 What the new code can do, and the controls on it
+
+- **Linux platform.** `platform_supported()` accepts win32 and linux only; macOS and others are refused with the
+  reason (no per-user sandbox there). The gateway refuses to run as root (as it refuses an elevated token on Windows)
+  and runs as the unprivileged `goose` user under systemd (`scripts/goose-web.service`: `User=goose`,
+  `Restart=on-failure`, `KillMode=control-group`; no `NoNewPrivileges`/`PrivateUsers`/`PrivateTmp` because the
+  bubblewrap sandbox needs user namespaces).
+- **MXC on Linux (same pinned package, `lxc-exec`, bubblewrap).** Executor pinned by the npm sha512 integrity and
+  the file's SHA-256 and size; installed by `sandbox install-mxc` into `<install>/vendor/mxc/1.0.1/`; the folder
+  check and the locked-handle hash verification apply as on Windows. Policy: `filesystem.readwritePaths` (profile,
+  team folder, writable extra folders), `readonlyPaths` (goose folder, `read_dirs`), `deniedPaths` (`deny_roots`),
+  `runtimeConfig.networkProxy` on `127.0.0.1:<port>` **without credentials** (lxc-exec refuses credentials, and
+  bubblewrap arguments are world-readable), egress default deny, ingress default deny + host loopback deny,
+  `process.cwd`, `inheritDefaultEnv: false` with an allow-list (`workers.SANDBOX_ENV_ALLOW_LINUX` + HOME/XDG/TMPDIR
+  inside the profile), `shlex.join`ed command. The per-start egress credential is added by a 0700 wrapper
+  `<profile>/.goose-web/proxy/exec.sh` (`mxc.proxy_wrapper`), which refuses any symlink/reparse component between
+  the profile root and the file (`mxc._plain_inside`) and fails closed (`sandbox.unavailable`).
+- **`deny_roots` (DENY WINS).** New list key for teams and `policyOverrides`; validated by `deny_grant_problem`
+  (absolute, no `*`, no UNC, not a drive/share root, the profiles root, the system folder, a native Goose profile,
+  the team's own folder); `api._clean_policy_fields` removes a folder both granted and denied from the grants.
+  Enforced in `policy.path_allowed` (the `Roots` list carries `.deny` through slicing and `roots_of()`), in the file
+  API (both listings hide denied entries; every route refuses; a folder that is, holds or lies inside a denied
+  folder cannot be renamed, moved or deleted - `policy.holds_deny`), and in the sandbox as `deniedPaths`
+  (`mxc.filter_denies` refuses a deny that would hide the member's own profile, profiles root, system folder or a
+  protected folder). The AppContainer backend cannot enforce a deny (its grant is inherited): a member with denied
+  folders fails closed there (`workers._start_sandboxed`), and the team page and `goose-web check` warn.
+- **Per-team network.** Policy key `network` in `none | internet | internet+lan`, validated (`400 bad_network`) and
+  used by `context.Ctx.sandbox_spec` for the member's egress proxy; every destination still goes through the proxy
+  and is audited (`sandbox.egress`).
+- **Audit of agent tool calls.** `hub.py` writes `agent.tool` when a tool call starts (tool, extension, call id,
+  kind, title, a sanitized arguments preview - secret-looking keys redacted, 400 characters - locations, sandbox
+  backend and MXC container name) and `agent.tool.end` when it completes or fails (status, durationMs,
+  `resultChars` only - never the result text). Records are attributed to the profile's owner (the person logged into
+  Goose Web) through `audit_agent`, not the gateway's service account, so actions inside an MXC container are tied
+  to the member. `workers._sandbox_started` writes `sandbox.start` (backend, container, pid, network, proxyPort,
+  policy path lists, log) for both backends. The proxy credential never appears in the audit detail.
+- **Update button on Linux.** `selfupdate` dispatches to `scripts/upgrade.sh` under bash; refuses root; the Goose
+  binary half is Windows-only and says so. `upgrade.sh` -Detached writes an atomically-renamed request file
+  (`<system_dir>/update/request.json`: 40-hex commit, numeric wait, force 0/1, log path under `<system_dir>/logs` -
+  never a command); the fixed root-owned `.path` unit `goose-web-upgrade.path` starts the oneshot
+  `goose-web-upgrade.service`, which runs `/usr/local/lib/goose-web/upgrade-worker.sh` as the `goose` user in its own
+  cgroup; the worker validates the request and runs `upgrade.sh` without `-Detached`. The polkit rule lets the
+  `goose` user restart, start or stop `goose-web.service` only (no other unit, no transient units).
+
+### 29.2 Independent reviews of 1.31.0 (security review loop, spec Assistant 055)
+
+| round | scope | result |
+|---|---|---|
+| 1 | the whole change `76831e9..8582407` (24 files) | 5 findings - High 2: the polkit rule let the service account start an arbitrary transient `goose-web-upgrade.service` unit (CWE-269), `deny_roots` bypassed by renaming/moving an ancestor folder in the Files API (CWE-863); Medium 2: `proxy_wrapper` followed a symlinked `.goose-web` (CWE-59), `deny_roots` not enforced on the AppContainer backend (CWE-863); Low 1: `/api/fs/list` did not hide denied sub-folders - all fixed with regression tests (commit `546bb70`) |
+| 2 | the whole change `76831e9..546bb70`, a fresh read-only reviewer | **clean** - no findings; the reviewer confirmed each round-1 finding fixed and no new defect |
+
+Residual caveats noted by the reviewer, not findings: enforcement of `deniedPaths` (and its behaviour across an
+in-sandbox rename of an ancestor folder) lives in the vendor executor and could not be verified from the repository;
+the check-then-replace sequence in `proxy_wrapper` remains a narrow TOCTOU window that needs the member's agent to
+run concurrently with a worker start. The polkit finding's runtime path was measured on the host: inside the real
+`lxc-exec` bubblewrap container there is no system D-Bus socket and no systemd (probe 2026-12-17); the rule was
+narrowed anyway. Records: `specs/048-linux-mxc-controls/security-review.md`, `security-loop.json` (status clean),
+`security-round-1.findings.json`, `security-round-2.findings.json` (in the deploy tree, not in the repo).
+
+### 29.3 Verified
+
+- Whole suite on Windows: 1564 passed, 20 skipped, 0 failed (2026-12-17); `tests/test_spec048_linux.py` 20 passed,
+  3 skipped.
+- `bash -n` clean on `scripts/install.sh`, `scripts/upgrade.sh`, `scripts/upgrade-worker.sh`.
+- On the Linux test host: `lxc-exec` 1.0.1 bubblewrap runs as the unprivileged `goose` user with the
+  AppArmor profile; `deniedPaths` hides a child of a readwrite and of a readonly grant; the proxy wrapper delivers
+  the credential (curl and Python urllib send `Proxy-Authorization`); the `.path` -> oneshot worker -> `systemctl
+  restart goose-web` chain runs as `goose` in its own cgroup; a bad request and a log path outside `<system>/logs`
+  are refused.
+- Not verified here: the full live Linux bring-up (service start, a real member chat in the bubblewrap sandbox
+  against a model, the Update button from the browser against a published GitHub release) - see `converge.md`.

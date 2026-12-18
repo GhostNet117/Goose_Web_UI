@@ -24,7 +24,7 @@ and the default profiles root `C:\Goose_Web_Profiles`. Replace them with your ow
 ## Contents
 
 1. [How the gateway works, in short](#1-how-the-gateway-works-in-short)
-2. [Supported platform: Windows only](#2-supported-platform-windows-only)
+2. [Supported platform: Windows and Linux](#2-supported-platform-windows-and-linux)
 3. [Installing](#3-installing)
 4. [First start and the initial admin password](#4-first-start-and-the-initial-admin-password)
 5. [Running as a service](#5-running-as-a-service)
@@ -64,29 +64,34 @@ and the default profiles root `C:\Goose_Web_Profiles`. Replace them with your ow
   apart, but it is a privacy boundary, not a hard security boundary (see section 11). The Windows sandbox makes the
   operating system enforce the folder boundaries of non-admin users' agents (section 11.6).
 
-## 2. Supported platform: Windows only
+## 2. Supported platform: Windows and Linux
 
-Goose Web runs on Windows only: Windows 10/11 or Windows Server 2019 and later, with Python 3.11 or later (the
-installer prefers `uv` with Python 3.13 when `uv` is available). `goose-web serve` refuses to start on any other
-system.
+Goose Web runs on **Windows** (Windows 10/11 or Windows Server 2019 and later, with Python 3.11 or later; the
+installer prefers `uv` with Python 3.13 when available) and, **since 1.31.0, on Linux x86_64** (Ubuntu 22.04+ /
+26.04, Debian 12+) as a systemd service. `goose-web serve` refuses every other system (macOS has no per-user sandbox
+in Goose Web).
 
-Why: on Windows each isolated non-admin user's agent runs in its own container - Microsoft Execution Containers
-(MXC, the default since 1.19.0, Windows build 26100.9278 or later) or Goose Web's AppContainer backend (section
-11.6) - so the operating system enforces the folder boundaries between users and blocks loopback. Linux and macOS have no equivalent per-user
-sandbox in Goose Web yet. There, every team member's agent would run under one shared OS account with full access to
-the other profiles, the database and the admin's Goose profile (the accepted risk GW-01, see
-[SECURITY-ASSESSMENT.md](SECURITY-ASSESSMENT.md#72-known-risk-one-windows-account-for-all-team-profiles) 7.2).
+Why the platform list is short: each isolated non-admin user's agent runs in its own container, so the operating
+system enforces the folder boundaries between users and blocks loopback (section 11.6).
+- **Windows**: Microsoft Execution Containers (MXC, the default since 1.19.0, Windows build 26100.9278 or later) or
+  Goose Web's AppContainer backend.
+- **Linux**: the same pinned MXC package (`@microsoft/mxc-sdk` 1.0.1, the `lxc-exec` executor) with its
+  **bubblewrap** backend - unprivileged user namespaces, a bind-mount filesystem policy (readwrite, readonly and
+  **deniedPaths**), a private network namespace with the member's egress proxy as the only way out. On hosts where
+  `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 24.04+), `scripts/install.sh` writes and
+  loads the AppArmor profile `/etc/apparmor.d/goose-web-lxc-exec` for the executor. The gateway runs as the
+  unprivileged `goose` system user (root is refused, as on Windows). The AppContainer backend does not exist on
+  Linux (`sandbox.backend: appcontainer` is a configuration problem there).
 
-Linux and macOS support, and the Docker image, may return once Goose Web has a sandbox for them (candidates: Linux
-user namespaces with bubblewrap, or one OS account per user; macOS sandbox profiles). Releases up to 1.12.0 in the
-git history still contain the Linux/macOS installer and the Docker files, but they are unsupported.
+macOS and Docker are not supported (releases up to 1.12.0 in the git history contain an old installer and Docker
+files; unsupported).
 
-There is one installation type: native, with `scripts\install.ps1` (section 3). Use it on the Windows machine where
-Goose Desktop or the goose CLI is already used. The admin is bound to the existing profile in
-`%APPDATA%\Block\goose`, so Goose Desktop and the browser see the same chats, recipes and settings. You update Goose
-yourself. The installer adds a logon task and a firewall rule; the ownership check and the host-task view are in the
-admin console. It installs the Python dependencies from the hash-locked `requirements.lock`
-(`pip install --require-hashes`) and then goose-web itself with `--no-deps`.
+There is one installation type on each system: native, with `scripts\install.ps1` on Windows or `scripts/install.sh`
+on Linux (section 3). On Windows, use it on the machine where Goose Desktop or the goose CLI is already used: the
+admin is bound to the existing profile in `%APPDATA%\Block\goose`, so Goose Desktop and the browser see the same
+chats, recipes and settings. You update Goose yourself. The installer adds a logon task and a firewall rule; the
+ownership check and the host-task view are in the admin console. It installs the Python dependencies from the
+hash-locked `requirements.lock` (`pip install --require-hashes`) and then goose-web itself with `--no-deps`.
 
 ## 3. Installing
 
@@ -202,6 +207,52 @@ Windows account so that Goose Desktop and the goose CLI use the same folder as t
 
 The gateway passes `GOOSE_PATH_ROOT` to the native worker itself, so it works even without that variable. Isolated
 web users never use the native profile; their profiles are below the profiles root.
+
+### 3.3 Linux (since 1.31.0): systemd service
+
+Glue for a Linux server (Ubuntu 22.04+/26.04, Debian 12+; x86_64). Run as root, from a clone of the repository:
+
+```bash
+git clone https://github.com/GhostNet117/Goose_Web_UI.git /opt/goose-web     # or let install.sh clone it
+sudo bash /opt/goose-web/scripts/install.sh --admin alice
+```
+
+`scripts/install.sh` (safe to run again; an existing clone, virtualenv and config are kept) does:
+
+| Step | What |
+|---|---|
+| Packages | `python3-venv python3-pip git bubblewrap slirp4netns util-linux iptables iproute2 busybox-static curl ca-certificates` (apt-get) |
+| User | unprivileged system user `goose` (home `/home/goose`). The gateway refuses to run as root, as on Windows |
+| Code | git clone (or fetch) into `--dir` (default `/opt/goose-web`), venv `.venv`, `pip --require-hashes -r requirements.lock`, `pip --no-deps -e` |
+| Config | starter `config.yaml` in `--data` (`/var/lib/goose-web/profiles/_system/config.yaml`): `server.host 0.0.0.0`, `port 8710`, `tls auto`; written once, never overwritten |
+| Unit | `/etc/systemd/system/goose-web.service` from `scripts/goose-web.service` (`User=goose`, `Restart=on-failure`, `KillMode=control-group`; deliberately no `NoNewPrivileges`/`PrivateUsers`/`PrivateTmp` - the bubblewrap sandbox needs user namespaces), `daemon-reload`, `enable --now` |
+| AppArmor | `/etc/apparmor.d/goose-web-lxc-exec`, loaded with `apparmor_parser -r`: needed when `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 24.04+), where an unconfined process may not create the user namespace the bubblewrap backend needs for its proxy mode |
+| Update worker | `scripts/upgrade-worker.sh` -> `/usr/local/lib/goose-web/upgrade-worker.sh` (root-owned, 0755), unit `goose-web-upgrade.service` (oneshot, `User=goose`) and `.path` unit `goose-web-upgrade.path` (`PathExists=<system_dir>/update/request.json`), enabled |
+| polkit | `/etc/polkit-1/rules.d/50-goose-web.rules`: the `goose` user may restart, start or stop **`goose-web.service` only** (the update worker restarts the gateway); no other unit, no transient units |
+
+Programs the sandboxed agents run (`goose`, `uv`, `npx`, Python) are found on PATH or in `sandbox.read_dirs`; the
+goose binary itself is not installed by the script - put the `x86_64-unknown-linux-gnu` release binary where the
+service can run it (for example `/usr/local/bin/goose`) and set `goose.binary` in `config.yaml` (default: the
+`goose` found on PATH at install time).
+
+After the script:
+
+```bash
+sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web \
+     --config /var/lib/goose-web/profiles/_system/config.yaml sandbox install-mxc --if-missing   # pinned lxc-exec
+sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web \
+     --config /var/lib/goose-web/profiles/_system/config.yaml check
+systemctl status goose-web ; journalctl -u goose-web -n 50
+```
+
+- **Sandbox on Linux**: `sandbox.backend: mxc` (the default) is the bubblewrap backend of the same pinned MXC
+  package. `sandbox.backend: appcontainer` / `sandbox.fallback: appcontainer` is refused as a configuration problem
+  (needs Windows). `goose-web sandbox status` and `check` show the Linux state: bubblewrap, the executor's
+  capabilities (`proxyEnforcement`), the kernel, and the AppArmor problem if the profile is not loaded.
+- **TLS**: `tls auto` makes a self-signed certificate at first start (or set `server.public_url` and `tls files`,
+  section 6).
+- **Logs**: `journalctl -u goose-web` for the gateway, `<system_dir>/logs/gateway.log` and per-worker
+  `worker-<key>.log` as on Windows (section 18).
 
 ## 4. First start and the initial admin password
 
@@ -832,6 +883,8 @@ that existed when 1.28.0 first started.
 | `allowed_providers` | Allowed providers | nothing | only these provider ids; `*` = any. Empty = members cannot chat. |
 | `allowed_models` | Allowed models | nothing | only these model ids; `*` = any. Empty = members cannot chat. |
 | `allowed_roots`, `read_roots` | Extra folders | none | use these folders in addition to their workspace and the team folder. One row per folder with the switch **Members may write here**: on (`allowed_roots`) = chat folders, file browser, uploads, and Modify for the member's agent; off (`read_roots`, 1.25.0) = **read only**, section 9.9b. Every entry must be an absolute local path and `*` is not accepted (`400 bad_folder`); a network (UNC) or device path is refused since 1.30.0 (and left out if a stored policy carries one). Symlinks and junctions are resolved, so a link inside an allowed folder cannot lead outside. |
+| `deny_roots` | Denied folders (1.31.0) | none | folders a member may **not reach at all**; **DENY WINS** over any read or write grant, also for a *sub-folder* of a granted folder (take one folder away while the rest stays shared). Enforced in the file API (both listings hide it, every route refuses), the chat-folder firewall (`path_allowed`), and the MXC sandbox as `deniedPaths` on **Windows and Linux** (a denied child overrides the parent's mount; the gateway refuses a deny that would hide the member's own profile, the profiles root, the system folder or a protected folder). On the team's Folders panel each row is **Write / Read / Denied** (click the access button to cycle). Validation (`400 bad_folder`): absolute, no `*`, not a drive/share root, not the profiles root, the system folder or the team's own folder; a folder both granted and denied is removed from the grant lists. A denied folder cannot be escaped through the Files page: renaming, moving or deleting a folder that holds (or lies inside) a denied one is refused. With `sandbox.backend: appcontainer` a member with denied folders does not start (fail closed; the AppContainer sandbox cannot enforce a deny) - the team page and `goose-web check` warn. |
+| `network` | Sandbox network (1.31.0) | empty = `sandbox.network` | this team's own network mode for its sandboxed members' egress proxy: `none` (only the gateway's relayed services: allowed models, host tools, relays), `internet`, or `internet+lan`. Anything else is `400 bad_network`. Every destination still goes through the member's egress proxy and is audited. Chosen on the team's Folders panel. |
 | `max_concurrent_runs` | Max concurrent runs | 3 | have at most this many agents running at once. Empty = the default (3), `0` = unlimited. |
 | (the page itself, 1.22.2) | - | - | The team's page saves every change by itself ("Saved" with the time, top right; "NOT saved" with the reason) and starts with what the team still needs before its members can chat, each with a button that puts it right. A folder path is saved when its field is left. After a change of folders the page names the members whose running agent keeps the earlier folders until its run has finished (1.25.0). |
 | `default_provider`, `default_model` | Default provider, Default model | not set | the provider and model new members start with (section 9.6). Both should be in the allowed lists; the page warns if they are not. **Allowing a provider or making it the default does not give it to the members:** a custom provider (its address, its models, its key) is defined in one profile, usually yours. Switch it on in the team's provider list (1.25.0; before: Library items, section 9.9), which copies the definition and the key to every member; until then members cannot reach a model with it. Since 1.22.0 the team's page says so in red. |
@@ -2051,6 +2104,44 @@ Administrators can block MXC telemetry for every program with `HKLM\SOFTWARE\Pol
 **Check:** `goose-web check` (`[OK] sandbox: on: isolated non-admin workers run in MXC ...`), `goose-web sandbox
 status`, Admin > System (the Sandbox card; the Workers table shows **MXC** with the member's proxy port).
 
+#### Linux: the same MXC package with the bubblewrap backend (since 1.31.0)
+
+On Linux, `sandbox.backend: mxc` (the default) uses the same pinned package (`@microsoft/mxc-sdk` 1.0.1), its Linux
+executor `lxc-exec` (installed by `goose-web sandbox install-mxc` into `<install>/vendor/mxc/1.0.1/`, pinned by the
+package's npm sha512 integrity and the file's SHA-256) and its **bubblewrap** backend:
+
+- **Files:** `filesystem.readwritePaths` = the member's profile (workspace included), the team folder and the team's
+  writable extra folders; `filesystem.readonlyPaths` = the goose folder and `sandbox.read_dirs`; nothing else is
+  visible (a fresh root in a user namespace). `filesystem.deniedPaths` = the team's `deny_roots`: a denied child of a
+  granted folder is hidden completely (not readable, not listable). The Windows-side grant rules hold too: the
+  system folder, the profiles root, other profiles and protected folders can never be granted, denied or named.
+- **Network:** a private network namespace with slirp4netns; `runtimeConfig.networkProxy` names the member's egress
+  proxy on `127.0.0.1:<port>` **without credentials** (bubblewrap passes it to bwrap as a world-readable `--setenv`
+  argument, and lxc-exec refuses one that carries them). MXC sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to the proxy
+  through slirp's `10.0.2.2` gateway; the command runs through a tiny wrapper `<profile>/.goose-web/proxy/exec.sh`
+  (0700, refused if any path component is a link) that adds the rotated per-start credential and `exec`s the agent.
+  Egress default deny, ingress default deny with host loopback deny, no direct egress, no DNS: every destination
+  goes through the egress proxy and is audited, as on Windows. The team's `network` key (section 9.4) still picks
+  `none`/`internet`/`internet+lan` per team.
+- **Process and environment:** `process.cwd` is the member's start folder; `inheritDefaultEnv: false` with an
+  explicit allow-list (PATH, LANG/LC_*, TERM, TZ) plus HOME/XDG/TMPDIR/cache folders inside the profile
+  (`workers._sandbox_env`). Command line is POSIX-quoted (`shlex.join`). No `processContainer`/`ui` section
+  (bubblewrap implements no UI policy). `goose acp` talks ACP over stdin/stdout; the exit code is passed through.
+- **Host requirements:** bubblewrap, slirp4netns, util-linux, iptables (nft), iproute2 and busybox-static (installed
+  by `scripts/install.sh`); a kernel with unprivileged user namespaces. Where
+  `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is 1, the AppArmor profile `/etc/apparmor.d/goose-web-lxc-exec`
+  (written and loaded by `scripts/install.sh`) lets `lxc-exec` create its user namespace. The gateway runs as the
+  unprivileged `goose` account; root is refused and `sandbox.backend: appcontainer` is a configuration problem.
+- **Fail closed:** as on Windows - MXC unavailable or misconfigured stops members' agents
+  (`sandbox.unavailable`); `sandbox.fallback: appcontainer` is invalid on Linux (it needs Windows).
+- **Denied folders need MXC:** `deny_roots` is enforced on Linux (deniedPaths) and on Windows with MXC. The
+  AppContainer backend on Windows cannot enforce a deny (its grant is inherited by everything below the folder), so
+  a member of a team with `deny_roots` does not start in AppContainer (fail closed; the team page and
+  `goose-web check` say so; audit `sandbox.unavailable`).
+- **Check:** `goose-web sandbox status` and `check` print the Linux state: the pinned `lxc-exec`, the Linux kernel,
+  bubblewrap backend available (yes/no), the executor's capabilities (`bubblewrap`, `proxyEnforcement`) and the
+  AppArmor problem if the profile is missing. `goose-web sandbox devices` explains it is Windows-only.
+
 #### Switching backends and rollback
 
 Set `sandbox.backend` (`mxc` or `appcontainer`) in `config.yaml` and restart the gateway the usual way (it drains
@@ -2549,6 +2640,8 @@ Recorded actions:
 | Operations | `worker.restart`, `worker.stop`, `worker.orphan_ended` (the orphan reaper ended an MCP server process Goose had let go: profile, pid, extension, masked command line, seconds cut off; section 12), `hosttask.<action>`, `fs.upload` |
 | Files page (1.28.0, section 9.9f) | `files.upload` (`{name, folder, size, sha256, chunked}`), `files.download` (`{size, sha256 of the bytes sent or sha256Omitted, range if resumed, status, route}`, written when sent; not for `HEAD`), `files.read` (`/api/fs/read`), `files.preview` (`{size, kind}`), `files.mkdir`, `files.rename` and `files.move` (`{from, to}`), `files.delete` (`{id, size, dir, sha256 and sha256Source if stored}`), `files.restore`, `files.purge` (by the system, after `files.recycle_days`; by an administrator with `early`), `files.recycle_conflict` (`{movedTo}`), `files.refused` (`ok=false`, `{route, error}`, once a minute per person, route and path); a refused upload is `files.upload` with `ok=false` (`{sha256Received, sha256OnDisk, refused}`); the path is the target. The one-time switch-on of the Files switches for existing teams is `team.update` by the system with `reason` |
 | Agent calls | `acp.denied` (policy denials, with the reason), `acp.<method>` for sensitive methods (configuration, providers and secrets, recipes save/delete, schedules create/delete, apps import/delete, sources, tool permissions, direct tool calls, adding session extensions, defaults, session delete) and for every call on another user's profile, `acp.answer` (answers to permission prompts and forms, with the choice) |
+| Agent tool calls (1.31.0, spec 048) | **`agent.tool`** when the agent starts a tool call - `profile`, `sessionId`, `callId`, `tool`, `extension`, `kind`, `title`, `status`, `sandbox` and `container` (the MXC container the worker runs in), `args` (a sanitized preview of the arguments: secret-looking keys redacted, 400 characters, tool arguments only) and `locations` - and **`agent.tool.end`** when it completes or fails: `callId`, `tool`, `status`, `durationMs`, `resultChars` (**the size of the result only, never its text**), `sandbox`, `container`. Each record is attributed to the profile's owner (the person logged into Goose Web) and its client IP, not the gateway's service account - an MXC container runs under the gateway's own account, so this is what ties its actions to the member. `sandbox.start` (below) records the container itself |
+| Sandbox | `sandbox.start` (1.31.0, spec 048: a sandboxed worker came up - the member as user, `backend`, `container`, `pid`, `network`, `proxyPort`, `scheduler`, `readwritePaths` / `readonlyPaths` / `deniedPaths` (counts), `policyFile`, `log`; on Windows AppContainer the `containerSid` and the grant count), `sandbox.unavailable` (fail closed, with the reason), `sandbox.fallback` (MXC unavailable: started in AppContainer), `sandbox.grant.failed`, `sandbox.revoke`, `sandbox.narrow`, `sandbox.remove`. The member's egress proxy writes every decided destination to the **activity log** as `sandbox.egress` (section 18 and 11.6), not to the audit table |
 | Admin access | `ws.impersonate`, `transcript.view` (an administrator read the read-only copy of a chat in another profile, with the session id) |
 | Everyday use (1.11) | `chat.new` (with the folder), `chat.open`, `chat.prompt` (length and number of attachments - never the text), `chat.steer` (1.15, the same), `chat.cancel`, `chat.fork`, `chat.mode`; `settings.tls`, `tls.renewed` |
 
@@ -2869,6 +2962,37 @@ Database schema changes are applied automatically when the gateway (or a console
 version is kept in the `meta` table (`schema_version`, currently 4). Column migrations only add nullable columns
 and indexes. The upgrade to 1.5.0 also converts team policies and memberships once (section 9.8), so back up the
 database first. Keep the pre-upgrade database backup as your rollback path.
+
+#### Linux: `scripts/upgrade.sh` and the Update button (since 1.31.0)
+
+The Linux twin of `upgrade.ps1`, same contract and same rules:
+
+```bash
+bash /opt/goose-web/scripts/upgrade.sh -Ref <40-hex commit> [-Detached] [-WaitHours N] [-Force] [-Log PATH]
+```
+
+Steps: read the installed version -> wait for idle (`gateway status`: 0 idle, 3 busy; every 15 s up to
+`-WaitHours`, default 12, max 72; `-Force` skips) -> back up `config.yaml` and `goose-web.db` (+ `-wal`/`-shm`) to
+`<system_dir>/backups/pre-upgrade-<YYYYmmdd-HHMMSS>/` (newest 10 kept) -> `git fetch --tags origin`,
+`git checkout --detach --force <Ref>`, verify HEAD -> `pip --require-hashes -r requirements.lock`,
+`pip --no-deps -e` -> `sandbox install-mxc --if-missing` (a warning when it cannot) -> `goose-web check` (warning) ->
+`systemctl restart goose-web` -> `/healthz` on `server.port` up to 120 s. Every line is `[HH:MM:SS] ...` in the log
+and the result is `] Upgraded <old> -> <new> (commit <short>)` or `] FAILED: <reason>`. `flock` on
+`<install>/.upgrade.lock` allows one upgrade at a time. Environment overrides: `INSTALL_DIR`, `CONFIG`, `VENV`,
+`SERVICE_NAME`, `PORT_OVERRIDE`. Refuses root (the gateway's own unprivileged account must run it).
+
+**From the browser** (Admin > Settings > Updates, the **Goose Web** half): `selfupdate` runs
+`/bin/bash scripts/upgrade.sh -Ref <commit> -Detached -WaitHours N [-Force] -Log <system_dir>/logs/update-<ts>.log`.
+`-Detached` writes the request file `<system_dir>/update/request.json` (`REF=`, `WAIT_HOURS=`, `FORCE=`, `LOG=` -
+never a command, written atomically by rename); the fixed root-owned `.path` unit `goose-web-upgrade.path` starts
+the oneshot `goose-web-upgrade.service`, which runs `/usr/local/lib/goose-web/upgrade-worker.sh` as the `goose` user
+in its own cgroup (so the gateway's restart cannot kill it). The worker validates the request (40-hex commit, numeric
+wait, 0/1 force, log file inside `<system_dir>/logs`) and runs `scripts/upgrade.sh` without `-Detached`. The polkit
+rule `50-goose-web.rules` lets the `goose` user restart, start or stop `goose-web.service` only - the worker runs
+`systemctl restart goose-web`. Without the installed worker unit (a host without systemd), `-Detached` falls back to
+a `setsid` session that the restart may kill; run `upgrade.sh` by hand there. The **Goose** half of the page is
+Windows-only and says so on Linux (`GOOSE_LINUX_REASON`). `bash` and `git` on `PATH` are required; the clone's
+`origin` must be `update.repository` on `update.host` as on Windows. `goose-web update check|status` works the same.
 
 ### 20.2 Updating Goose
 

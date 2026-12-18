@@ -357,8 +357,12 @@ running sessions. `GET /api/me` reports the result as
 
 ### 3.7 Windows specifics (`winsec.py`)
 
-Goose Web runs on Windows only (since 1.13.0): `serve` refuses to start on any
-other system.
+Goose Web runs on Windows and, since 1.31.0, on Linux: `serve` refuses any other
+system (`__main__.platform_supported()`: win32 or linux; macOS and others are told there
+is no per-user sandbox there). On Windows the gateway must not run elevated (see
+below); on Linux it refuses to run as root (`selfupdate.elevated()` is `geteuid() == 0`,
+`__main__` / `winsec.ensure_unelevated` - it is installed as the unprivileged `goose`
+user by `scripts/install.sh`).
 
 Goose must not run elevated. Files written under an elevated token become owned
 by `BUILTIN\Administrators`, and the normal user then loses access to their own

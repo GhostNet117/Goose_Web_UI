@@ -14,24 +14,28 @@ it, on a desktop or a phone.
   `%APPDATA%\Block\goose`) with all of its chats, recipes and settings. Nothing gets copied around, and Goose
   Desktop keeps working on the same profile.
 
-`goose-web 1.30.0` - Python 3.11+ - Windows 10/11 and Windows Server 2019+ - Apache-2.0
+`goose-web 1.31.0` - Python 3.11+ - Windows 10/11 and Windows Server 2019+ (MXC) - Linux x86_64 as a systemd service - Apache-2.0
 
-## Windows only
+## Windows and Linux
 
-Goose Web currently runs on **Windows only** (Windows 10/11 and Windows Server 2019 or later); `goose-web serve`
-refuses to start on other systems. The reason is the sandbox: on Windows each non-admin user's agent runs in its own
-container, so the operating system enforces the folder boundaries between users and blocks loopback
-([ADMINISTRATION 11.6](docs/ADMINISTRATION.md)). Since 1.19.0 the default backend is Microsoft Execution Containers
-(MXC): it needs **Windows build 26100.9278 or later** (Windows 11 24H2 / Server 2025 code base) and the pinned
-executor (`goose-web sandbox install-mxc`, run by the installer and the upgrade script). On older Windows set
-`sandbox.backend: appcontainer` (or `sandbox.fallback: appcontainer`); without either, sandboxed users' agents do not
-start (fail closed). Linux and macOS have no equivalent per-user sandbox in Goose Web
-yet, so team members there would share one OS account with full access to each other's files (the accepted risk
-GW-01, [SECURITY-ASSESSMENT 7.2](docs/SECURITY-ASSESSMENT.md)).
+Goose Web runs on **Windows** (Windows 10/11 and Windows Server 2019 or later) and, since 1.31.0, on **Linux**
+x86_64 as a systemd service (`scripts/install.sh`); `goose-web serve` refuses any other system (macOS has no
+per-user sandbox). Each non-admin user's agent runs in its own container, so the operating system enforces the
+folder boundaries between users and blocks loopback ([ADMINISTRATION 11.6](docs/ADMINISTRATION.md)):
 
-Linux and macOS support, and Docker, may return once a sandbox exists for them (candidates: Linux user namespaces
-with bubblewrap, or one OS account per user; macOS sandbox profiles). Releases up to 1.12.0 in the git history still
-contain the Linux/macOS installer and the Docker files, but they are unsupported.
+- **Windows**: Microsoft Execution Containers (MXC, the default since 1.19.0) needs **Windows build 26100.9278 or
+  later** (Windows 11 24H2 / Server 2025 code base); on older Windows set `sandbox.backend: appcontainer` (or
+  `sandbox.fallback: appcontainer`). Without either, sandboxed users' agents do not start (fail closed).
+- **Linux**: the same pinned MXC package (`@microsoft/mxc-sdk` 1.0.1, the `lxc-exec` executor) with its
+  **bubblewrap** backend: a user-namespace sandbox per member (profile, team folder and extra folders read/write;
+  program folders read-only; a denied folder hidden completely), the egress proxy as the only way out.
+  `scripts/install.sh` installs the apt packages, the unprivileged `goose` system user, the git clone with its
+  virtualenv, the systemd unit `goose-web.service`, the AppArmor profile `goose-web-lxc-exec` (for hosts where
+  `kernel.apparmor_restrict_unprivileged_userns` is 1) and the fixed root-owned update worker
+  (`goose-web-upgrade.service` / `.path` + a polkit rule for restarting `goose-web.service` only).
+
+Linux and macOS/Docker: macOS and other systems have no equivalent per-user sandbox in Goose Web; releases up to
+1.12.0 in the git history contain an old Linux/macOS installer and Docker files, unsupported.
 
 ## Features
 
@@ -118,11 +122,24 @@ REST and WebSocket contract: [docs/API.md](docs/API.md).
 
 ## Deployment
 
-goose-web is installed natively on Windows. The gateway runs in a Python virtual environment next to the Goose you
-installed yourself, and you update Goose yourself as usual. The admin can share the existing Goose Desktop profile
-(`%APPDATA%\Block\goose`), so Desktop and the browser see the same chats, recipes and settings. The installer
-installs the Python dependencies from the hash-locked `requirements.lock` (`pip install --require-hashes`), and then
-goose-web itself with `--no-deps`.
+goose-web is installed natively on Windows (`scripts\install.ps1`) or on a Linux server (`scripts/install.sh`). The
+gateway runs in a Python virtual environment next to the Goose you installed yourself, and you update Goose yourself
+as usual. On Windows the admin can share the existing Goose Desktop profile (`%APPDATA%\Block\goose`), so Desktop
+and the browser see the same chats, recipes and settings. The installers install the Python dependencies from the
+hash-locked `requirements.lock` (`pip install --require-hashes`), and then goose-web itself with `--no-deps`.
+
+On Linux (Ubuntu 22.04+/26.04, Debian 12+), as root:
+
+```bash
+sudo bash scripts/install.sh --admin NAME      # apt packages, goose user, venv, config, unit, AppArmor, update worker
+sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml \
+     sandbox install-mxc --if-missing         # the pinned lxc-exec executor (bubblewrap backend)
+```
+
+The gateway runs as the unprivileged `goose` user under systemd (`systemctl status goose-web`). Put the goose Linux
+binary (`x86_64-unknown-linux-gnu`) at `goose.binary` in the config (for example `/usr/local/bin/goose`); Admin >
+Settings > Updates updates Goose Web from the browser on Linux too (the Goose binary half is Windows-only). Details:
+[ADMINISTRATION 3.3](docs/ADMINISTRATION.md).
 
 ## Quick start
 

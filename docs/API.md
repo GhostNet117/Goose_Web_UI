@@ -201,7 +201,10 @@ then. `404 not_found` for a missing folder |
   `allow_shell`, `notify_webhook`), the lists `allowed_modes`, `allowed_providers` and `allowed_models`
   (`["*"]` = any, `[]` = nothing; a list that contains `*` is stored as `["*"]`), `allowed_roots` (absolute
   paths: read and write) and `read_roots` (absolute paths: read only, 1.25.0; a folder in both lists is stored
-  as read-only), `max_concurrent_runs` (empty or missing = 3, `0` = unlimited), and optional `default_provider`,
+  as read-only), `deny_roots` (absolute paths: **denied** - DENY WINS over any grant, also for a sub-folder of a
+  granted folder; 1.31.0; a folder both granted and denied is stored only in `deny_roots`), `network` (this
+  team's sandbox network: `none`, `internet`, `internet+lan`; empty = `sandbox.network`; 1.31.0),
+  `max_concurrent_runs` (empty or missing = 3, `0` = unlimited), and optional `default_provider`,
   `default_model`, `share_folder` and `provider_groups` (provider aliases for the members' pickers, 1.25.0).
 * A team PATCH also returns `restartPending`: the members whose running agent keeps the folders and network it
   started with until its run has finished. Team items carry `sourceGone` (the profile it was taken from no
@@ -215,7 +218,8 @@ Team and policy errors:
 |---|---|
 | `400 one_team` | a user body sends `teams` with more than one id (a user belongs to one team at most) |
 | `400 bad_team` | the `team` value is not a team id, or the team does not exist |
-| `400 bad_folder` | a team's `share_folder`, or an `allowed_roots` / `read_roots` entry, is not an absolute path, is a network (UNC) or device path (since 1.30.0) or is a folder that must not be shared; a list contains `*`; a read-only folder is, or lies inside, a folder the same team (or person, for overrides) can write |
+| `400 bad_folder` | a team's `share_folder`, or an `allowed_roots` / `read_roots` / `deny_roots` entry, is not an absolute path, is a network (UNC) or device path (since 1.30.0) or is a folder that must not be shared (for `deny_roots`: a drive or share root, the profiles root, the system folder, a native Goose profile or the team's own folder); a list contains `*`; a read-only folder is, or lies inside, a folder the same team (or person, for overrides) can write |
+| `400 bad_network` | a team's `network` is not one of `none`, `internet`, `internet+lan` (1.31.0) |
 | `400 bad_path` | a request path is longer than 4,096 characters or has more than 128 levels (folder routes, Files page; since 1.28.0); **New folder** would make more than 32 folders at once |
 | `400 bad_value` | a team switch or `require_totp` is not `true` / `false`, `1` / `0`, `null` or one of the words (`PATCH /api/admin/teams/{id}`) |
 | `403 hint_file_refused` | a non-admin uploads or creates something named `AGENTS.md`, `.goosehints`, `.goose-web-hints.md` or `.gooseignore` |
