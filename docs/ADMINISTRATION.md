@@ -244,8 +244,8 @@ service-account clone: on a re-run the git commands, the virtualenv and pip run 
 (`runuser -u goose`), and the files root installs (`upgrade-worker.sh`, `goose-update-worker.sh`,
 `goose-web.service`) come from a root-only copy - the folder `install.sh` itself was run from (checked to be
 unwritable by the service account, no symlinked folder, copied into a 0700 temp folder), else the project
-repository (`--repo-url`) fetched by root: the default branch tip, with the install folder's own commit used only
-when it is an ancestor of that tip. The simplest safe re-run is from a root-owned clone:
+repository (`--repo-url`) fetched by root: always the default branch tip (nothing about the revision comes from
+the service-account clone). The simplest safe re-run is from a root-owned clone:
 
 ```bash
 sudo git clone https://github.com/GhostNet117/Goose_Web_UI.git /root/goose-web-src
