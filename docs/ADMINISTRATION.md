@@ -238,12 +238,14 @@ service can run it (for example `/usr/local/bin/goose`) and set `goose.binary` i
 
 **Running `install.sh` again (security note).** After the first install the clone at `/opt/goose-web` belongs to
 the service user (`goose`), so its files - and `.git/config`, hooks and the `.venv` - are that account's input.
-`install.sh` therefore never takes a root-executed file from it: on a re-run the git commands, the virtualenv
-and pip run as the service user (`runuser -u goose`), and the files root installs (`upgrade-worker.sh`,
-`goose-update-worker.sh`, `goose-web.service`) come from a root-trusted copy - the folder `install.sh` itself was run
-from when that folder is root-owned, else the project repository (`--repo-url`) fetched by root at the exact commit
-the install folder is checked out to (that commit must then be on the repository). The simplest safe re-run is from
-a root-owned clone:
+`install.sh` therefore **refuses to run at all from a folder the service account can write** (it says so and
+exits: run it from a root-owned copy instead). From a root-owned copy it never takes a root-executed file from the
+service-account clone: on a re-run the git commands, the virtualenv and pip run as the service user
+(`runuser -u goose`), and the files root installs (`upgrade-worker.sh`, `goose-update-worker.sh`,
+`goose-web.service`) come from a root-only copy - the folder `install.sh` itself was run from (checked to be
+unwritable by the service account, no symlinked folder, copied into a 0700 temp folder), else the project
+repository (`--repo-url`) fetched by root: the default branch tip, with the install folder's own commit used only
+when it is an ancestor of that tip. The simplest safe re-run is from a root-owned clone:
 
 ```bash
 sudo git clone https://github.com/GhostNet117/Goose_Web_UI.git /root/goose-web-src

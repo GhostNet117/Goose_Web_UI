@@ -429,13 +429,22 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     # review round 6 (new loop), finding 1: root-executed files (workers, unit template) are installed only from a
     # root-trusted copy (trusted_copy: the root-owned folder install.sh ran from, else the repo fetched by root),
     # never from the service-account-owned clone at $DIR
-    assert "trusted_copy()" in inst and 'stat -c \'%u\' -- "$f")" = "0"' in inst
-    assert 'SRC="$(trusted_copy upgrade-worker.sh || true)"' in inst
-    assert 'SRC="$(trusted_copy goose-update-worker.sh || true)"' in inst
-    assert 'UNIT_SRC="$(trusted_copy goose-web.service || true)"' in inst
+    assert "trusted_copy()" in inst and 'TRUSTED_SRC="$TP_ROOT/$name"' in inst
+    assert 'if trusted_copy upgrade-worker.sh; then' in inst
+    assert 'if trusted_copy goose-update-worker.sh; then' in inst
+    assert 'if ! trusted_copy goose-web.service; then' in inst
+    assert 'trusted_copy' not in inst.replace("trusted_copy()", "").replace("if trusted_copy ", "").replace('if ! trusted_copy ', "") \
+        .replace("# trusted_copy NAME sets TRUSTED_SRC", "").replace("# trusted_copy: ", "")
     assert 'install -m 0755 -o root -g root "$DIR/scripts/' not in inst
     assert 'install -m 0755 -o root -g root "$SCRIPT_DIR/' not in inst
-    assert 'git -C "$TP_ROOT/repo" fetch -q --depth 1 "$REPO_URL" "$ref"' in inst
+    # review round 7 (new loop): the script refuses to run from anything the service account can write; the accepted
+    # file is copied into the root-only temp folder; symlinked components are rejected; the fetched commit is the
+    # default-branch tip (the clone's commit only when it is an ancestor of that tip)
+    assert "self_is_untrusted()" in inst and "service_can_write()" in inst
+    assert 'die "refusing to run: ${BASH_SOURCE[0]} (or a folder above it) is writable by the service account' in inst
+    assert 'cp -f -- "$f" "$TP_ROOT/$name"' in inst and "[ -L \"$g\" ] && linked=1" in inst
+    assert 'git -C "$TP_ROOT/repo" fetch -q "$REPO_URL" HEAD' in inst
+    assert 'merge-base --is-ancestor "$ref" "$tip"' in inst
     assert 'run_as_user git -C "$DIR" rev-parse HEAD' in inst
 
 

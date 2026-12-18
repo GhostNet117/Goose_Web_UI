@@ -116,9 +116,40 @@ if [ "$(id -u)" -ne 0 ]; then
     die "run as root: sudo bash $0 $*"
 fi
 
+# ---------------------------------------------------------------------------------------------------- self-trust
+# This script runs as root. After the first install the clone at $DIR belongs to the service account, so a copy of
+# this script inside it is a file that account can change: re-running it from there would run the account's code as
+# root (security review round 4, new loop, finding 3). Refuse to run from anything the service account can write
+# and point at a root-owned copy.
+service_can_write() {   # true when the service account (if it exists) can write this path
+    id -u "$USER_NAME" >/dev/null 2>&1 || return 1
+    if command -v runuser >/dev/null 2>&1; then runuser -u "$USER_NAME" -- test -w "$1" 2>/dev/null; return $?; fi
+    if command -v sudo >/dev/null 2>&1; then sudo -n -u "$USER_NAME" test -w "$1" 2>/dev/null; return $?; fi
+    su -s /bin/sh "$USER_NAME" -c "test -w $(printf '%q' "$1")" 2>/dev/null
+}
+self_is_untrusted() {   # 0 when the script's own path, or any folder up to /, is writable by the service account
+    local p="$1" d
+    case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+    d="$(dirname -- "$p")"
+    service_can_write "$p" && return 0
+    while :; do
+        service_can_write "$d" && return 0
+        [ "$d" = "/" ] && break
+        d="$(dirname -- "$d")"
+    done
+    return 1
+}
+SELF_REAL="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+if self_is_untrusted "${BASH_SOURCE[0]}" || { [ "$SELF_REAL" != "${BASH_SOURCE[0]}" ] && self_is_untrusted "$SELF_REAL"; }; then
+    die "refusing to run: ${BASH_SOURCE[0]} (or a folder above it) is writable by the service account '$USER_NAME', so this script could have been changed by that account and would run as root.
+Run install.sh from a root-owned copy instead:
+  sudo git clone ${REPO_URL} /root/goose-web-src && sudo bash /root/goose-web-src/scripts/install.sh$([ "$DIR" != "/opt/goose-web" ] && printf ' --dir %s' "$DIR")$([ "$DATA" != "/var/lib/goose-web" ] && printf ' --data %s' "$DATA") ..."
+fi
+
 trap 'on_err $LINENO' ERR
 TMP_UNIT=""
 TP_ROOT=""
+TRUSTED_SRC=""
 cleanup() {
     if [ -n "${TMP_UNIT:-}" ] && [ -f "${TMP_UNIT:-}" ]; then rm -f -- "$TMP_UNIT"; fi
     if [ -n "${TP_ROOT:-}" ] && [ -d "${TP_ROOT:-}" ]; then rm -rf -- "$TP_ROOT"; fi
@@ -127,41 +158,57 @@ trap cleanup EXIT
 
 # ---------------------------------------------------------------------------------------------------- trusted copy
 # Root installs and runs some files from the project (the update workers, the service-unit template). After the
-# first install the clone at $DIR belongs to the service account, so a file read from it is that account's input:
-# a re-run must not install a root-executed file from there (security review round 3, new loop, finding 1).
-# trusted_copy NAME: print a path to scripts/NAME that the service account cannot have changed - the root-owned
-# folder this script was run from when it holds that file, else the project repository fetched by ROOT at the exact
-# commit the install folder is checked out to (or at HEAD of the default branch on a fresh install).
+# first install the clone at $DIR belongs to the service account, so a file read from it is that account's input.
+# trusted_copy NAME sets TRUSTED_SRC to a root-only COPY of that file that the service account cannot have changed:
+#  1. the folder this script was run from (already checked above to be unwritable by the service account) when it
+#     holds the file as a plain file inside no symlinked folder - copied into a 0700 root-only temp folder at once,
+#     so the install step never re-traverses a path (review round 4, new loop, finding 1);
+#  2. else the project repository, fetched by ROOT: the default branch tip with its history; the install folder's
+#     own commit is used only when it is an ANCESTOR of that tip - a commit id read from the service-account-owned
+#     clone can never pick an unreviewed revision (review round 4, new loop, finding 2) - otherwise the tip itself.
 trusted_copy() {
-    local name="$1" f
-    for f in "$SCRIPT_DIR/$name" "$SCRIPT_DIR/scripts/$name"; do
-        if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c '%u' -- "$f")" = "0" ] && [ "$(stat -c '%u' -- "$(dirname -- "$f")")" = "0" ]; then
-            printf '%s\n' "$f"; return 0
-        fi
-    done
-    if [ -z "$TP_ROOT" ]; then
+    local name="$1" f d g linked unhashed ref tip
+    [ -n "$TP_ROOT" ] || {
         TP_ROOT="$(mktemp -d /root/goose-web-trusted.XXXXXX 2>/dev/null || mktemp -d)" || die "mktemp failed"
         chmod 0700 -- "$TP_ROOT" 2>/dev/null || true
-        local ref="" got=""
-        if [ -d "$DIR/.git" ]; then
-            # the commit the install folder is checked out to, read AS the service user (never root's git in it)
-            got="$(run_as_user git -C "$DIR" rev-parse HEAD 2>/dev/null || true)"
-            ref="$got"
+    }
+    for f in "$SCRIPT_DIR/$name" "$SCRIPT_DIR/scripts/$name"; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        d="$(dirname -- "$f")"; linked=0; g="$d"
+        while :; do
+            [ -L "$g" ] && linked=1
+            [ "$g" = "$SCRIPT_DIR" ] && break
+            g="$(dirname -- "$g")"
+        done
+        [ "$linked" = 0 ] || continue
+        if cp -f -- "$f" "$TP_ROOT/$name" 2>/dev/null && chmod 0600 -- "$TP_ROOT/$name" 2>/dev/null; then
+            TRUSTED_SRC="$TP_ROOT/$name"; return 0
         fi
-        say "Fetching a root-trusted copy of the project's scripts from $REPO_URL${ref:+ at ${ref:0:12}}"
-        export GIT_TERMINAL_PROMPT=0
-        if [ -n "$ref" ] && [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-            git init -q --bare "$TP_ROOT/repo" || die "could not create a trusted copy folder"
-            git -C "$TP_ROOT/repo" fetch -q --depth 1 "$REPO_URL" "$ref" || die "could not fetch $REPO_URL at $ref for a root-trusted copy"
-            git -C "$TP_ROOT/repo" archive --format=tar "$FETCH_HEAD" scripts | tar -x -C "$TP_ROOT" || die "could not unpack the trusted copy"
-        else
-            git clone -q --depth 1 --no-tags "$REPO_URL" "$TP_ROOT/repo" || die "could not fetch $REPO_URL for a root-trusted copy"
-            tar -C "$TP_ROOT/repo" -cf - scripts | tar -x -C "$TP_ROOT" || die "could not unpack the trusted copy"
-        fi
+    done
+    export GIT_TERMINAL_PROMPT=0
+    if [ ! -d "$TP_ROOT/repo" ]; then
+        say "Fetching a root-trusted copy of the project's scripts from $REPO_URL"
+        git init -q --bare "$TP_ROOT/repo" || die "could not create a trusted copy folder"
+        git -C "$TP_ROOT/repo" fetch -q "$REPO_URL" HEAD || die "could not fetch $REPO_URL for a root-trusted copy"
     fi
-    f="$TP_ROOT/scripts/$name"
-    [ -f "$f" ] || return 1
-    printf '%s\n' "$f"
+    tip="$(git -C "$TP_ROOT/repo" rev-parse FETCH_HEAD 2>/dev/null || true)"
+    [ -n "$tip" ] || return 1
+    ref=""
+    if [ -d "$DIR/.git" ]; then
+        ref="$(run_as_user git -C "$DIR" rev-parse HEAD 2>/dev/null || true)"
+    fi
+    g="$tip"
+    if [ -n "$ref" ] && [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && \
+            git -C "$TP_ROOT/repo" merge-base --is-ancestor "$ref" "$tip" 2>/dev/null; then
+        g="$ref"
+    fi
+    rm -rf -- "$TP_ROOT/unpack"; mkdir -p -- "$TP_ROOT/unpack/s" || return 1
+    git -C "$TP_ROOT/repo" archive --format=tar "$g" scripts 2>/dev/null | tar -x -C "$TP_ROOT/unpack/s" || return 1
+    f="$TP_ROOT/unpack/s/scripts/$name"
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    cp -f -- "$f" "$TP_ROOT/$name" 2>/dev/null && chmod 0600 -- "$TP_ROOT/$name" 2>/dev/null || return 1
+    TRUSTED_SRC="$TP_ROOT/$name"
+    return 0
 }
 
 # ---------------------------------------------------------------------------------------------------- packages
@@ -351,9 +398,9 @@ fi
 UPGRADE_WORKER=/usr/local/lib/goose-web/upgrade-worker.sh
 say "Upgrade worker: $UPGRADE_WORKER (+ units goose-web-upgrade.service, goose-web-upgrade.path)"
 mkdir -p -- "$(dirname -- "$UPGRADE_WORKER")"
-SRC="$(trusted_copy upgrade-worker.sh || true)"
-if [ -n "$SRC" ]; then
-    install -m 0755 -o root -g root "$SRC" "$UPGRADE_WORKER" || die "could not install $UPGRADE_WORKER"
+TRUSTED_SRC=""
+if trusted_copy upgrade-worker.sh; then
+    install -m 0755 -o root -g root "$TRUSTED_SRC" "$UPGRADE_WORKER" || die "could not install $UPGRADE_WORKER"
 else
     die "upgrade-worker.sh not found in a root-trusted copy of the project (not in $SCRIPT_DIR, not in $REPO_URL)"
 fi
@@ -414,9 +461,9 @@ if [ ! -d "$(dirname -- "$GOOSE_UPDATE_BINARY")" ]; then
     warn "$(dirname -- "$GOOSE_UPDATE_BINARY") does not exist: the Goose update worker is pinned to $GOOSE_UPDATE_BINARY and will only work once that folder exists"
 fi
 say "Goose update worker: $GOOSE_UPDATE_WORKER (+ units goose-web-goose-update.service, goose-web-goose-update.path; binary $GOOSE_UPDATE_BINARY, repo $GOOSE_UPDATE_REPO)"
-SRC="$(trusted_copy goose-update-worker.sh || true)"
-if [ -n "$SRC" ]; then
-    install -m 0755 -o root -g root "$SRC" "$GOOSE_UPDATE_WORKER" || die "could not install $GOOSE_UPDATE_WORKER"
+TRUSTED_SRC=""
+if trusted_copy goose-update-worker.sh; then
+    install -m 0755 -o root -g root "$TRUSTED_SRC" "$GOOSE_UPDATE_WORKER" || die "could not install $GOOSE_UPDATE_WORKER"
 else
     warn "goose-update-worker.sh not found in a root-trusted copy of the project (not in $SCRIPT_DIR, not in $REPO_URL); the Goose update button will stay unavailable on this host"
 fi
@@ -489,10 +536,10 @@ UNIT_DST=/etc/systemd/system/goose-web.service
 if [ "$NO_SERVICE" = 1 ]; then
     say "Skipping the systemd unit and the service (--no-service)"
 else
-    UNIT_SRC="$(trusted_copy goose-web.service || true)"
-    if [ -z "$UNIT_SRC" ]; then die "goose-web.service template not found in a root-trusted copy of the project (not in $SCRIPT_DIR, not in $REPO_URL)"; fi
+    TRUSTED_SRC=""
+    if ! trusted_copy goose-web.service; then die "goose-web.service template not found in a root-trusted copy of the project (not in $SCRIPT_DIR, not in $REPO_URL)"; fi
     TMP_UNIT="$(mktemp)" || die "mktemp failed"
-    sed -e "s|@DIR@|$DIR|g" -e "s|@DATA@|$DATA|g" -e "s|@USER@|$USER_NAME|g" "$UNIT_SRC" > "$TMP_UNIT" || die "could not render the unit from $UNIT_SRC"
+    sed -e "s|@DIR@|$DIR|g" -e "s|@DATA@|$DATA|g" -e "s|@USER@|$USER_NAME|g" "$TRUSTED_SRC" > "$TMP_UNIT" || die "could not render the unit from $TRUSTED_SRC"
     install -m 0644 "$TMP_UNIT" "$UNIT_DST" || die "could not install $UNIT_DST"
     rm -f -- "$TMP_UNIT"; TMP_UNIT=""
     say "Installed $UNIT_DST"
