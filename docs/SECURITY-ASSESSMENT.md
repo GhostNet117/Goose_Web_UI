@@ -3018,8 +3018,8 @@ proxy wrapper, deny helpers), `goose_web/policy.py` (`deny_roots`, `Roots`, `hol
   Goose Web) through `audit_agent`, not the gateway's service account, so actions inside an MXC container are tied
   to the member. `workers._sandbox_started` writes `sandbox.start` (backend, container, pid, network, proxyPort,
   policy path lists, log) for both backends. The proxy credential never appears in the audit detail.
-- **Update button on Linux.** `selfupdate` dispatches to `scripts/upgrade.sh` under bash; refuses root; the Goose
-  binary half is Windows-only and says so. `upgrade.sh` -Detached writes an atomically-renamed request file
+- **Update button on Linux.** `selfupdate` dispatches to `scripts/upgrade.sh` under bash; refuses root. (The
+  Goose binary half works on Linux since spec 049 - see 29.4.) `upgrade.sh` -Detached writes an atomically-renamed request file
   (`<system_dir>/update/request.json`: 40-hex commit, numeric wait, force 0/1, log path under `<system_dir>/logs` -
   never a command); the fixed root-owned `.path` unit `goose-web-upgrade.path` starts the oneshot
   `goose-web-upgrade.service`, which runs `/usr/local/lib/goose-web/upgrade-worker.sh` as the `goose` user in its own
@@ -3053,3 +3053,57 @@ narrowed anyway. Records: `specs/048-linux-mxc-controls/security-review.md`, `se
   are refused.
 - Not verified here: the full live Linux bring-up (service start, a real member chat in the bubblewrap sandbox
   against a model, the Update button from the browser against a published GitHub release) - see `converge.md`.
+
+
+### 29.4 Addendum: spec 049 - Goose binary update on Linux (2026-12-18)
+
+**Scope:** the Goose half of Admin > Settings > Updates on Linux: `goose_web/gooseupdate.py` (Linux branch), new
+`scripts/goose-update-worker.sh`, `scripts/install.sh` (`--goose-binary`, `--goose-update-repo`, worker install,
+re-run hardening), `goose_web/updates.py`, `goose_web/api.py`, `goose_web/app.py`,
+`goose_web/static/js/views/updates.js`, `tests/test_goose_update_linux.py`, docs.
+
+**Design boundary.** The gateway (service account `goose`) never writes the root-owned binary. It writes an atomic
+request file `<system_dir>/update/goose-request.json` holding only `VERSION=` and `LOG=`; the root-owned oneshot
+`goose-web-goose-update.service` (started by `goose-web-goose-update.path`) runs
+`/usr/local/lib/goose-web/goose-update-worker.sh` as root. The binary path and repository are pinned in the
+root-owned unit (`Environment=GOOSE_UPDATE_BINARY=`, `Environment=GOOSE_UPDATE_REPO=`), set only from the operator's
+`install.sh` flags or defaults, never from `config.yaml`. The worker itself asks GitHub for the newest release of
+the pinned repository over https only (`--proto '=https' --proto-redir '=https'`, following the `block/goose` ->
+`aaif-goose/goose` redirect), requires the tag `v<version>`, the exact asset name for the architecture, its size
+and `digest` (SHA-256), a download URL on `https://github.com/`, an archive whose listing holds only an optional
+`./` directory and exactly one regular `goose` file (no links, no `..`), verifies the SHA-256 and `--version`, and
+replaces the pinned binary atomically (`.goose-new.<pid>` in the same root-owned folder, `install -o root -g root
+-m 0755`). A forged request can only ask root to install the newest official release of the pinned repository at
+the pinned path. The worker publishes its log through a walk from `/` with `O_NOFOLLOW|O_DIRECTORY` and `dir_fd`
+(`O_CREAT|O_EXCL|O_NOFOLLOW` after `unlink`), taking only a log base name from the request. When `goose.binary`
+points into a folder the service account can write, the gateway installs directly (download, SHA-256, extract only
+a regular `goose` member, `--version`, `os.replace`) - within its own privileges. `gooseupdate.poll` (page poll and
+the maintenance loop) finalizes and audits `update.goose.done` / `.failed` once; `on_started` marks every ready
+worker `restart_pending`. `GOOSE_LINUX_REASON` is removed; the Goose block is listed with a reason only when the
+config cannot work (non-absolute `goose.binary`, folder not writable and worker not installed, worker pinned to
+another path, no asset with a digest).
+
+**install.sh re-run hardening (found by the review loop, all fixed).** After the first install the clone is the
+service account's: `install.sh` refuses to run at all from a folder that account can write (operator re-runs from a
+root-owned clone); git, the virtualenv and pip run as the service user; the files root installs
+(`upgrade-worker.sh`, `goose-update-worker.sh`, `goose-web.service`) come from a root-only copy - the folder the
+script was run from (checked, no symlinked component, copied into a 0700 root-only temp folder) or the repository
+fetched by root, always the default-branch tip (no commit id or ancestor taken from the service-account clone).
+
+**Independent reviews (security review loop, spec Assistant 055).**
+
+| loop | rounds | result |
+|---|---|---|
+| 1 (`cf10744..41c4b56`) | 4 | round 1 medium (worker log path from the request -> base name only, `O_EXCL` create), round 2 low (symlinked logs folder -> directory-fd `O_NOFOLLOW` walk), round 3 medium+low (`install.sh` took `GOOSE_UPDATE_BINARY`/`GOOSE_UPDATE_REPO` from the goose-owned config.yaml -> operator flags/defaults only; symlinked ancestor in log publish -> component walk from `/`); round 4 **clean** |
+| 2 (`cf10744..943163d`, after live-host fixes) | 6 | round 1 high (root git `safe.directory` trusted the goose-owned clone -> git runs as the service user), round 2 high (root pip on the goose-owned venv -> chown, venv/pip as the service user), round 3 high (root installed workers from the goose-owned clone -> root-trusted copy), round 4 three high (`trusted_copy` symlink components; commit SHA from the clone; re-run executed the goose-owned install.sh -> refuse untrusted folder, root-only copy, symlink check, root-fetched tip), round 5 high (ancestor shortcut let the service account choose an older worker -> always archive the fetched tip); round 6 **clean** |
+
+Records: `specs/049-goose-update-linux/security-review.md`, `security-loop.json` (status clean),
+`review-1/` (loop 1), `security-round-1..5.findings.json`, `security-round-6.findings.json`.
+
+**Verified.** Whole suite on Windows: 1576 passed, 24 skipped (2026-12-18). On the Linux test host: the
+`.path` -> root worker chain downloaded the official `goose-x86_64-unknown-linux-gnu.tar.gz` (63,649,249 bytes),
+SHA-256 matched the release digest, `goose --version` reported 1.64.0, the binary at `/usr/local/bin/goose` was
+replaced, the log ended `FINISHED 1.64.0`, `poll` reported ok, `update.goose.done` was audited and `on_started`
+marked the workers; a symlinked log name, a `..` log name and a symlinked logs folder were refused or kept inside
+`<system>/logs`; running `install.sh` from the goose-owned clone is refused, from the root-owned clone it succeeds
+and installs workers byte-identical to the commit (compared with `sha256sum` on the host).
