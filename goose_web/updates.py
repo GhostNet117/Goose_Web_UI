@@ -10,22 +10,19 @@ This module is a thin façade over the two updaters, so the page and the API hav
     start(settings, product=..., force=...) -> the product's own start()
 
 Nothing here knows how an update is performed: `selfupdate` runs scripts\\upgrade.ps1 (Windows; scripts/upgrade.sh
-on Linux, spec 048) and `gooseupdate` runs the box's goose installer (Windows only - on Linux the Goose half is
-listed with the reason it cannot update from here). `force` means "do not wait for idle" in both, and both record
-that it was forced.
+on Linux, spec 048) and `gooseupdate` runs the box's goose installer (Windows) or the Linux Goose updater
+(spec 049: the release's linux-gnu tarball, its SHA-256 checked against the release digest, installed by the
+root-owned goose-update worker or directly when the gateway account owns the folder). `force` means "do not wait
+for idle" in both, and both record that it was forced.
 """
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from . import gooseupdate, selfupdate
 
 PRODUCTS = ("web", "goose")
-IS_WINDOWS = os.name == "nt"
-GOOSE_LINUX_REASON = ("Updating the Goose binary from the browser is available on Windows only (spec 046 C runs the "
-                      "box's goose installer script). On Linux, install goose with its own installer and point "
-                      "goose.binary in config.yaml at it.")
+IS_WINDOWS = gooseupdate.IS_WINDOWS
 
 
 class UpdatesError(RuntimeError):
@@ -37,17 +34,32 @@ def describe(settings) -> dict:
     web = selfupdate.describe(settings)
     gcfg = gooseupdate.config(settings)
     cur = gooseupdate._binary_version(str(settings.goose_binary or ""))
-    goose = {"supported": bool(gcfg["exists"] and gcfg["programDirWritable"]),
-             "script": gcfg["script"], "exists": gcfg["exists"], "programDir": gcfg["programDir"],
-             "programDirWritable": gcfg["programDirWritable"],
-             "current": cur, "repository": gcfg["repository"],
-             "reason": "" if (gcfg["exists"] and gcfg["programDirWritable"]) else
-             ((f"The goose installer was not found ({gcfg['script']})." if gcfg["script"] else
-               "No goose installer is configured (goose_update.script).") if not gcfg["exists"] else
-              f"{gcfg['programDir']} is not writable by the gateway's account (precondition P16).")}
-    if not IS_WINDOWS:
-        # spec 048: the Goose half (gooseupdate) is the Windows box installer; on Linux it stays listed with why
-        goose = {**goose, "supported": False, "reason": GOOSE_LINUX_REASON}
+    supported = bool(gcfg["exists"] and gcfg["programDirWritable"])
+    if supported:
+        reason = ""
+    elif IS_WINDOWS:
+        reason = ((f"The goose installer was not found ({gcfg['script']})." if gcfg["script"] else
+                   "No goose installer is configured (goose_update.script).") if not gcfg["exists"] else
+                  f"{gcfg['programDir']} is not writable by the gateway's account (precondition P16).")
+    else:
+        # spec 049: Linux - the binary's own folder is root-owned and the root-owned worker (scripts/install.sh)
+        # is what may replace it
+        if not gcfg["programDir"]:
+            reason = ("goose.binary in config.yaml is not an absolute path, so there is no binary file this page "
+                      "could replace. Set goose.binary to the full path of the goose binary.")
+        elif gcfg.get("worker") and gcfg.get("workerBinary") and gcfg["workerBinary"] != gcfg["target"]:
+            reason = (f"The root-owned goose-update worker is pinned to {gcfg['workerBinary']}, but goose.binary is "
+                      f"{gcfg['target']}. Run scripts/install.sh again on this host (it rewrites the worker's unit "
+                      "for the current goose.binary), or set goose.binary to the pinned path.")
+        else:
+            reason = (f"{gcfg['programDir']} is not writable by the gateway's account and the root-owned "
+                      "goose-update worker is not installed. Run scripts/install.sh on this host (it installs "
+                      "/usr/local/lib/goose-web/goose-update-worker.sh and its units), or put goose.binary in "
+                      "a folder this account owns.")
+    goose = {"supported": supported, "script": gcfg["script"], "exists": gcfg["exists"],
+             "programDir": gcfg["programDir"], "programDirWritable": gcfg["programDirWritable"],
+             "worker": gcfg.get("worker", False), "current": cur, "repository": gcfg["repository"],
+             "reason": reason}
     return {"products": list(PRODUCTS), "web": web, "goose": goose}
 
 
@@ -71,8 +83,6 @@ def start(settings, *, product: str, by: str, launch=None, force: bool = False, 
     if p == "web":
         return selfupdate.start(settings, tag=what.get("tag", ""), commit=what.get("commit", ""), by=by,
                                 launch=launch, force=force)
-    if not IS_WINDOWS:
-        raise UpdatesError(GOOSE_LINUX_REASON)
     return gooseupdate.start(settings, version=what.get("version", ""), by=by, launch=launch, force=force)
 
 

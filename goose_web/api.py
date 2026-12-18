@@ -2185,9 +2185,16 @@ _update_lock: asyncio.Lock | None = None
 
 def _update_view(c: Ctx) -> dict:
     """Spec 046 C1: both halves of the stack in one answer. `describe` and `check` keep the 1.29 shape under `web`
-    for one release (an older page reads it), and `products` says what this build offers."""
+    for one release (an older page reads it), and `products` says what this build offers.
+    Spec 049: on Linux a Goose update is installed by the root-owned worker while the gateway keeps running, so the
+    page's polling finalizes and audits it here the moment its log shows it ended."""
+    from . import gooseupdate as gu
     from . import updates as up
     from . import selfupdate as su
+    try:
+        gu.poll(c.settings, c.db)
+    except Exception:   # the polling must never break the view
+        log.exception("update: checking the Goose update outcome")
     view = up.describe(c.settings)
     view.update({"check": {"web": su.last_check(), "goose": None}, "status": up.status(c.settings)})
     return view
@@ -2219,8 +2226,9 @@ async def admin_update_check(request: Request):
 
 async def admin_update_start(request: Request):
     """Start one product's update: the administrator's password again (or a current authenticator code for an
-    account without a password here), then that product's own path - scripts/upgrade.ps1 detached with the checked
-    commit for Goose Web, the box's goose installer pinned to the checked version for Goose.
+    account without a password here), then that product's own path - scripts/upgrade.ps1 (Windows) or upgrade.sh
+    (Linux) detached with the checked commit for Goose Web, the box's goose installer (Windows) or the root-owned
+    goose-update worker (Linux) pinned to the checked version for Goose.
 
     Spec 046 C2/C3: `product` picks one ("web" when absent, so an older page keeps working) and `force` says the
     administrator chose not to wait for idle. A forced start is audited as such and the confirmation on the page
@@ -2263,6 +2271,19 @@ async def admin_update_start(request: Request):
     c.audit(request, "update.start", admin, target=str(target),
             detail={"product": product, "force": force, "from": st.get("from"), "to": st.get("to"),
                     "commit": st.get("commit", "")})
+    # spec 049: a Linux Goose update that replaced a user-owned binary directly is already finished (the state says
+    # reported) - its outcome is audited here; a worker install is audited by gooseupdate.poll when the page polls.
+    if product == "goose":
+        try:
+            from . import gooseupdate as gu
+            if not gu.IS_WINDOWS and st.get("reported"):
+                c.db.audit("update.goose.done" if st.get("ok") else "update.goose.failed",
+                           target=str(st.get("to") or ""),
+                           detail={"from": st.get("from"), "to": st.get("to"), "by": st.get("by"),
+                                   "force": bool(st.get("force")), "installed": st.get("installed")},
+                           ok=bool(st.get("ok")))
+        except Exception:
+            log.exception("update: auditing a direct Goose update outcome")
     return ok(await asyncio.to_thread(_update_view, c))
 
 

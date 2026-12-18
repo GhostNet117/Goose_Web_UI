@@ -314,6 +314,11 @@ async def _maintenance_loop(c: Ctx) -> None:
             if swept:
                 log.info("chat state: removed %d expired queue/mark row(s)", swept)
             c.hub.expire_queues(QUEUE_MAX_AGE)
+            try:   # spec 049: a Goose update installed by the root-owned worker while the gateway kept running
+                from . import gooseupdate
+                await asyncio.to_thread(gooseupdate.poll, c.settings, c.db)
+            except Exception:
+                log.exception("update: checking the Goose update outcome")
             if tls.is_active() and tls.ACTIVE.get("mode") == "self-signed":
                 st = await asyncio.to_thread(tls.ensure, c.settings)
                 if st.get("renewed"):
@@ -904,6 +909,22 @@ def create_app(settings: Settings) -> Starlette:
             db.audit(action, user=db.user_by_name(w.username), target=w.username, detail=detail,
                      ok=action not in ("sandbox.unavailable", "sandbox.fallback", "sandbox.grant.failed"))
         workers.on_sandbox_event = sandbox_event
+
+        def goose_update_started(force: bool = False, version: str = "") -> int:
+            # spec 049: after a Goose binary update, every live worker is marked for restart so it loads the new
+            # binary when its current run ends (WorkerManager._monitor restarts a restart_pending worker when quiet)
+            from . import gooseupdate
+            n = 0
+            for w in list(workers.workers.values()):
+                if w.state == "ready":
+                    w.restart_pending = True
+                    n += 1
+            if n:
+                log.info("goose update to %s: %d worker(s) marked for restart at the end of their run",
+                         version or "?", n)
+            return n
+        from . import gooseupdate as _gu
+        _gu.on_started = goose_update_started
         app.state.ctx = c
         hub.start()
         workers.start_monitor()

@@ -30,8 +30,27 @@ sub-folders, per-team network - plus an audit record for every agent tool call.*
   per-start wrapper in `<profile>/.goose-web/proxy/exec.sh` that adds the rotated credential to the proxy
   variables MXC sets; `shlex`-quoted command line; a Linux allow-list for the sandboxed environment (HOME, XDG
   dirs, TMPDIR inside the profile; no Windows names); the egress proxy gains `url_plain()` / `credential()`.
-- On Linux the Goose half of the Updates page (the Windows box installer) is listed with the reason it cannot
-  run there.
+- **The Goose half of the Updates page works on Linux too (spec 049).** **Check for updates** reads the newest
+  `goose` release and picks this host's asset (`goose-x86_64-unknown-linux-gnu.tar.gz`, or `aarch64`); **Update to
+  <version>** checks it against the release asset's own `digest` (SHA-256) and confirms the extracted `goose`
+  reports the requested version. A `goose.binary` folder the gateway account can write (for example
+  `~/.local/bin/goose`) is replaced by the gateway itself (download into `<system_dir>/goose_update/stage-<ts>/`,
+  verify, atomic rename). A root-owned one (the usual `/usr/local/bin/goose`) goes through the fixed, root-owned
+  oneshot `goose-web-goose-update.service` (`scripts/goose-update-worker.sh`, units `goose-web-goose-update.service`
+  / `.path`, installed by `scripts/install.sh`) started by the request file
+  `<system_dir>/update/goose-request.json`, which names only `VERSION` and `LOG`. The unit pins the only binary path
+  (`GOOSE_UPDATE_BINARY`, from `goose.binary` at install time or `install.sh --goose-binary`) and repository
+  (`GOOSE_UPDATE_REPO`, `goose_update.repository` or `--goose-update-repo`) the worker ever uses: the worker itself
+  asks GitHub for the newest release of that repository, requires the tag `v<version>`, the asset's size and
+  `digest`, a download URL on `https://github.com/`, and an archive holding exactly one plain `goose` file; it
+  installs it root:root 0755, confirms `--version`, renames it over the pinned binary atomically and writes
+  `[HH:MM:SS] ... FINISHED <version>` (or `FAILED: <reason>`) to the log. A forged request can only ask root to
+  install the newest official release of the pinned repository at the pinned path. The gateway keeps serving: the
+  page polls and `gooseupdate.poll` (also the maintenance loop) finalizes and audits `update.goose.done` /
+  `update.goose.failed` once; every live worker is then marked for restart (`restart_pending`) and loads the new
+  binary when its run ends. `GOOSE_LINUX_REASON` is gone; the Goose block stays listed with a reason only when
+  `goose.binary` is not an absolute path, the folder is not writable and the worker is not installed (or pinned to
+  another path), or the release has no asset with a digest for this machine. Windows is unchanged.
 
 ### Denied folders (`deny_roots`) - new policy key
 

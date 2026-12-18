@@ -72,7 +72,7 @@ async function forceChoice(kind) {
   const box = h('div', { class: 'stack-sm' },
     h('div', null, kind === 'web'
       ? 'A forced Goose Web update restarts the gateway as soon as it has the new code: every chat that is running is interrupted.'
-      : 'A forced Goose update replaces goose.exe while chats may be running: their turns fail and the workers are restarted.'),
+      : 'A forced Goose update replaces the goose binary while chats may be running: the workers are restarted as soon as it is installed, and their running turns are interrupted.'),
     running.length
       ? h('div', null, h('strong', null, running.length + ' running now: '), document.createTextNode(running.slice(0, 8).join(', ') + (running.length > 8 ? ' and ' + (running.length - 8) + ' more' : '')))
       : h('div', { class: 'muted small' }, 'Nothing is running right now.'));
@@ -116,8 +116,10 @@ function updatesSection() {
           + latest.tag + ' (commit ' + String(latest.commit).slice(0, 12) + '), runs its checks and '
           + 'restarts the gateway. Without "force" it waits up to ' + ((d.web && d.web.waitHours) || 12)
           + ' h until nothing runs; with it, running chats are interrupted.'
-        : 'Runs this box\'s goose installer for ' + version + '. The gateway keeps serving; the workers pick up the '
-          + 'new goose.exe when they restart.',
+        : 'Runs this box\'s Goose updater for ' + version + ' (the configured installer on Windows, the root-owned '
+          + 'goose-update worker on Linux): it downloads the release, checks its SHA-256 against the release, and '
+          + 'replaces the goose binary. The gateway keeps serving; the workers pick up the new binary when they '
+          + 'restart.',
       extra: forceBox,
       validate: (v) => v ? '' : 'Required',
     });
@@ -164,7 +166,7 @@ function updatesSection() {
     out.push(product({
       title: 'Goose', current: goose.current, check: cg, status: sg, supported: !!goose.supported, reason: goose.reason,
       subtitle: 'The goose binary Goose Web runs on (' + (goose.repository || '?') + '). Updated through this box\'s '
-        + 'own installer, the same path its monthly run uses.',
+        + (goose.worker ? 'root-owned goose-update worker (scripts/install.sh).' : 'own Goose updater.'),
       onCheck: check,
       onStart: () => start('goose', cg),
     }));

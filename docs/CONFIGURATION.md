@@ -263,6 +263,16 @@ Classification endpoint (since 1.20.0, ADMINISTRATION 9.11). Goose's own prompt 
 | `update.wait_hours` | `12` | `upgrade.ps1 -WaitHours`: how long the update waits for nothing to run in Goose Web before it gives up (0 to 72). It never interrupts running chats. |
 | `update.require_signed_tags` | `false` | `true` = a release tag must pass `git verify-tag` (signed tags, with the signer's key known to git) before the update starts, and the signed tag must name exactly that release and commit. Any key in the gateway account's GnuPG keyring counts as a signer: keep only the release signer's key there. |
 
+### `goose_update` keys (the Goose binary half of Updates, since 1.30.0; on Linux since 1.31.0)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `goose_update.script` | `""` | Windows: the box's own Goose installer script (PowerShell, `-Version X.Y.Z [-Force] -Log PATH`). Empty = not configured (the page says so). Linux ignores it: the root-owned worker `/usr/local/lib/goose-web/goose-update-worker.sh` (installed by `scripts/install.sh`) replaces `goose.binary`, or the gateway does when the binary's folder is writable by its account. |
+| `goose_update.repository` | `block/goose` | `owner/name` the newest Goose release is read from (`api.github.com/repos/<repo>/releases/latest`). On Linux the release's `goose-<arch>-unknown-linux-gnu.tar.gz` asset is downloaded and its `digest` (SHA-256) must match. |
+
+`goose.binary` (section `goose`): the goose CLI the gateway runs. On Linux the Goose half of Updates needs an
+absolute path here (the binary's folder is where the replacement goes).
+
 ### `host_tools` keys (host tools, since 1.26.0)
 
 Servers the gateway runs for sandboxed members, outside their sandbox, lent to the teams that have them, tool by tool

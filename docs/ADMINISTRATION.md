@@ -228,6 +228,7 @@ sudo bash /opt/goose-web/scripts/install.sh --admin alice
 | Unit | `/etc/systemd/system/goose-web.service` from `scripts/goose-web.service` (`User=goose`, `Restart=on-failure`, `KillMode=control-group`; deliberately no `NoNewPrivileges`/`PrivateUsers`/`PrivateTmp` - the bubblewrap sandbox needs user namespaces), `daemon-reload`, `enable --now` |
 | AppArmor | `/etc/apparmor.d/goose-web-lxc-exec`, loaded with `apparmor_parser -r`: needed when `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 24.04+), where an unconfined process may not create the user namespace the bubblewrap backend needs for its proxy mode |
 | Update worker | `scripts/upgrade-worker.sh` -> `/usr/local/lib/goose-web/upgrade-worker.sh` (root-owned, 0755), unit `goose-web-upgrade.service` (oneshot, `User=goose`) and `.path` unit `goose-web-upgrade.path` (`PathExists=<system_dir>/update/request.json`), enabled |
+| Goose update worker | (spec 049) `scripts/goose-update-worker.sh` -> `/usr/local/lib/goose-web/goose-update-worker.sh` (root-owned, 0755), unit `goose-web-goose-update.service` (oneshot, **root**, pins `GOOSE_UPDATE_BINARY` = `goose.binary` from config.yaml or `--goose-binary` and `GOOSE_UPDATE_REPO` = `goose_update.repository` or `--goose-update-repo`) and `.path` unit `goose-web-goose-update.path` (`PathExists=<system_dir>/update/goose-request.json`), enabled: the Goose half of Updates (20.2) |
 | polkit | `/etc/polkit-1/rules.d/50-goose-web.rules`: the `goose` user may restart, start or stop **`goose-web.service` only** (the update worker restarts the gateway); no other unit, no transient units |
 
 Programs the sandboxed agents run (`goose`, `uv`, `npx`, Python) are found on PATH or in `sandbox.read_dirs`; the
@@ -2990,18 +2991,76 @@ in its own cgroup (so the gateway's restart cannot kill it). The worker validate
 wait, 0/1 force, log file inside `<system_dir>/logs`) and runs `scripts/upgrade.sh` without `-Detached`. The polkit
 rule `50-goose-web.rules` lets the `goose` user restart, start or stop `goose-web.service` only - the worker runs
 `systemctl restart goose-web`. Without the installed worker unit (a host without systemd), `-Detached` falls back to
-a `setsid` session that the restart may kill; run `upgrade.sh` by hand there. The **Goose** half of the page is
-Windows-only and says so on Linux (`GOOSE_LINUX_REASON`). `bash` and `git` on `PATH` are required; the clone's
-`origin` must be `update.repository` on `update.host` as on Windows. `goose-web update check|status` works the same.
+a `setsid` session that the restart may kill; run `upgrade.sh` by hand there. `bash` and `git` on `PATH` are
+required; the clone's `origin` must be `update.repository` on `update.host` as on Windows. `goose-web update
+check|status` works the same.
+
+**Linux: the Goose half (since 1.31.0, spec 049).** The **Goose** block works on Linux too: **Check for updates**
+reads the newest `goose` release and picks this host's asset (`goose-x86_64-unknown-linux-gnu.tar.gz` or
+`goose-aarch64-unknown-linux-gnu.tar.gz`). **Update to <version>** behaves according to where `goose.binary` is
+(an absolute path is required):
+
+- **Folder writable by the gateway account** (for example `~/.local/bin/goose`): the gateway downloads the asset
+  into `<system_dir>/goose_update/stage-<ts>/` (0700), checks its SHA-256 against the release asset's own `digest`,
+  extracts its one `goose` file, runs it once to confirm it reports the requested version (a mismatch, a missing
+  digest, an archive with links or `..` entries, or another version: refused, nothing is installed), copies it to a
+  temporary file in the binary's folder (chmod 0755) and renames it over the binary atomically. Log
+  `[HH:MM:SS] ... FINISHED <version>`, state written, `update.goose.done` audited at once, workers marked for restart.
+- **Root-owned folder** (the usual `/usr/local/bin/goose`): the gateway writes the request file
+  `<system_dir>/update/goose-request.json` (`VERSION=` and `LOG=` only - never a command, a path, a URL or a hash;
+  written atomically 0600). The fixed, root-owned `.path` unit `goose-web-goose-update.path` starts the oneshot
+  `goose-web-goose-update.service` (root; `scripts/install.sh` installs both and
+  `/usr/local/lib/goose-web/goose-update-worker.sh` from `scripts/goose-update-worker.sh`). **The unit pins the
+  only path and repository the worker will ever use**: `Environment=GOOSE_UPDATE_BINARY=` (from `goose.binary` in
+  config.yaml at install time, or `install.sh --goose-binary PATH`; default `/usr/local/bin/goose`) and
+  `Environment=GOOSE_UPDATE_REPO=` (`goose_update.repository` or `--goose-update-repo OWNER/NAME`, default
+  `block/goose`). The worker removes the request first, validates `VERSION` (shape) and `LOG`
+  (`<system_dir>/logs/goose-update-*.log`), then **itself** asks GitHub for the newest release of the pinned
+  repository, requires the tag to be `v<version>`, finds the asset by exact name for `uname -m`, requires the
+  release's `digest` (`sha256:<hex>`) and a plausible size, downloads it with `curl --proto '=https'` (URL must be
+  on `https://github.com/`), checks the downloaded size and SHA-256, requires the archive to hold exactly one plain
+  `goose` file (nothing else), installs it root:root 0755 in a temporary name beside the binary, confirms
+  `--version` reports the requested version, renames it over the pinned binary atomically, and writes
+  `[HH:MM:SS] ... FINISHED <version>` (or `FAILED: <reason>`) to the log. A request the gateway's account could
+  forge can therefore only ask root to install the newest official release of the pinned repository at the pinned
+  path. The gateway keeps serving: the page polls, and `gooseupdate.poll` (also the maintenance loop every 30 min)
+  finalizes and audits `update.goose.done` / `update.goose.failed` once the log shows the end; the live workers are
+  then marked for restart.
+- **Listed with a reason** (nothing offered): `goose.binary` is not an absolute path; the folder is root-owned and
+  the worker is not installed, or the worker is pinned to a different path (run `scripts/install.sh` again - it
+  rewrites the unit for the current `goose.binary`); or the release has no asset with a digest for this machine.
+
+After a successful start every live worker is marked for restart (`restart_pending`): the worker monitor restarts
+it when its current run ends, so it loads the new binary. The gateway's own "Goose version" display refreshes at the
+next gateway restart. **Force** is accepted and recorded (on Linux it changes nothing else: the worker replaces the
+binary as soon as it starts). `update.goose.done` / `update.goose.failed` carry `from`, `to`, `by`, `force` and
+`installed` as on Windows.
 
 ### 20.2 Updating Goose
 
-**From the browser (since 1.30.0).** Admin > Settings > Updates, the **Goose** half: **Check for updates**
-asks GitHub for the newest published release, and **Update to <version>** - after you enter your password
-again - runs `goose_update.script` with `-Version <version>` (and `-Force` if you chose it). The three
-refusals are honest and happen before anything runs: no installer configured, `C:\Goose` not writable (the
-ACL precondition), or the newest release is not newer than the installed one. `gooseupdate.finish` marks a run
-done when its log shows `FINISHED` and the binary reports the new version, and the outcome is audited once
+**From the browser (since 1.30.0; on Linux since 1.31.0, spec 049).** Admin > Settings > Updates, the **Goose**
+half: **Check for updates** asks GitHub for the newest published release (`goose_update.repository`), and **Update
+to <version>** - after you enter your password again - runs that box's own Goose updater pinned to the version the
+check found.
+
+- **Windows**: `goose_update.script` with `-Version <version>` (and `-Force` if you chose it). The three refusals
+  are honest and happen before anything runs: no installer configured, `C:\Goose` not writable (the ACL
+  precondition), or the newest release is not newer than the installed one.
+- **Linux**: the release's `goose-x86_64-unknown-linux-gnu.tar.gz` (or `aarch64`) for this host, SHA-256 checked
+  against the release asset's `digest`, its `goose` checked to report the requested version. A `goose.binary`
+  folder the gateway account can write is replaced by the gateway itself; a root-owned folder
+  (`/usr/local/bin/goose`) goes through the fixed root-owned oneshot `goose-web-goose-update.service`
+  (`scripts/goose-update-worker.sh`, installed by `scripts/install.sh`), which does the download, checks and
+  install itself from the binary path and repository pinned in its unit, via the request file
+  `<system_dir>/update/goose-request.json` (see 20.1, "Linux: the Goose half"). After a successful start, every
+  live worker is marked for restart and loads the new binary when its run ends. Refusals: the folder is not
+  writable and the worker is not installed (or pinned to another path), `goose.binary` is not an absolute path, no
+  asset with a digest in the release, the release is no longer `v<version>`, a size or digest mismatch, the archive
+  holds anything but one plain `goose`, the new binary reports another version, or the newest release is not newer
+  than the installed one.
+
+`gooseupdate.finish` marks a run done when its log shows `FINISHED` and the binary reports the new version (on
+Linux while the page polls for a worker install, or at the next gateway start), and the outcome is audited once
 (`update.goose.done` / `update.goose.failed`).
 
 Update the goose CLI or Goose Desktop as usual. Workers use the new binary the next time they start: restart them in

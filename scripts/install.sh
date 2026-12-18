@@ -12,8 +12,10 @@
 # /etc/apparmor.d/goose-web-lxc-exec for the MXC sandbox executor (needed when the kernel restricts
 # unprivileged user namespaces: /proc/sys/kernel/apparmor_restrict_unprivileged_userns = 1), the fixed
 # root-owned update worker (scripts/upgrade-worker.sh -> /usr/local/lib/goose-web/upgrade-worker.sh, units
-# goose-web-upgrade.service and goose-web-upgrade.path) and a polkit rule letting the service user restart /
-# start / stop goose-web.service only.
+# goose-web-upgrade.service and goose-web-upgrade.path), the root-owned Goose binary update worker (spec 049:
+# scripts/goose-update-worker.sh -> /usr/local/lib/goose-web/goose-update-worker.sh, units goose-web-goose-update.service
+# and goose-web-goose-update.path) and a polkit rule letting the service user restart / start / stop goose-web.service
+# only.
 #
 # Safe to run again: an existing clone is fetched, an existing virtualenv and config.yaml are kept.
 set -euo pipefail
@@ -30,6 +32,10 @@ Usage: sudo bash scripts/install.sh [options]
   --user NAME      unprivileged system user that runs the gateway (default goose)
   --data PATH      data folder: profiles, database, logs (default /var/lib/goose-web)
   --admin NAME     also run "init --admin NAME" (prints the initial password once)
+  --goose-binary PATH   the goose binary the root-owned Goose update worker may replace (default: goose.binary
+                        from config.yaml, else /usr/local/bin/goose)
+  --goose-update-repo OWNER/NAME   the GitHub repository its releases come from (default: goose_update.repository,
+                        else block/goose)
   --no-service     do not install or start the systemd unit goose-web.service
   -h, --help       show this help
 EOF
@@ -65,6 +71,8 @@ USER_NAME="goose"
 DATA="/var/lib/goose-web"
 ADMIN=""
 NO_SERVICE=0
+GOOSE_UPDATE_BINARY_FLAG=""
+GOOSE_UPDATE_REPO_FLAG=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --repo-url)   [ $# -ge 2 ] || die_usage "--repo-url needs a value"; REPO_URL="$2"; shift 2 ;;
@@ -77,6 +85,10 @@ while [ $# -gt 0 ]; do
         --data=*)     DATA="${1#*=}"; shift ;;
         --admin)      [ $# -ge 2 ] || die_usage "--admin needs a value"; ADMIN="$2"; shift 2 ;;
         --admin=*)    ADMIN="${1#*=}"; shift ;;
+        --goose-binary)      [ $# -ge 2 ] || die_usage "--goose-binary needs a value"; GOOSE_UPDATE_BINARY_FLAG="$2"; shift 2 ;;
+        --goose-binary=*)    GOOSE_UPDATE_BINARY_FLAG="${1#*=}"; shift ;;
+        --goose-update-repo) [ $# -ge 2 ] || die_usage "--goose-update-repo needs a value"; GOOSE_UPDATE_REPO_FLAG="$2"; shift 2 ;;
+        --goose-update-repo=*) GOOSE_UPDATE_REPO_FLAG="${1#*=}"; shift ;;
         --no-service) NO_SERVICE=1; shift ;;
         -h|--help)    usage_text; exit 0 ;;
         *)            die_usage "unknown option: $1" ;;
@@ -323,6 +335,81 @@ chmod 0644 /etc/systemd/system/goose-web-upgrade.service /etc/systemd/system/goo
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || warn "systemctl daemon-reload failed"
     systemctl enable --now goose-web-upgrade.path || warn "could not enable goose-web-upgrade.path; the Update button's detached upgrade will fall back to a session that the restart may kill"
+fi
+
+# ---------------------------------------------------------------------------------------------------- goose-update worker
+# Spec 049: the Goose half of Admin > Settings > Updates on Linux. The gateway writes the request file
+# <system>/update/goose-request.json (VERSION and LOG only - never a command, a path, a URL or a hash);
+# goose-web-goose-update.path sees the file and starts the root-owned oneshot goose-web-goose-update.service, which
+# runs goose-update-worker.sh as root. The worker's target binary and release repository are PINNED in this unit
+# (GOOSE_UPDATE_BINARY, GOOSE_UPDATE_REPO, from config.yaml goose.binary / goose_update.repository, or the
+# --goose-binary / --goose-update-repo flags): the worker asks GitHub for the newest release of that repository,
+# checks the asset's SHA-256 against the release's own digest, checks the binary's --version and renames it over the
+# pinned path as root:root 0755. A forged request can only ask root to install the newest official release there.
+GOOSE_UPDATE_WORKER=/usr/local/lib/goose-web/goose-update-worker.sh
+GOOSE_UPDATE_BINARY="${GOOSE_UPDATE_BINARY_FLAG:-}"
+GOOSE_UPDATE_REPO="${GOOSE_UPDATE_REPO_FLAG:-}"
+if [ -z "$GOOSE_UPDATE_BINARY" ] || [ -z "$GOOSE_UPDATE_REPO" ]; then
+    # what the gateway's own config says (read through the venv's goose_web; anything unreadable: the defaults)
+    cap="$( trap - ERR; GOOSE_WEB_CONFIG="$CFG" "$PY" - <<'PY' 2>/dev/null
+from goose_web.config import load_settings
+s = load_settings()
+b = str(s.get("goose", "binary", "") or "")
+print(b if b.startswith("/") else "")
+print(str(s.get("goose_update", "repository", "block/goose") or "block/goose"))
+PY
+)" || cap=""
+    [ -n "$GOOSE_UPDATE_BINARY" ] || GOOSE_UPDATE_BINARY="$(printf '%s\n' "$cap" | sed -n 1p)"
+    [ -n "$GOOSE_UPDATE_REPO" ] || GOOSE_UPDATE_REPO="$(printf '%s\n' "$cap" | sed -n 2p)"
+fi
+[ -n "$GOOSE_UPDATE_BINARY" ] || GOOSE_UPDATE_BINARY="/usr/local/bin/goose"
+[ -n "$GOOSE_UPDATE_REPO" ] || GOOSE_UPDATE_REPO="block/goose"
+if ! [[ "$GOOSE_UPDATE_BINARY" =~ ^/[A-Za-z0-9._/@+-]+$ ]] || [ "$(basename -- "$GOOSE_UPDATE_BINARY")" != "goose" ]; then
+    warn "goose.binary ($GOOSE_UPDATE_BINARY) is not an absolute path ending in /goose: the Goose update worker is pinned to /usr/local/bin/goose instead"
+    GOOSE_UPDATE_BINARY="/usr/local/bin/goose"
+fi
+if ! [[ "$GOOSE_UPDATE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    warn "goose_update.repository ($GOOSE_UPDATE_REPO) is not owner/name: the Goose update worker is pinned to block/goose instead"
+    GOOSE_UPDATE_REPO="block/goose"
+fi
+say "Goose update worker: $GOOSE_UPDATE_WORKER (+ units goose-web-goose-update.service, goose-web-goose-update.path; binary $GOOSE_UPDATE_BINARY, repo $GOOSE_UPDATE_REPO)"
+if [ -f "$DIR/scripts/goose-update-worker.sh" ]; then
+    install -m 0755 -o root -g root "$DIR/scripts/goose-update-worker.sh" "$GOOSE_UPDATE_WORKER" || die "could not install $GOOSE_UPDATE_WORKER"
+elif [ -f "$SCRIPT_DIR/goose-update-worker.sh" ]; then
+    install -m 0755 -o root -g root "$SCRIPT_DIR/goose-update-worker.sh" "$GOOSE_UPDATE_WORKER" || die "could not install $GOOSE_UPDATE_WORKER"
+else
+    warn "scripts/goose-update-worker.sh not found (looked in $DIR/scripts and $SCRIPT_DIR); the Goose update button will stay unavailable on this host"
+fi
+cat > /etc/systemd/system/goose-web-goose-update.service <<EOF
+# Goose binary update worker (spec 049): fixed, root-owned oneshot. Triggered by goose-web-goose-update.path when
+# the gateway writes $SYS_DIR_FOR_UNITS/update/goose-request.json. GOOSE_UPDATE_BINARY and GOOSE_UPDATE_REPO are the
+# only path and repository this worker will ever use (a request can never change them).
+[Unit]
+Description=Goose binary update worker
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+Environment=GOOSE_WEB_CONFIG=$SYS_DIR_FOR_UNITS/config.yaml
+Environment=GOOSE_UPDATE_BINARY=$GOOSE_UPDATE_BINARY
+Environment=GOOSE_UPDATE_REPO=$GOOSE_UPDATE_REPO
+ExecStart=$GOOSE_UPDATE_WORKER
+TimeoutStartSec=0
+EOF
+cat > /etc/systemd/system/goose-web-goose-update.path <<EOF
+# Goose binary update trigger (spec 049): starts goose-web-goose-update.service when the request file appears.
+[Unit]
+Description=Goose binary update trigger
+[Path]
+PathExists=$SYS_DIR_FOR_UNITS/update/goose-request.json
+Unit=goose-web-goose-update.service
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 /etc/systemd/system/goose-web-goose-update.service /etc/systemd/system/goose-web-goose-update.path
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || warn "systemctl daemon-reload failed"
+    systemctl enable --now goose-web-goose-update.path || warn "could not enable goose-web-goose-update.path; the Goose update button cannot install a root-owned goose binary"
 fi
 
 # ---------------------------------------------------------------------------------------------------- polkit
