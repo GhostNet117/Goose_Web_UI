@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -616,8 +617,8 @@ class Availability:
             return
         self._logged = key
         if st["available"]:
-            log.info("sandbox mxc: available (wxc-exec %s, %s, tier %s, Windows %s)", st["version"], st["exe"],
-                     (st.get("probe") or {}).get("tier"), st.get("build"))
+            log.info("sandbox mxc: available (%s %s, %s, tier %s, %s %s)", MXC_PIN["exe"], st["version"], st["exe"],
+                     (st.get("probe") or {}).get("tier"), "Linux kernel" if not IS_WINDOWS else "Windows", st.get("build"))
         else:
             log.error("sandbox mxc: UNAVAILABLE: %s", st["reason"])
 
@@ -666,6 +667,10 @@ class Availability:
         st["probe"] = {"tier": data.get("tier"), "warnings": data.get("warnings") or [],
                        "probes": data.get("probes") or {}} if data else {}
         if not IS_WINDOWS and data:
+            # Linux: keep the bubblewrap answer for `sandbox status` / `check` (backend, capabilities)
+            st["probe"].update({"bubblewrap": bool(data.get("bubblewrap")),
+                                "capabilities": list(data.get("capabilities") or []),
+                                "backends": list(data.get("backends") or [])})
             if data.get("warnings") and st["probe"]["tier"] is None:
                 st["probe"]["warnings"] = data.get("warnings") or []
         problems = [pp] if pp else probe_problems(data)
@@ -673,7 +678,7 @@ class Availability:
             st["reason"] = "; ".join(problems)
             return st
         if IS_LINUX:
-            apparmor = apparmor_problem()
+            apparmor = apparmor_problem(exe)
             if apparmor:
                 st["reason"] = apparmor
                 return st
@@ -1593,29 +1598,98 @@ def apparmor_profile_path() -> str:
     return f"/etc/apparmor.d/{apparmor_profile_name()}"
 
 
-def apparmor_problem() -> str:
-    """'' when MXC's bubblewrap backend can create user and network namespaces here, else the reason (for availability
-    and `sandbox status`). Checks the sysctl and, when the restriction is on, that the lxc-exec AppArmor profile is
-    loaded. Also checks bwrap itself exists."""
+def _userns_restricted() -> bool:
+    """True when this kernel restricts unprivileged user namespaces to confined profiles
+    (kernel.apparmor_restrict_unprivileged_userns = 1, Ubuntu 24.04+)."""
+    try:
+        with open("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "r", encoding="ascii") as fh:
+            return fh.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def _profile_listed() -> bool | None:
+    """True/False when the kernel's loaded-profile list can be read (root, or an unconfined reader);
+    None when it cannot (the unprivileged gateway user on Ubuntu 24.04+: Permission denied)."""
+    try:
+        with open("/sys/kernel/security/apparmor/profiles", "r", encoding="utf-8", errors="replace") as fh:
+            return any(apparmor_profile_name() in line for line in fh)
+    except OSError:
+        return None
+
+
+def namespaces_problem(exe: Path | str, timeout: float = 20.0) -> str:
+    """'' when `lxc-exec` here can create the user and network namespaces the bubblewrap backend needs WITH a
+    runtime proxy (its proxy mode runs through slirp4netns and unshare --user --net), else why not.
+
+    The test is functional (spec 048 bring-up, 2026-12-18): `lxc-exec --dry-run` with a minimal proxy policy, in a
+    throwaway folder. A check of the loaded AppArmor profile by name cannot be used here: the gateway runs as its
+    unprivileged account and /sys/kernel/security/apparmor/profiles is root-only (Permission denied) - the first
+    Linux bring-up therefore reported the profile 'not loaded' while it was loaded and enforcing. The dry-run does
+    not start the workload; it only validates the policy and the namespace set-up (about 0.1 s)."""
+    if not IS_LINUX:
+        return ""
+    from .activity import clean_text
+    exe = Path(exe)
+    if not exe.is_file():
+        return f"the MXC executor {exe} is not installed"
+    tmp = ""
+    try:
+        tmp = tempfile.mkdtemp(prefix="gw-mxc-ns-")
+        work = Path(tmp) / "work"
+        work.mkdir()
+        pol = {"version": CONTRACT, "containment": "bubblewrap",
+               "process": {"commandLine": "/bin/true", "cwd": str(work),
+                           "env": ["PATH=/usr/bin:/bin", f"HOME={work}"], "timeout": 5000},
+               "filesystem": {"readwritePaths": [str(work)]},
+               "network": {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}},
+               "runtimeConfig": {"networkProxy": "http://127.0.0.1:9"}}
+        policy = Path(tmp) / "policy.json"
+        policy.write_text(json.dumps(pol), encoding="utf-8")
+        try:
+            r = subprocess.run([str(exe), "--dry-run", str(policy)], capture_output=True, text=True,
+                               timeout=timeout, stdin=subprocess.DEVNULL, cwd=tmp, env=host_env())
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"lxc-exec --dry-run could not run ({e.__class__.__name__})"
+        out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        if r.returncode == 0 and "validation passed" in out:
+            return ""
+        if "unshare --user --net" in out or _userns_restricted():
+            return (f"this host refuses unprivileged user namespaces for the MXC executor (unshare --user --net "
+                    f"failed; kernel.apparmor_restrict_unprivileged_userns is "
+                    f"{'1' if _userns_restricted() else '0'}): load the AppArmor profile {apparmor_profile_path()} "
+                    f"with `scripts/install.sh` (it runs apparmor_parser -r) or, on a test host only, "
+                    f"sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; lxc-exec --dry-run said: "
+                    + clean_text(" ".join(out.split())[-300:], 300))
+        return "lxc-exec --dry-run failed: " + clean_text(" ".join(out.split())[-300:], 300)
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def apparmor_problem(exe: Path | str | None = None) -> str:
+    """'' when the bubblewrap backend can create user and network namespaces here, else the reason (for availability,
+    `sandbox status` and `goose-web check`). Also checks that bwrap itself is installed.
+
+    On a host with kernel.apparmor_restrict_unprivileged_userns = 0 nothing more is needed. With the restriction on
+    (Ubuntu 24.04+) the executor needs the AppArmor profile goose-web-lxc-exec; when the loaded-profile list is
+    readable (root) it is checked by name, otherwise (the unprivileged gateway account) the check is functional:
+    `lxc-exec --dry-run` with a minimal proxy policy (`namespaces_problem`)."""
     if not IS_LINUX:
         return ""
     if not shutil.which("bwrap"):
         return "bubblewrap is not installed (apt-get install bubblewrap slirp4netns util-linux iptables iproute2)"
-    try:
-        with open("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "r", encoding="ascii") as fh:
-            restrict = fh.read().strip() == "1"
-    except OSError:
-        restrict = False
-    if restrict:
-        # the profile must be loaded (apparmor_parser -r /etc/apparmor.d/goose-web-lxc-exec, done by install.sh)
-        loaded = False
-        try:
-            with open("/sys/kernel/security/apparmor/profiles", "r", encoding="utf-8", errors="replace") as fh:
-                loaded = any(apparmor_profile_name() in line for line in fh)
-        except OSError:
-            loaded = False
-        if not loaded:
-            return (f"kernel.apparmor_restrict_unprivileged_userns is 1 and the AppArmor profile "
-                    f"{apparmor_profile_name()} is not loaded: run scripts/install.sh (writes "
-                    f"{apparmor_profile_path()} and runs apparmor_parser -r on it)")
-    return ""
+    if not _userns_restricted():
+        return ""
+    listed = _profile_listed()
+    if listed is False:
+        return (f"kernel.apparmor_restrict_unprivileged_userns is 1 and the AppArmor profile "
+                f"{apparmor_profile_name()} is not loaded: run scripts/install.sh (writes "
+                f"{apparmor_profile_path()} and runs apparmor_parser -r on it)")
+    if listed is True:
+        return ""
+    # the profile list cannot be read (unprivileged gateway user): ask the executor itself
+    if exe is None or not Path(exe).is_file():
+        return "the unprivileged gateway account cannot read the loaded AppArmor profiles, and no executor path was " \
+               "given for a functional check: run goose-web sandbox status (it passes the executor)"
+    return namespaces_problem(exe)

@@ -440,7 +440,7 @@ def _print_sandbox_summary(settings, refresh: bool = True) -> bool:
             caps = ", ".join(str(c) for c in (probe.get("capabilities") or [])) or "-"
             print(f"     Linux kernel: {m['build']}; bubblewrap backend: "
                   + ("yes" if probe.get("bubblewrap") else "NO") + f"; capabilities: {caps}")
-            ap = mxc.apparmor_problem()
+            ap = mxc.apparmor_problem(m.get("exe") or None)
             print("     AppArmor (apparmor_restrict_unprivileged_userns): " + ("ok" if not ap else f"PROBLEM: {ap}"))
     print(f"Egress proxy (MXC): one per member on 127.0.0.1 (OS-assigned port, per-member credential); at most "
           f"{settings.get('sandbox', 'proxy_max_connections')} connections per member, idle timeout "

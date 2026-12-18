@@ -74,6 +74,13 @@ sub-folders, per-team network - plus an audit record for every agent tool call.*
 - `sandbox_config_problems` on Linux refuses `backend: appcontainer` / `fallback: appcontainer` with the Linux
   reason; `goose-web sandbox devices` explains it is Windows-only.
 - `sandbox status` / `check` show the Linux MXC state (bubblewrap backend, capabilities, kernel, AppArmor).
+  The AppArmor check is functional when the loaded-profile list is not readable (the gateway runs unprivileged and
+  `/sys/kernel/security/apparmor/profiles` is root-only): `lxc-exec --dry-run` with a minimal proxy policy decides
+  (`mxc.namespaces_problem`); a readable list (root) keeps the by-name check.
+- First Linux bring-up fixes (2026-12-18): that AppArmor check (above) and the Linux probe answer kept in the
+  availability record (`bubblewrap`, `capabilities`, `backends` - `sandbox status` showed "bubblewrap backend: NO").
+  Verified on the Linux test host: service start, goose 1.64.0 worker, two teams, a real bubblewrap member worker with
+  `deniedPaths` and the proxy wrapper, `sandbox.start` audit attributed to the member.
 
 ## 1.30.0 - 2026-12-14
 

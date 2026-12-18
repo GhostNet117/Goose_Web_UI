@@ -585,3 +585,80 @@ async def _tool_audit_body(hub, audit):
     up._herd_from_update(st, "session/update", {
         "sessionUpdate": "tool_call_update", "toolCallId": "t2", "status": "failed"}, False)
     assert [a[2]["status"] for a in audit if a[0] == "agent.tool.end"] == ["completed", "failed"]
+
+
+# ------------------------------------------------------------------ bring-up fix (2026-12-18): AppArmor check
+def test_apparmor_problem_is_functional_when_the_profile_list_is_unreadable(tmp_path, monkeypatch):
+    """Bring-up fix: as the unprivileged gateway user /sys/kernel/security/apparmor/profiles is root-only, so the
+    profile cannot be checked by name: apparmor_problem() asks lxc-exec itself (--dry-run with a minimal proxy
+    policy). Root (the list is readable) keeps the by-name check. On Windows: no problem."""
+    fake = tmp_path / "lxc-exec"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    if not POSIX:
+        monkeypatch.setattr(mxc, "IS_LINUX", False)
+        assert mxc.apparmor_problem(fake) == ""
+        return
+    monkeypatch.setattr(mxc, "IS_LINUX", True)
+    monkeypatch.setattr(mxc.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    monkeypatch.setattr(mxc, "_userns_restricted", lambda: True)
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+
+        class R:
+            returncode = 0
+            stdout = "Dry run completed. Result: validation passed"
+            stderr = ""
+        return R()
+
+    monkeypatch.setattr(mxc.subprocess, "run", fake_run)
+    # unreadable profile list (None) -> functional dry-run, ok
+    monkeypatch.setattr(mxc, "_profile_listed", lambda: None)
+    assert mxc.apparmor_problem(fake) == "" and seen and seen[0][1] == "--dry-run"
+
+    # dry-run refused: says so, names the AppArmor profile and the sysctl
+    def fake_fail(cmd, **kw):
+        class R:
+            returncode = 255
+            stdout = ("Bubblewrap: runtimeConfig.networkProxy requires unprivileged user and network namespaces, "
+                      "which this host refused (unshare --user --net exited with exit status: 1).")
+            stderr = ""
+        return R()
+
+    monkeypatch.setattr(mxc.subprocess, "run", fake_fail)
+    p = mxc.apparmor_problem(fake)
+    assert "AppArmor profile" in p and "apparmor_restrict_unprivileged_userns" in p
+    # a readable profile list with the profile missing: the by-name answer, no dry-run
+    seen.clear()
+    monkeypatch.setattr(mxc, "_profile_listed", lambda: False)
+    assert "is not loaded" in mxc.apparmor_problem(fake) and seen == []
+    # readable and loaded: ok
+    monkeypatch.setattr(mxc, "_profile_listed", lambda: True)
+    assert mxc.apparmor_problem(fake) == ""
+    # the restriction off: ok without any probe
+    monkeypatch.setattr(mxc, "_userns_restricted", lambda: False)
+    assert mxc.apparmor_problem(fake) == ""
+
+
+def test_availability_keeps_the_linux_probe_answer_for_status(env, tmp_path, monkeypatch):
+    """sandbox status showed 'bubblewrap backend: NO; capabilities: -' on a healthy Linux host: the availability
+    record dropped the probe's backends/bubblewrap/capabilities. They are kept now."""
+    s, db, pr, c = env
+    s.data["sandbox"]["backend"] = "mxc"
+    if WIN:
+        pytest.skip("Linux probe shape")
+    monkeypatch.setattr(mxc, "IS_LINUX", True)
+    monkeypatch.setattr(mxc, "IS_WINDOWS", False)
+    exe = tmp_path / "lxc-exec"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(mxc, "exe_path", lambda st: exe)
+    monkeypatch.setattr(mxc, "verify_install", lambda d: "")
+    monkeypatch.setattr(mxc, "run_probe", lambda e, timeout=30.0: ({
+        "backends": ["bubblewrap"], "bubblewrap": True, "capabilities": ["proxyEnforcement"],
+        "warnings": [], "tier": "base-container", "probes": {}}, ""))
+    monkeypatch.setattr(mxc, "apparmor_problem", lambda e=None: "")
+    st = mxc.Availability().check(s, refresh=True)
+    assert st["available"] is True
+    assert st["probe"]["bubblewrap"] is True and st["probe"]["capabilities"] == ["proxyEnforcement"]
+    assert st["probe"]["backends"] == ["bubblewrap"]
