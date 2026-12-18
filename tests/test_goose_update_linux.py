@@ -416,6 +416,16 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     assert "safe.directory" not in code and "-c safe.directory" not in code
     assert 'git_user() { run_as_user env GIT_TERMINAL_PROMPT=0 git -C "$DIR" "$@"; }' in inst
     assert "git_user fetch --tags --prune origin" in inst and "git_user merge --ff-only '@{u}'" in inst
+    # review round 5 (new loop), finding 1: the venv/pip steps run as the service user too - root never executes the
+    # service-account-owned interpreter or installs from the service-account-owned tree
+    assert 'run_as_user "$PY" -m pip install --require-hashes -r "$DIR/requirements.lock"' in inst
+    assert 'run_as_user "$PY" -m pip install --no-deps -e "$DIR"' in inst
+    assert 'run_as_user python3 -m venv "$VENV"' in inst
+    assert 'chown -R "$USER_NAME:$USER_NAME" "$DIR" || die "chown failed"' in inst
+    # no line runs the venv's python as root (every "$PY" line is wrapped in run_as_user / capture run_as_user)
+    for line in code.splitlines():
+        if '"$PY"' in line and "pip install" in line or ('-m venv' in line and "venv" in line and "$VENV" in line):
+            assert "run_as_user" in line, line
 
 
 def test_linux_worker_config_reads_the_pinned_unit(tmp_path, monkeypatch):

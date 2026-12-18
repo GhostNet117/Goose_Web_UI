@@ -200,19 +200,25 @@ else
 fi
 say "Code checked out: $DIR"
 
+# The clone (and any .venv in it, the lock file, the build files) is the service user's: on a re-run it is already
+# theirs, and a fresh clone is handed to them right here. So everything that runs from that tree runs AS the service
+# user, never as root: security review round 2 (new loop), finding 1 - root's pip would otherwise execute the
+# service-account-owned interpreter and install from the service-account-owned tree as root.
+say "Ownership: $USER_NAME:$USER_NAME on $DIR (before anything runs from it)"
+chown -R "$USER_NAME:$USER_NAME" "$DIR" || die "chown failed"
 VENV="$DIR/.venv"
 PY="$VENV/bin/python"
-say "Virtualenv: $VENV"
+say "Virtualenv: $VENV (as $USER_NAME)"
 if [ ! -x "$PY" ]; then
-    python3 -m venv "$VENV" || die "python3 -m venv failed (is python3-venv installed?)"
+    run_as_user python3 -m venv "$VENV" || die "python3 -m venv failed (is python3-venv installed?)"
 else
     say "Keeping the existing virtualenv"
 fi
 [ -f "$DIR/requirements.lock" ] || die "requirements.lock is missing in $DIR"
-say "Installing the locked dependencies (pip --require-hashes -r requirements.lock)"
-"$PY" -m pip install --require-hashes -r "$DIR/requirements.lock" || die "dependency installation failed (pip --require-hashes -r requirements.lock)"
-say "Installing goose-web (editable, --no-deps)"
-"$PY" -m pip install --no-deps -e "$DIR" || die "package installation failed (pip --no-deps -e $DIR)"
+say "Installing the locked dependencies (pip --require-hashes -r requirements.lock, as $USER_NAME)"
+run_as_user "$PY" -m pip install --require-hashes -r "$DIR/requirements.lock" || die "dependency installation failed (pip --require-hashes -r requirements.lock)"
+say "Installing goose-web (editable, --no-deps, as $USER_NAME)"
+run_as_user "$PY" -m pip install --no-deps -e "$DIR" || die "package installation failed (pip --no-deps -e $DIR)"
 
 SYS_DIR="$DATA/profiles/_system"
 CFG="$SYS_DIR/config.yaml"
