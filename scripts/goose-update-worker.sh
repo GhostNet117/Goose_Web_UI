@@ -198,14 +198,26 @@ GOT="$(printf '%s' "$GOT" | tr 'A-F' 'a-f')"
 if [ "$GOT" != "$DIGEST" ]; then fail "SHA-256 mismatch: the release says ${DIGEST:0:16}..., the download is ${GOT:0:16}..."; fi
 say "Verified $ASSET: size and SHA-256 match the release asset digest"
 
-# The archive must hold exactly one plain file named ./goose (or goose): no links, no paths, nothing else.
-LISTING="$(tar -tzf "$TMP/$ASSET" 2>/dev/null)" || fail "the archive could not be read"
+# The archive must hold exactly one regular file named ./goose (or goose) and nothing else but the ./ directory
+# entry the real release carries (`tar -tvzf`: `drwxr-xr-x ... ./` then `-rwxr-xr-x ... ./goose`): a link, a
+# device, a second file or any other path is refused. tar's own listing is checked entry by entry (type + name).
+LISTING="$(tar -tvzf "$TMP/$ASSET" 2>/dev/null)" || fail "the archive could not be read"
 COUNT=0
 while IFS= read -r entry; do
     [ -n "$entry" ] || continue
-    case "$entry" in
+    kind="${entry%% *}"                       # the mode string tar prints first: -rwxr-xr-x, drwxr-xr-x, lrwxrwxrwx...
+    case "$kind" in
+        d*)                                       # a directory entry: only "./" (or "goose/") is tolerated
+            name="${entry##* }"
+            case "$name" in ./|goose/) ;; *) fail "the archive holds an unexpected directory: $name" ;; esac
+            continue ;;
+        -*) ;;
+        *) fail "the archive holds a special entry (not a regular file or directory)" ;;
+    esac
+    name="${entry##* }"
+    case "$name" in
         ./goose|goose) COUNT=$((COUNT + 1)) ;;
-        *) fail "the archive holds an unexpected entry: $entry" ;;
+        *) fail "the archive holds an unexpected entry: $name" ;;
     esac
 done <<< "$LISTING"
 if [ "$COUNT" -ne 1 ]; then fail "the archive holds no single goose file"; fi
@@ -214,6 +226,7 @@ if ! tar -xzf "$TMP/$ASSET" -C "$TMP" --no-same-owner --no-same-permissions -O .
         fail "the goose file could not be extracted"
     fi
 fi
+if [ -L "$TMP/goose" ] || [ ! -f "$TMP/goose" ]; then fail "the extracted goose is not a regular file"; fi
 install -o root -g root -m 0755 -- "$TMP/goose" "$TMP/goose.bin" 2>/dev/null || fail "could not prepare the binary"
 NEWVER="$(timeout 30 "$TMP/goose.bin" --version 2>&1 | head -n 1)" || NEWVER=""
 if ! printf '%s' "$NEWVER" | grep -qE "(^|[^0-9.])${VERSION//./\\.}([^0-9.]|$)"; then

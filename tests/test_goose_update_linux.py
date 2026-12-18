@@ -376,7 +376,9 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     assert "sha256sum" in w and 'if [ "$GOT" != "$DIGEST" ]' in w
     assert 'if [ "$TAG" != "v$VERSION" ]' in w
     assert 'if [ "$GOT_SIZE" != "$SIZE" ]' in w
-    assert "tar -tzf" in w and "./goose|goose)" in w                   # archive holds only its goose file
+    assert "tar -tvzf" in w and "./goose|goose)" in w                   # archive holds only its goose file (and ./)
+    assert 'kind="${entry%% *}"' in w and 'case "$kind" in' in w and '*) fail "the archive holds a special entry' in w
+    assert "unexpected directory" in w and 'if [ -L "$TMP/goose" ] || [ ! -f "$TMP/goose" ]' in w
     assert "install -o root -g root -m 0755" in w and "mv -f -- \"$NEW\" \"$BINARY\"" in w
     assert "FINISHED $VERSION" in w and "FAILED:" in w
     assert 'grep -qE' in w and "--version" in w
