@@ -444,8 +444,10 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     assert 'die "refusing to run: ${BASH_SOURCE[0]} (or a folder above it) is writable by the service account' in inst
     assert 'cp -f -- "$f" "$TP_ROOT/$name"' in inst and "[ -L \"$g\" ] && linked=1" in inst
     assert 'git -C "$TP_ROOT/repo" fetch -q "$REPO_URL" HEAD' in inst
-    assert 'merge-base --is-ancestor "$ref" "$tip"' in inst
-    assert 'run_as_user git -C "$DIR" rev-parse HEAD' in inst
+    assert 'git -C "$TP_ROOT/repo" archive --format=tar "$tip" scripts' in inst
+    # review round 8 (new loop): nothing about the trusted revision comes from the goose-owned clone
+    assert "merge-base" not in inst and 'rev-parse FETCH_HEAD' in inst
+    assert 'run_as_user git -C "$DIR" rev-parse HEAD' not in inst
 
 
 def test_linux_worker_config_reads_the_pinned_unit(tmp_path, monkeypatch):

@@ -163,11 +163,11 @@ trap cleanup EXIT
 #  1. the folder this script was run from (already checked above to be unwritable by the service account) when it
 #     holds the file as a plain file inside no symlinked folder - copied into a 0700 root-only temp folder at once,
 #     so the install step never re-traverses a path (review round 4, new loop, finding 1);
-#  2. else the project repository, fetched by ROOT: the default branch tip with its history; the install folder's
-#     own commit is used only when it is an ANCESTOR of that tip - a commit id read from the service-account-owned
-#     clone can never pick an unreviewed revision (review round 4, new loop, finding 2) - otherwise the tip itself.
+#  2. else the project repository, fetched by ROOT: ALWAYS the default-branch tip the operator's --repo-url serves
+#     (review round 5, new loop, finding 1: nothing about the revision comes from the service-account-owned clone -
+#     not a commit id, not "an ancestor of the tip", which would let that account pick an older, weaker worker).
 trusted_copy() {
-    local name="$1" f d g linked unhashed ref tip
+    local name="$1" f d g linked tip
     [ -n "$TP_ROOT" ] || {
         TP_ROOT="$(mktemp -d /root/goose-web-trusted.XXXXXX 2>/dev/null || mktemp -d)" || die "mktemp failed"
         chmod 0700 -- "$TP_ROOT" 2>/dev/null || true
@@ -193,17 +193,8 @@ trusted_copy() {
     fi
     tip="$(git -C "$TP_ROOT/repo" rev-parse FETCH_HEAD 2>/dev/null || true)"
     [ -n "$tip" ] || return 1
-    ref=""
-    if [ -d "$DIR/.git" ]; then
-        ref="$(run_as_user git -C "$DIR" rev-parse HEAD 2>/dev/null || true)"
-    fi
-    g="$tip"
-    if [ -n "$ref" ] && [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && \
-            git -C "$TP_ROOT/repo" merge-base --is-ancestor "$ref" "$tip" 2>/dev/null; then
-        g="$ref"
-    fi
     rm -rf -- "$TP_ROOT/unpack"; mkdir -p -- "$TP_ROOT/unpack/s" || return 1
-    git -C "$TP_ROOT/repo" archive --format=tar "$g" scripts 2>/dev/null | tar -x -C "$TP_ROOT/unpack/s" || return 1
+    git -C "$TP_ROOT/repo" archive --format=tar "$tip" scripts 2>/dev/null | tar -x -C "$TP_ROOT/unpack/s" || return 1
     f="$TP_ROOT/unpack/s/scripts/$name"
     [ -f "$f" ] && [ ! -L "$f" ] || return 1
     cp -f -- "$f" "$TP_ROOT/$name" 2>/dev/null && chmod 0600 -- "$TP_ROOT/$name" 2>/dev/null || return 1
