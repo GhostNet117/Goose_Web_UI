@@ -379,11 +379,15 @@ def test_goose_update_worker_is_fixed_root_owned_and_pinned():
     assert "FINISHED $VERSION" in w and "FAILED:" in w
     assert 'grep -qE' in w and "--version" in w
     # review round 1: the log path comes from the goose-owned folder - the worker takes a BASE NAME only and never
-    # appends to / follows a file there (publish_log: rm + O_EXCL create from a private root copy)
-    assert '>> "$LOG"' not in w and '> "$LOG"' in w and "set -C" in w
-    assert '[ ! -L "$LOG_DIR" ]' in w and 'BASE="$(basename -- "$LOGF"' in w
+    # appends to / follows a file there; review round 2: the publish is bound to a no-follow directory handle
+    # (O_DIRECTORY|O_NOFOLLOW open, unlink + O_CREAT|O_EXCL|O_NOFOLLOW with dir_fd)
+    assert '>> "$LOG"' not in w and '> "$LOG"' not in w
+    assert 'BASE="$(basename -- "$LOGF"' in w
     assert "^goose-update-[A-Za-z0-9][A-Za-z0-9._-]*\\.log$" in w and '"$BASE" != *".."*' in w
     assert 'LOG_DIR="$SYSTEM_DIR/logs"' in w and "LOG_BASE=" in w
+    assert "os.O_DIRECTORY | os.O_NOFOLLOW" in w and "dir_fd=dfd" in w
+    assert "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW" in w
+    assert 'os.unlink(name, dir_fd=dfd)' in w and 'os.open(name, flags, 0o644, dir_fd=dfd)' in w
     # root unit pins the path + repo from install.sh; the service runs as root (no User= line)
     inst = (REPO / "scripts" / "install.sh").read_text(encoding="utf-8")
     assert "goose-update-worker.sh" in inst and "/usr/local/lib/goose-web/goose-update-worker.sh" in inst

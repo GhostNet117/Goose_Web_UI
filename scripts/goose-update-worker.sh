@@ -31,16 +31,45 @@ SYSTEM_DIR="$(dirname -- "$CONFIG")"
 REQ="${GOOSE_WEB_REQUEST_FILE:-$SYSTEM_DIR/update/goose-request.json}"
 BINARY="${GOOSE_UPDATE_BINARY:-/usr/local/bin/goose}"
 REPO="${GOOSE_UPDATE_REPO:-block/goose}"
-LOG=""          # <system>/logs/<basename>: the file the gateway reads for progress (published, never appended to
-                # in place: <system> belongs to the goose account, so a pre-made symlink there must never be followed)
-LOG_BASE=""     # private root-only copy of the lines (under $TMP); published to LOG by rm + O_EXCL create
+LOG_DIR=""      # <system>/logs (checked once to be a real folder, not a link; publish_log binds to it by fd)
+LOG_FILE=""     # the log's base name inside LOG_DIR (validated: goose-update-<safe>.log, no '/', no '..')
+LOG_BASE=""     # private root-only copy of the lines (under $TMP); published to LOG_DIR/LOG_FILE
 TMP=""
 
 log() { printf 'goose-update-worker: %s\n' "$*" >&2; }
-publish_log() {   # write our lines to LOG without ever following or overwriting anything that is there
-    [ -n "$LOG" ] && [ -n "$LOG_BASE" ] && [ -f "$LOG_BASE" ] || return 0
-    rm -f -- "$LOG" 2>/dev/null || true                    # removes a symlink itself, never its target
-    ( set -C; cat -- "$LOG_BASE" > "$LOG" ) 2>/dev/null || true   # O_EXCL: an entry re-created in between fails
+publish_log() {   # write our lines into LOG_DIR/LOG_FILE without ever following or overwriting anything there
+    # Review round 2 (low): the folder belongs to the goose account, so checking it once by name and then using
+    # "$LOG_DIR/$BASE" is a symlink race (the folder can be swapped for a link while curl runs). Bind the publish to
+    # ONE directory handle opened with O_DIRECTORY|O_NOFOLLOW and do the unlink + O_CREAT|O_EXCL|O_NOFOLLOW create
+    # with dir_fd against that handle: a swapped folder entry makes the open fail, never redirect root elsewhere.
+    [ -n "$LOG_DIR" ] && [ -n "$LOG_FILE" ] && [ -n "$LOG_BASE" ] && [ -f "$LOG_BASE" ] || return 0
+    python3 - "$LOG_DIR" "$LOG_FILE" "$LOG_BASE" 2>/dev/null <<'PY' || true
+import errno, os, sys
+d, name, src = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(0)                      # the folder is gone or is a link now: write nothing
+try:
+    try:
+        os.unlink(name, dir_fd=dfd)  # removes a file OR a symlink entry itself, never its target
+    except OSError as e:
+        if e.errno not in (errno.ENOENT, errno.EISDIR):
+            sys.exit(0)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(name, flags, 0o644, dir_fd=dfd)
+    except OSError:
+        sys.exit(0)                  # an entry was re-created in between: do not touch it
+    try:
+        with open(src, "rb") as f:
+            data = f.read()
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dfd)
+PY
 }
 say() {   # one log line "[HH:MM:SS] ..." into the log file (when known) and stderr
     local line
@@ -81,17 +110,16 @@ LOG_BASE="$TMP/worker.log"
 cleanup() { if [ -n "${TMP:-}" ] && [ -d "${TMP:-}" ]; then rm -rf -- "$TMP" 2>/dev/null || true; fi; }
 trap cleanup EXIT
 
-# --- the log file: a plain file name (never a path) directly inside <system>/logs ----------------------------
+# --- the log file: a plain base name (never a path) directly inside <system>/logs ----------------------------
 # The request may name this machine's log only by BASE NAME (goose-update-<something>.log): no '/', no '..'. The
-# folder is fixed here (<system>/logs, and only when it is a real folder, not a link); the worker never appends to
-# a file in a folder the goose account owns - publish_log writes its own lines to a fresh O_EXCL file.
-LOG_DIR="$SYSTEM_DIR/logs"
-if [ -d "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
+# folder is fixed here (<system>/logs) and publish_log binds to it by a no-follow directory handle (review round 2).
+if [ -d "$SYSTEM_DIR/logs" ] && [ ! -L "$SYSTEM_DIR/logs" ]; then
     BASE="$(basename -- "$LOGF" 2>/dev/null || true)"
     if [[ "$BASE" =~ ^goose-update-[A-Za-z0-9][A-Za-z0-9._-]*\.log$ ]] && [[ "$BASE" != *".."* ]]; then :; else
         BASE="goose-update-worker-$(date +%Y%m%d-%H%M%S).log"
     fi
-    LOG="$LOG_DIR/$BASE"
+    LOG_DIR="$SYSTEM_DIR/logs"
+    LOG_FILE="$BASE"
 fi
 
 # --- validation ----------------------------------------------------------------------------------------------
