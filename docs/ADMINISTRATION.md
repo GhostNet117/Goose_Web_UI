@@ -266,6 +266,8 @@ After the script:
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web \
      --config /var/lib/goose-web/profiles/_system/config.yaml sandbox install-mxc --if-missing   # pinned lxc-exec
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web \
+     --config /var/lib/goose-web/profiles/_system/config.yaml guard install-model --if-missing   # Prompt Guard 2 model (9.10)
+sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web \
      --config /var/lib/goose-web/profiles/_system/config.yaml check
 systemctl status goose-web ; journalctl -u goose-web -n 50
 ```
@@ -1953,10 +1955,15 @@ and the rules are on **Admin > Adversary rules** (1.32.0).
 | Setting | Default | Meaning |
 |---|---|---|
 | Review members' tool calls | off | Writes `adversary.md` into every member's Goose profile (`<profile>\config`). |
-| Review the administrator's tool calls | off | Writes it into the administrator's Goose profile: Goose Web, Goose Desktop, the CLI and scheduled recipes on that account. |
+| Review the administrator's tool calls | off (turned on once at the first start of an installation that never chose - below the table) | Writes it into the administrator's Goose profile: Goose Web, Goose Desktop, the CLI and scheduled recipes on that account. |
 | Reviewed tools | `shell` | Exact tool names. An extension's tool is named `<extension>__<tool>`. |
 | Rules | empty | Plain language. Empty = Goose's built-in rules (block data exfiltration, destruction beyond the project, malware, needless privilege escalation, downloading and running remote scripts; allow normal development work). |
 | Reviewer model (1.32.0) | each chat's own model | A model gateway route and one of its models that answers the reviews of sandboxed members whose team may use that route and model (*The reviewer model* below). |
+
+**The administrator's row on an installation that never chose (since 1.30).** With Prompt Guard on and no choice
+stored yet - a new installation that was not given one, or an upgrade to 1.30 or later - the first start turns
+*Review the administrator's tool calls* on and Code Mode off, once, audited as `guard.boundary_closed`; a choice
+stored afterwards is left alone (CHANGELOG 1.30.0, *The guard is a boundary*). (Added 2026-12-25.)
 
 Read this before turning it on:
 

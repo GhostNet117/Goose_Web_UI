@@ -276,9 +276,11 @@ handles on Windows), and a pass over every page for consistency, accessibility a
   against an independent oracle (15,000 answers) and malformed answers, network location canonical forms and
   same-share symmetry, the one-name rules, final-path spellings, and the folder-listing parser on 2,000 hostile
   buffers.
-- At the release: Windows 1969 passed, 27 skipped; Linux (Ubuntu 26.04 VM) 1696 passed, 300 skipped - every skip
-  is platform-specific (the Windows handle tests on Linux, POSIX-only tests on Windows, tests that need MXC end to end
-  or the right to create symbolic links). Live: on the VM the API checks 10/10 and MXC 6/6; on a real SMB 3.1.1 share
+- At the release: Windows 1969 passed, 27 skipped; Linux (Ubuntu 26.04 VM) 1696 passed, 300 skipped - the skips
+  are tests for the other system (the Windows handle tests on Linux, POSIX-only tests on Windows) or tests that need
+  what the run did not provide; on Windows these were a real Goose, MXC end to end, uvx and the right to create
+  symbolic links, and after the release all 27 ran - on Windows on their own, the POSIX-only and symbolic-link ones
+  on the Linux VM - and passed (corrected 2026-12-25: this said every skip was platform-specific). Live: on the VM the API checks 10/10 and MXC 6/6; on a real SMB 3.1.1 share
   (temporary folders, removed after) the handle module 14/14, listings and downloads 13/13, writes 17/17, move, copy
   and delete 6/6, and the physical-name and DFS lookups.
 

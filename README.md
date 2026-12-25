@@ -12,36 +12,84 @@
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-2ea44f)](#windows-and-linux)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776ab)](https://www.python.org/)
 
-[Quick start](#quick-start) · [Capabilities](#capabilities) · [How security is achieved](#how-security-is-achieved) · [Technical documentation](#technical-capability-documentation) · [Limitations](#limitations)
+[What's new in 1.32.0](#whats-new-in-1320) · [Quick start](#quick-start) · [Capabilities](#capabilities) · [How security is achieved](#how-security-is-achieved) · [Technical documentation](#technical-capability-documentation) · [Limitations](#limitations)
 
 </div>
 
 **Goose Web is a multi-team, highly secure, all-in-one Enterprise wrapper for Goose** — one self-hosted installation
 that lets many people and teams share one [Goose](https://github.com/aaif-goose/goose) from the browser, with
 **built-in protections**. Every member's agent runs inside its own operating-system sandbox (Microsoft Execution
-Containers); every tool call passes a default-deny policy firewall and local prompt-injection guards; every agent
-action is recorded against the signed-in user; and both Goose Web and Goose update from the admin page on Windows
+Containers), and every ACP call a member's browser makes passes a default-deny policy firewall. **Prompt Guard**
+(Goose's own prompt-injection detection) is on by default for every Goose profile - scored on this computer by
+Prompt Guard 2 while Goose Web runs and its model is installed, otherwise by Goose's own patterns; adversary review
+and the Goose Web guard can check tool calls as well (Admin > Security) once an administrator turns them on (the
+first start turns adversary review on for the administrator's own Goose where no choice was stored). Every agent
+action is recorded against the signed-in user, and both Goose Web and Goose update from the admin page on Windows
 and Linux. Open source (Apache-2.0), on your own hardware, with your own model providers.
+
+## What's new in 1.32.0
+
+- **Prompt Guard and adversary review, each with its own switch.** Admin > Security turns **Prompt Guard**
+  (Goose's own prompt-injection detection, scored by Prompt Guard 2 on this computer once its model is installed)
+  and **adversary review** (a
+  model judges each reviewed tool call against your rules) on and off separately - turning Prompt Guard off no
+  longer turns adversary review off - and **Turn on both** / **Turn off both** do both at once. Two cards and a
+  side-by-side table say what each one looks at, catches, does and costs.
+- **A cheaper reviewer model.** Choose a model gateway route and one of its models - for example a small, fast
+  one - to answer adversary reviews instead of each chat's own model. It answers only for sandboxed members whose
+  team may use that route and model anyway; an ALLOW counts only from a complete, well-formed answer, a BLOCK
+  counts even from one that was cut off, and when the reviewer cannot answer, the chat's own model does. The page
+  shows how many sandboxed members it answers for. It recognises Goose's review request as Goose 1.61.1 and 1.64.0
+  send it; otherwise reviews stay on each chat's own model.
+- **Admin > Adversary rules.** One page for the one `adversary.md` of every Goose profile where adversary review
+  is on (not per team): the reviewed tools, the rules (with a character count), the exact file Goose reads,
+  Goose's built-in rules, **Save and apply**.
+- **Team locations, also on network shares.** A team's folders get a name members see, an access -
+  **Read & write**, **Read only** or **Denied** - and a **Check** button that tests a location as Goose Web sees it
+  (reachable, readable and, for Read & write, writable). On Windows a location can be a folder on a network share
+  (`\\server\share\folder`): the MXC sandbox grants it like a local folder, and Goose Web reads its content, lists it and
+  changes it only through a handle verified to be on that server and share - a share that sends Goose Web somewhere
+  else (a DFS referral, a redirect) gets nothing read or changed. On Linux, mount the share and add
+  the mount point. Add only shares on servers your organization runs.
+- **Every page, polished.** WCAG AA contrast in all eight themes, every control named for screen readers, a skip
+  link and an accessible command palette, 44 px touch targets on touch screens, no sideways scrolling at 390 or
+  1440 px, one type and spacing scale with Inter self-hosted, and motion that eases in and out (behind
+  `prefers-reduced-motion`). The words follow [UI-VOICE](docs/UI-VOICE.md): one word for one thing.
+- **Reviewed hard, tested hard.** Four security review loops - each round fresh read-only AI reviewer agents -
+  went over the whole change; the last, the release review (every changed test file read whole, the supply chain
+  and the documentation too), ended clean. Of the
+  1,996 tests - among them seeded fuzz and property tests (15,000 reviewer verdicts against an independent oracle,
+  the Windows folder-listing parser on 2,000 hostile buffers) - 1,969 passed on Windows (27 skipped) and 1,696 on
+  Linux (300 skipped) at the release. Every Windows skip is a test for Linux or one that needs a real Goose, the MXC
+  executor, uvx or the symbolic-link privilege; after the release all 27 ran on their own (the POSIX-only and
+  symbolic-link ones on the Linux VM) and passed.
+  Detail: [CHANGELOG 1.32.0](CHANGELOG.md#1320---2026-12-24),
+  [SECURITY-ASSESSMENT section 30](docs/SECURITY-ASSESSMENT.md).
 
 ## What sets it apart
 
 - **Secure by design, not by advice.** Each non-admin member's agent runs in its own **MXC sandbox** — `wxc-exec` on
   Windows, the same Microsoft package's `lxc-exec` with the **bubblewrap** backend on Linux. It can see only its
-  own profile, its team folder and the folders its team grants; a **denied folder is hidden completely**; loopback
+  own profile, its team folder and the folders its team grants; a **denied folder is hidden completely** (on Linux: for the spelling entered; on a network share: as far as its
+  server allows); loopback
   is closed; every byte of network traffic goes through an **audited per-member egress proxy**. If the sandbox
   cannot run (executor missing or altered, invalid configuration) the member's agent does not start (fail closed).
 - **Enterprise multi-team from day one.** One team per member decides everything: allowed providers, models and
-  approval modes, folders (Write / Read / **Denied**), the team's **network mode** (`none`, `internet`,
+  approval modes, **team locations** (**Read & write** / **Read only** / **Denied**, also folders on network
+  shares), the team's **network mode** (`none`, `internet`,
   `internet+lan`), Shell and other capabilities (off by default), concurrency, team recipes, skills, extensions and
   providers — least privilege, nothing allowed until you allow it.
 - **Every agent action is on the record, tied to a person.** `agent.tool` / `agent.tool.end` audit records for
   every tool call (arguments redacted, result size only), `sandbox.start` for every container, every egress
   destination in the activity log — attributed to the member who is signed in, never to the service account.
   Ready for your SIEM.
-- **Prompt-injection defence in depth.** Editable tool-argument rules plus Meta's **Llama Prompt Guard 2 22M**
-  running locally on the CPU; **Prompt Guard for all of Goose** (Goose's own injection detection and adversary
-  review switched on for every profile, with a coverage verdict that says `guarded` or `NOT guarded`); the guard
-  enforced as a boundary, not a suggestion.
+- **Prompt-injection defence in depth.** The **Goose Web guard** for Goose Web chats - editable tool-argument rules
+  plus Meta's **Llama Prompt Guard 2 22M** running locally on the CPU; for every Goose profile **Prompt Guard**
+  (Goose's own prompt-injection detection) and **adversary review** (a model checks each reviewed tool call against your
+  rules), each with its own switch and **Turn on both**, with a coverage verdict that says `guarded`, `NOT
+  guarded` or `off`; a cheaper **reviewer model** for sandboxed members' reviews; Prompt Guard pinned in every Goose Web
+  worker's environment (on Windows also in the administrator's user environment) and re-checked every few minutes -
+  a safeguard, not a guarantee: the sandbox and the policy firewall are the boundaries.
 - **One place to update both halves.** Admin > Settings > Updates checks and updates **Goose Web** and **Goose**
   side by side on Windows and Linux — SHA-256 verified against the GitHub release, a fixed root-owned worker on
   Linux, a **force** option that names the chats it interrupts and is audited.
@@ -54,6 +102,8 @@ and Linux. Open source (Apache-2.0), on your own hardware, with your own model p
 
 ## Contents
 
+- [What's new in 1.32.0](#whats-new-in-1320)
+- [What sets it apart](#what-sets-it-apart)
 - [Quick start](#quick-start)
 - [Capabilities](#capabilities)
 - [How security is achieved](#how-security-is-achieved)
@@ -108,6 +158,8 @@ password the installer printed at the end. You must change it right away.
 sudo bash scripts/install.sh --admin NAME      # apt packages, goose user, venv, config, unit, AppArmor, update worker
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml \
      sandbox install-mxc --if-missing         # the pinned lxc-exec executor (bubblewrap backend)
+sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml \
+     guard install-model --if-missing         # the Prompt Guard 2 model (install.ps1 does this step itself)
 ```
 
 Then open `https://<host>:8710` (built-in HTTPS, [ADMINISTRATION 6.3](docs/ADMINISTRATION.md)) and sign in as
@@ -119,11 +171,14 @@ Then open `https://<host>:8710` (built-in HTTPS, [ADMINISTRATION 6.3](docs/ADMIN
 |---|---|---|
 | **Per-member sandbox** | MXC process container per non-admin agent: `wxc-exec` (Windows) / `lxc-exec` bubblewrap (Linux); only granted folders exist; fail closed | [ADMINISTRATION 11.6](docs/ADMINISTRATION.md), [SECURITY-ASSESSMENT 13, 29](docs/SECURITY-ASSESSMENT.md) |
 | **Teams and least-privilege policy** | One team per member: providers, models, approval modes, team locations Read & write / Read only / Denied (also network shares), network mode, Shell off, run limits, team library | [ADMINISTRATION 9](docs/ADMINISTRATION.md) |
+| **Team locations and network shares** | Named team folders with **Read & write** / **Read only** / **Denied** access and a **Check** that tests a location as Goose Web sees it; on Windows also folders on network shares - granted by the MXC sandbox like local folders, content read, listed and changed only through a handle verified to be on that server and share; on Linux mounted shares (local folders to Goose Web) | [ADMINISTRATION 9.9g](docs/ADMINISTRATION.md), [SECURITY-ASSESSMENT 30](docs/SECURITY-ASSESSMENT.md) |
 | **Denied folders** | `deny_roots`: a folder hidden from the Files page, the file API, the chat firewall and the sandbox (`deniedPaths`) — **DENY WINS** over any grant, also for a sub-folder | [ADMINISTRATION 9.4](docs/ADMINISTRATION.md) |
 | **Per-team network** | `none` (only relayed services), `internet`, `internet+lan`, chosen per team; every destination through the member's egress proxy and audited | [ADMINISTRATION 9.4, 11.6](docs/ADMINISTRATION.md) |
 | **Model gateway** | Optional loopback OpenAI-compatible endpoint: per-member tokens, route-scoped, vendor credential never leaves the source profile; team providers become routes automatically | [CHANGELOG 1.30.0](CHANGELOG.md), [ADMINISTRATION 11.6](docs/ADMINISTRATION.md) |
-| **Prompt Guard** | Per-team rules on tool arguments + Llama Prompt Guard 2 22M classifier on prompts (and tool results); can fail closed; blocks audited without content | [ADMINISTRATION 9.10](docs/ADMINISTRATION.md) |
-| **Prompt Guard for all of Goose** | One switch turns Goose's own prompt-injection detection and adversary review on for every profile, pins it, re-checks it and names any gap | [ADMINISTRATION 9.11](docs/ADMINISTRATION.md) |
+| **Goose Web guard** | Per-team rules on tool arguments + Llama Prompt Guard 2 22M classifier on prompts (and tool results) of Goose Web chats; can fail closed; blocks audited without content (called *Prompt guard* before 1.32.0) | [ADMINISTRATION 9.10](docs/ADMINISTRATION.md) |
+| **Prompt Guard and adversary review for all of Goose** | Admin > Security: two switches and **Turn on both** put Goose's own prompt-injection detection (scored by Prompt Guard 2 on this computer once its model is installed) and adversary review on every Goose profile, re-check them every few minutes and name any gap; verdict `guarded`, `NOT guarded` or `off` | [ADMINISTRATION 9.11](docs/ADMINISTRATION.md) |
+| **Reviewer model** | A model gateway route and model answer the adversary reviews of sandboxed members whose team may use them, instead of each chat's own model; ALLOW only from a complete answer, BLOCK even from a cut-off one; recognises the review request as Goose 1.61.1 and 1.64.0 send it; counters on the page | [ADMINISTRATION 9.11](docs/ADMINISTRATION.md) (*The reviewer model*) |
+| **Adversary rules** | Admin > Adversary rules: the one `adversary.md` for every Goose profile where adversary review is on (not per team) - reviewed tools, the rules (with a character count), the exact file Goose reads, Save and apply | [ADMINISTRATION 9.11](docs/ADMINISTRATION.md) (*Admin > Adversary rules*) |
 | **Audit and activity log** | Audit log (sign-ins, admin changes, `agent.tool` / `agent.tool.end`, `sandbox.start`, every sensitive ACP call) + JSON-lines activity log (incl. `sandbox.egress`); SIEM recipe | [ADMINISTRATION 16, 18.1](docs/ADMINISTRATION.md) |
 | **Sign-in and SSO** | Local accounts, LDAP/Active Directory, OpenID Connect, TOTP two-factor (required per team or for all), API tokens, rate limits, IP block, 8-hour sessions | [ADMINISTRATION 7, 8](docs/ADMINISTRATION.md) |
 | **Built-in HTTPS** | Local CA and auto-renewed server certificate for every name of the host (`tls auto`), your own PEM files, or off behind a reverse proxy | [ADMINISTRATION 6.3](docs/ADMINISTRATION.md) |
@@ -132,6 +187,7 @@ Then open `https://<host>:8710` (built-in HTTPS, [ADMINISTRATION 6.3](docs/ADMIN
 | **Chat and live activity** | Streaming chat, tool-permission cards, thinking + live tool output, recipes, skills, schedules, MCP Apps inline, extension status, session search/fork/pin | [USER-GUIDE](docs/USER-GUIDE.md) |
 | **Herd and peers** | Every live agent with its status (working, needs you, done, error); watch agents on other machines | [ADMINISTRATION 15](docs/ADMINISTRATION.md) |
 | **Host tools and runtimes** | Servers the gateway runs for sandboxed members, lent tool by tool (MXC members); Python/Node/uv runtimes for members' agents | [ADMINISTRATION 11.9](docs/ADMINISTRATION.md) |
+| **Accessible, consistent interface** | WCAG AA contrast in all eight themes, every control named for screen readers, skip link, accessible command palette, 44 px touch targets on touch screens, motion behind `prefers-reduced-motion` | [CHANGELOG 1.32.0](CHANGELOG.md#1320---2026-12-24), [UI-VOICE](docs/UI-VOICE.md) |
 | **PWA** | Installable app, browser notifications, optional sound, per-user webhooks (Slack/Teams/ntfy style) | [USER-GUIDE](docs/USER-GUIDE.md) |
 
 **Chat**: streaming responses, tool calls, and tool-permission cards (approve or deny, first answer wins across all
@@ -170,11 +226,11 @@ limits.
 
 | Layer | What enforces it | Where the detail is |
 |---|---|---|
-| **1. The OS sandbox** | Every non-admin member's `goose` worker runs in its own **MXC** process container (`wxc-exec.exe` 1.0.1 on Windows; `lxc-exec` with bubblewrap on Linux). The gateway builds the policy at every start: read/write only the member's profile, team folder and writable extra folders; read-only program folders; **denied folders hidden completely** (`deniedPaths`); host loopback denied; default-deny egress and ingress. The executor is pinned (npm sha512, file SHA-256, Authenticode on Windows) and re-verified; **fail closed** when it cannot run. The AppContainer backend (Windows, `sandbox.backend: appcontainer`) is an alternative; `deny_roots` needs MXC. | [ADMINISTRATION 11.6](docs/ADMINISTRATION.md), [SECURITY-ASSESSMENT 13, 16, 29](docs/SECURITY-ASSESSMENT.md) |
+| **1. The OS sandbox** | Every non-admin member's `goose` worker runs in its own **MXC** process container (`wxc-exec.exe` 1.0.1 on Windows; `lxc-exec` with bubblewrap on Linux). The gateway builds the policy at every start: read/write only the member's profile, team folder and writable team locations (or the person's own folders from per-person overrides; on Windows also folders on network shares, which need MXC); read-only the Read only team locations and program folders; **denied folders hidden completely** (`deniedPaths`; on Linux for the spelling entered, on a network share as far as its server allows - see [Limitations](#limitations) and the risk table); host loopback denied; default-deny egress and ingress. The executor is pinned (npm sha512, file SHA-256, Authenticode on Windows) and re-verified; **fail closed** when it cannot run. The AppContainer backend (Windows, `sandbox.backend: appcontainer`) is an alternative; `deny_roots` needs MXC. | [ADMINISTRATION 11.6](docs/ADMINISTRATION.md), [SECURITY-ASSESSMENT 13, 16, 29](docs/SECURITY-ASSESSMENT.md) |
 | **2. Least-privilege teams** | A team decides everything a member may do; nothing is allowed until the admin allows it. Shell and stdio extensions are **off** unless `allow_shell`; raw config editing is off; approval modes, providers and models are explicit lists (empty = cannot chat). Per-person overrides replace the team's value key by key. | [ADMINISTRATION 9](docs/ADMINISTRATION.md) |
 | **3. The ACP policy firewall** | Every non-admin ACP call goes through a default-deny method firewall (`goose_web/policy.py`): folder confinement (symlinks and junctions resolved), server-side checks on the folder for `session/new` and every file route, Shell off unless allowed. Denials are audited (`acp.denied`). | [ADMINISTRATION 9.5](docs/ADMINISTRATION.md), [ARCHITECTURE](docs/ARCHITECTURE.md) |
 | **4. Network control** | A sandboxed member's only way out is its **egress proxy**: per-team `none` / `internet` / `internet+lan`, default-deny, every destination decided and written to the activity log (`sandbox.egress`). Loopback is closed. Nothing is reachable except the gateway's relays (allowed models, host tools). | [ADMINISTRATION 9.4, 11.6](docs/ADMINISTRATION.md) |
-| **5. Prompt-injection guards** | Rule sets on tool-call arguments (shipped: *Splunk read-only*, *Destructive shell*, *Prompt injection phrases*); Meta's **Llama Prompt Guard 2 22M** ONNX classifier on what users type (also split over messages) and optionally on tool results; it can fail closed. **Prompt Guard for all of Goose** turns Goose's own detection and **adversary review** on for every profile; a coverage card states `guarded` or `NOT guarded` with the button that closes each gap. | [ADMINISTRATION 9.10, 9.11](docs/ADMINISTRATION.md) |
+| **5. Prompt-injection guards** | The **Goose Web guard** on Goose Web chats: rule sets on tool-call arguments (shipped: *Splunk read-only*, *Destructive shell*, *Prompt injection phrases*); Meta's **Llama Prompt Guard 2 22M** ONNX classifier on what users type (also split over messages) and optionally on tool results; it can fail closed. **Prompt Guard** and **adversary review** for all of Goose - two switches and **Turn on both** - put Goose's own prompt-injection detection and a model's review of tool calls (rules: Admin > Adversary rules; for sandboxed members optionally a cheaper **reviewer model**) on every profile; a coverage card states `guarded`, `NOT guarded` or `off` and, for each gap, the button or command that closes it - or that nothing on the page does. | [ADMINISTRATION 9.10, 9.11](docs/ADMINISTRATION.md) |
 | **6. Web and session hardening** | scrypt password hashes; random session and API tokens stored as hashes; HttpOnly SameSite=Strict (`__Host-`/Secure) cookies; CSRF header + Origin check on writes and WebSocket; allow-listed `Host` (DNS-rebinding guard); strict CSP; DOMPurify for Markdown; MCP Apps at an opaque origin limited to their own extension's tools. | [SECURITY-ASSESSMENT 1](docs/SECURITY-ASSESSMENT.md), [SECURITY.md](SECURITY.md) |
 | **7. Identity** | No default password (random, shown once, change enforced); strong-password policy; rate limit and account lockout plus an IP block after 10 failures; TOTP with replay protection (required per team or for all); LDAP/AD with TLS required by default; OIDC bound to issuer + subject; API tokens only in the `Authorization` header; sign-in lasts at most 8 h (24 h with Keep me signed in). | [ADMINISTRATION 7, 8](docs/ADMINISTRATION.md) |
 | **8. Process boundaries and updates** | Workers listen on loopback only, each with a random port and a secret that changes on every start. The gateway never runs elevated (root is refused on Linux). Updates: signed-tag option, SHA-256 from the release `digest`; on Linux the root-owned goose-update worker pins the binary path and repository in its unit and only ever installs the newest official release of that repository; the root update worker runs as the service user; the gateway's own update uses the installer's script. | [ADMINISTRATION 3.3, 20](docs/ADMINISTRATION.md), [CHANGELOG 1.31.0](CHANGELOG.md) |
@@ -186,24 +242,32 @@ limits.
 | Risk | What stops it |
 |---|---|
 | One member's agent reads another member's chats or secrets | The MXC sandbox: only the member's own profile, team folder and granted folders exist inside it; a denied folder is hidden (`deniedPaths`); the ACP firewall and the file API refuse anything else (symlinks resolved) |
-| A prompt-injected agent runs a destructive command | Shell off for the team by default; approval modes and tool-permission cards; guard rule sets on tool-call arguments (shipped: *Destructive shell*); adversary review; the sandbox limits what any command can reach |
+| A prompt-injected agent runs a destructive command | Shell off for the team by default; approval modes and tool-permission cards; the Goose Web guard's rule sets on tool-call arguments (shipped: *Destructive shell*); adversary review against the rules of Admin > Adversary rules; the sandbox limits what any command can reach |
 | Data leaves the machine to somewhere it should not | Default-deny egress proxy with per-team `none`/`internet`/`internet+lan`; loopback closed; every destination logged; a personal webhook cannot reach internal addresses unless `notify.allow_private_targets` is on |
 | A member sees a provider API key | The **model gateway**: the vendor credential stays in the source profile; the member's provider file carries only the member's own route-scoped token |
 | Someone renames a folder to escape a deny or a grant | A denied folder cannot be renamed, moved or deleted through the Files page; the firewall resolves links; the sandbox policy is rebuilt at every start |
 | A config typo or an altered executor weakens the sandbox | Fail closed: an invalid `sandbox.*` setting, a missing or altered executor, or `fallback: none` stops members' agents and says why; the executor is hash- and signature-pinned and re-verified; `goose-web check` and the admin Sandbox card show the state |
 | A stolen session or CSRF from another site | `__Host-` Secure cookies, CSRF header + Origin check, `Host` allow-list, strict CSP, 8-hour session cap, TOTP, IP block on failed sign-ins |
-| An unattended or scheduled run is not guarded | The coverage card names every uncovered path (Code Mode, unattended runs) and gives the button or command that closes it; with the guard on, upgrading closes them once (audited) |
+| An unattended or scheduled run is not guarded | The coverage card names every uncovered path (Code Mode, unattended runs) and gives the button or command that closes it where one exists; with Prompt Guard on and no stored choice, the first start - of a new installation or of an upgrade to 1.30 or later - closes them once (adversary review for the administrator's Goose on, Code Mode off; audited `guard.boundary_closed`) |
 | Someone tampers with the updates | The release's SHA-256 must match the asset `digest`; the new binary must report the requested version; on Linux the root-owned worker ignores everything the request says except the version and log; optional signed tags (`update.require_signed_tags`) for Goose Web updates |
+| A network share sends Goose Web somewhere else (a DFS referral, a redirect) | On Windows Goose Web reads content on a share, lists it and changes it only through a handle verified to be on the location's server and share, where it is and where it physically is (some existence, identity and size look-ups are made by name; they read no content and change nothing); anything sent elsewhere gets nothing read or changed. Refused: shares of this computer, administrative shares and, as a Read & write or Read only location, shares that lead elsewhere or are part of a DFS namespace. What the server does behind the share - a junction inside it, and the sandboxed agent's own access through MXC - rests on the server: add only shares on servers your organization runs. On Linux a share is mounted and is a local folder to Goose Web ([ADMINISTRATION 9.9g](docs/ADMINISTRATION.md)) |
+| A cheaper reviewer becomes a way to a model the team was not given | The reviewer model answers only for sandboxed members whose team may use that route and model; every other member's reviews stay on their chat's own model; an ALLOW that is not a complete, well-formed answer is asked again of the chat's own model |
 
 ### How we keep it secure
 
-- **Tested.** The test suite (1,500+ tests) runs on every push in GitHub Actions; the hub tests use a fake ACP agent
-  and need no Goose. `goose-web check` diagnoses a deployment.
-- **Reviewed independently, repeatedly.** The threat model, STRIDE analysis, every finding (48 in the v1.0.0
-  assessment) and the hardening checklist are in [SECURITY-ASSESSMENT.md](docs/SECURITY-ASSESSMENT.md), with an
-  addendum for every release. Releases go through independent read-only security reviews, and every code change
-  through a **security review loop**: a fresh reviewer, findings fixed, another fresh reviewer — until a round
-  reports nothing.
+- **Tested.** The test suite (1,996 tests in 1.32.0, among them seeded fuzz and property tests) runs on every push
+  in GitHub Actions on Windows (Python 3.11 and 3.13); for the release it also ran on Linux (an Ubuntu 26.04 VM: 1,696
+  passed, 300 skipped), with live checks there - the API checks 10/10, with a CIFS-mounted Samba share as a team
+  location, and MXC 6/6 in a real bubblewrap sandbox; the Windows share handles were checked against a real SMB
+  3.1.1 share during the release work. The hub tests use a fake ACP agent and need no
+  Goose. `goose-web check` diagnoses a deployment.
+- **Reviewed repeatedly by fresh AI reviewer agents.** The threat model, STRIDE analysis, every finding (48 in the v1.0.0
+  assessment) and the hardening checklist are in [SECURITY-ASSESSMENT.md](docs/SECURITY-ASSESSMENT.md), with
+  addenda for the security-relevant releases. Releases go through read-only security reviews by AI reviewer agents that did not
+  write the change, and every code change through a **security review loop**: a fresh reviewer agent, findings
+  fixed, another fresh one — until a round reports nothing. For 1.32.0 four loops went over the whole change: the first two stopped at their round limit
+  with every finding fixed, and the release review - the fourth, with every changed test file read whole and the
+  supply chain and the documentation reviewed too - ended clean ([SECURITY-ASSESSMENT 30](docs/SECURITY-ASSESSMENT.md)).
 - **Honest about limits.** The [Limitations](#limitations) section and SECURITY-ASSESSMENT section 5 say what the
   sandbox does not protect against; nothing is called guarded when it is not.
 - **Report privately.** A vulnerability goes through GitHub Security Advisories on the repository's Security tab,
@@ -226,13 +290,26 @@ limits.
 ### Sandbox and folder grants
 
 - **Grants are per member and come from the team** (and per-person overrides): workspace (the member's profile),
-  the **team folder**, extra folders as **Write** or **Read**, and **Denied** folders (`deny_roots`).
+  the **team folder**, **team locations** - folders with a name members see, as **Read & write** or **Read only** -
+  and **Denied** folders (`deny_roots`). A location's **Check** button tests it as Goose Web sees it (reachable,
+  readable and, for Read & write, writable). The team page saves each change by itself: to test a folder before
+  members get it, ask the API, which saves nothing (`POST /api/admin/teams/{id}/locations/check`;
+  [TROUBLESHOOTING 21](docs/TROUBLESHOOTING.md#21-network-shares-and-team-locations-since-1320)).
+- **Network shares** (1.32.0): on Windows a team location can be a folder on a network share
+  (`\\server\share\folder`), granted by the MXC sandbox with the same read / write / deny rules as a local folder
+  (the AppContainer backend never grants one); Goose Web reads content there, lists it and changes it only through
+  a handle verified to be on that server and share (some existence, identity and size look-ups are made by name; they read no
+  content and change nothing). The sandboxed agent reaches the share through MXC, and a junction
+  on the server inside the share is followed by the server itself - so add only shares on servers your organization
+  runs ([ADMINISTRATION 9.9g](docs/ADMINISTRATION.md)). On Linux mount the share and add the mount point (a local
+  folder to Goose Web).
 - **DENY WINS.** A denied folder overrides any read or write grant, including for a sub-folder of a granted folder;
   a folder that is both granted and denied is removed from the grants on save. The deny applies in the Files page
   (both listings hide it, every route refuses, and a folder holding or inside a denied one cannot be renamed, moved
   or deleted), the chat-folder firewall, and the sandbox (`filesystem.deniedPaths`).
-- **What the sandbox sees**: read/write the member's profile, team folder and writable extra folders; read-only the
-  program folders and `sandbox.read_dirs`; everything else is invisible; a fresh root in a user namespace on Linux.
+- **What the sandbox sees**: read/write the member's profile, team folder and writable team locations (or the person's own
+  folders from per-person overrides); read-only the
+  Read only team locations, the program folders and `sandbox.read_dirs`; everything else is invisible; a fresh root in a user namespace on Linux.
   Windows AppContainer is the alternative backend (`sandbox.backend: appcontainer`); the sandbox itself is on by
   default since 1.9.0.
 - **Network**: default-deny egress through the member's egress proxy; host loopback denied; a private network
@@ -258,9 +335,9 @@ limits.
 
 ### Prompt injection defence
 
-- **Rules** (per team): editable rule sets matched against tool-call arguments; shipped sets *Splunk read-only*,
+- **Goose Web guard, rules** (per team): editable rule sets matched against tool-call arguments; shipped sets *Splunk read-only*,
   *Destructive shell*, *Prompt injection phrases*.
-- **Classifier**: Meta's Llama **Prompt Guard 2 22M** (ONNX, CPU, runs locally; about 117 MB, SHA-256 checked,
+- **Goose Web guard, classifier**: Meta's Llama **Prompt Guard 2 22M** (ONNX, CPU, runs locally; about 117 MB, SHA-256 checked,
   from this repository's release `prompt-guard-2-22m-onnx-1`; offline: `goose-web guard install-model --file`). It
   scores what users type (also split over messages) and, optionally, what tools return; a block stops the turn;
   blocks are audited without content; the guard can fail closed.
@@ -272,7 +349,7 @@ limits.
   `SECURITY_PROMPT_ENABLED_OVERRIDE=true`). A cheaper **reviewer model** (a model gateway route
   and model) can answer the reviews of sandboxed members whose team may use that route and model, instead of each
   chat's own model (the other members keep their chat's own model). The coverage card gives a verdict: `guarded`
-  only when there is no gap, `off` when both switches are off, `NOT guarded` otherwise, with the button or command that closes each gap.
+  only when there is no gap, `off` when both switches are off, `NOT guarded` otherwise, with the button or command that closes each gap - or that nothing on the page does.
 - Terms and wording: [UI-VOICE](docs/UI-VOICE.md); detail: [ADMINISTRATION 9.10, 9.11](docs/ADMINISTRATION.md).
 
 ### Identity and access
@@ -321,8 +398,13 @@ limits.
 
 - **Web UI**: build-free ES-module SPA with the **Files** page, **Herd**, chats with live activity, **Recipes**,
   **Skills**, **Schedules**, **MCP Apps** (sandboxed, opaque origin, standalone and inline), **Extensions**,
-  **Admin** console (users, teams, providers, prompt guard, sandbox, updates, system, audit log), **Settings**;
-  installable **PWA** with notifications and webhooks.
+  **Admin** console (users, teams and their locations, providers, **Security** - Prompt Guard, adversary review,
+  the reviewer model and the Goose Web guard - **Adversary rules**, sandbox, updates, system, audit log),
+  **Settings**; installable **PWA** with notifications and webhooks.
+- **Accessible and consistent** (1.32.0): WCAG AA contrast in all eight themes, every control named for screen
+  readers, a skip link, an accessible command palette, 44 px touch targets on touch screens, no sideways scrolling
+  at 390 or 1440 px, one type and spacing scale (Inter, self-hosted), motion behind `prefers-reduced-motion`, and
+  the words of [UI-VOICE](docs/UI-VOICE.md).
 - **API**: REST under `/api` and JSON-RPC over `/ws`: [docs/API.md](docs/API.md); ACP methods used:
   [docs/acp-reference.md](docs/acp-reference.md). API tokens; herd **peers** between gateways.
 - **CLI**: `goose-web init`, `user`, `check`, `version`, `sandbox status|install-mxc|devices`, `guard
@@ -378,8 +460,8 @@ folder boundaries between users and blocks loopback ([ADMINISTRATION 11.6](docs/
   later** (Windows 11 24H2 / Server 2025 code base); on older Windows set `sandbox.backend: appcontainer` (or
   `sandbox.fallback: appcontainer`). Without either, sandboxed users' agents do not start (fail closed).
 - **Linux**: the same pinned MXC package (`@microsoft/mxc-sdk` 1.0.1, the `lxc-exec` executor) with its
-  **bubblewrap** backend: a user-namespace sandbox per member (profile, team folder and extra folders read/write;
-  program folders read-only; a denied folder hidden completely), the egress proxy as the only way out.
+  **bubblewrap** backend: a user-namespace sandbox per member (profile, team folder and writable team locations or the person's own folders read/write;
+  Read only team locations and program folders read-only; a denied folder hidden completely - for the spelling entered, see [Limitations](#limitations)), the egress proxy as the only way out.
   `scripts/install.sh` installs the apt packages, the unprivileged `goose` system user, the git clone with its
   virtualenv, the systemd unit `goose-web.service`, the AppArmor profile `goose-web-lxc-exec` (for hosts where
   `kernel.apparmor_restrict_unprivileged_userns` is 1) and the fixed root-owned update workers
@@ -403,6 +485,8 @@ On Linux (Ubuntu 26.04, Debian 12+ with its security updates; bubblewrap 0.11 or
 sudo bash scripts/install.sh --admin NAME      # apt packages, goose user, venv, config, unit, AppArmor, update workers
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml \
      sandbox install-mxc --if-missing         # the pinned lxc-exec executor (bubblewrap backend)
+sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml \
+     guard install-model --if-missing         # the Prompt Guard 2 model (install.ps1 does this step itself)
 ```
 
 The gateway runs as the unprivileged `goose` user under systemd (`systemctl status goose-web`). Put the goose Linux
@@ -486,6 +570,10 @@ Every key, the CLI, policies, profile layout, scheduler rules and scripts are de
   AppContainer backend cannot grant it to agents; on Linux mount the share and add the mount point). Add only
   shares on servers your organization runs: the share's server answers every request and could lead Goose Web
   elsewhere ([ADMINISTRATION 9.9g](docs/ADMINISTRATION.md)).
+- **On Linux, Denied and Read only folders hold only for the spelling entered.** On a mounted share whose server
+  ignores case or knows short (8.3) names, and on any file system that ignores case, another spelling reaches them -
+  in the file browser and in the sandbox. Mount only what the team may reach, take the rights away on the server,
+  or use a case-sensitive export ([ADMINISTRATION 9.9g](docs/ADMINISTRATION.md)).
 - **macOS and Docker are not supported**; Windows and Linux (x86_64, systemd) are.
 - **No external penetration test was done.** The security assessment is a code review that checks every claim
   against the source, with automated scanning, plus independent reviews (see

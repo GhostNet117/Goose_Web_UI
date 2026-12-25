@@ -3368,9 +3368,11 @@ without a finding; they are in 30.3.
 
 - Windows: the full suite at the release - 1969 passed, 27 skipped (at the end of loop 1: 1680 passed, 25 skipped).
 - Linux (Ubuntu 26.04 VM) at the release: 1696 passed, 300 skipped. The 58 tests that failed on Linux before (tests that
-  assumed Windows, and the Linux file identity) pass or are skipped with a reason. Every skip on
-  either system is platform-specific: the Windows handle tests on Linux, POSIX-only tests on Windows, tests that need
-  MXC end to end or the right to create symbolic links. Live on the VM: the API checks 10/10 and MXC 6/6.
+  assumed Windows, and the Linux file identity) pass or are skipped with a reason. The skips are tests
+  for the other system (the Windows handle tests on Linux, POSIX-only tests on Windows) or tests that need what the
+  run did not provide; on Windows these were a real Goose, MXC end to end, uvx and the right to create symbolic
+  links, and after the release all 27 ran - on Windows on their own, the POSIX-only and symbolic-link ones on the
+  Linux VM - and passed (corrected 2026-12-25: this said every skip was platform-specific). Live on the VM: the API checks 10/10 and MXC 6/6.
 - Linux, earlier (Vultr VM, Ubuntu 26.04, bubblewrap 0.11.1, Goose 1.64.0, `install.sh` from a bundle of the change
   on 2026-12-23):
   live, a CIFS-mounted Samba share as a team location (Check, the member's upload and listing, the denied sub-folder
