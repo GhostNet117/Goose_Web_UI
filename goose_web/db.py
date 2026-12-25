@@ -209,6 +209,8 @@ CREATE TABLE IF NOT EXISTS chat_state (
 -- files uploaded through Goose Web (uploads.py, spec 039): id = SHA-256 of the id the browser holds; state open (a
 -- hidden partial file in `dir`), done (`path`), aborted, abandoned (idle 24 h), deleted (retention), gone (missing),
 -- kept (retention found it moved, linked or replaced: `note` says why); file_id = volume:file index of what was written
+-- (uploads.file_ident) - on Linux with its file handle too, as ext4 and xfs give a deleted file's inode number to the
+-- next new file; a two-part file_id stored before that still matches on its two parts (uploads.same_ident)
 CREATE TABLE IF NOT EXISTS uploads (
   id TEXT PRIMARY KEY,
   user_id INTEGER,

@@ -1,5 +1,5 @@
 // Goose Web SPA entry: auth flow, app shell, router, RPC wiring, command palette, shortcuts.
-import { h, btn, iconBtn, modal, toast, closeTopModal, closeMenu, isMenuOpen, topModal, kbd, copyBtn, empty, errMsg, banner, debounce } from './ui.js';
+import { h, btn, iconBtn, modal, toast, clearToasts, closeAllModals, signIn, closeTopModal, closeMenu, isMenuOpen, topModal, kbd, copyBtn, empty, errMsg, banner, debounce, uid, srOnly, plural } from './ui.js';
 import { icon, logo } from './icons.js';
 import { GET, POST, setCsrf } from './api.js';
 import { rpc, G } from './rpc.js';
@@ -31,11 +31,23 @@ let shell = null;          // {el, main, sidebar}
 let view = null;           // current view {el, destroy, canLeave, focus}
 let lastHash = '';
 let started = false;
+let hadSession = false;     // security round 4: this page has held a sign-in (startApp) - its end reloads the page
 let firstHello = true;
 
 // Apply cached theme immediately (avoid flash) before /api/me/prefs arrives.
 try { store.set('prefs', JSON.parse(localStorage.getItem('gw.prefs') || '{}')); } catch { /* */ }
 applyTheme();
+
+// SYS-14: the skip link (index.html, the first focusable element) moves focus to the page content (<main id="main">).
+// The hash router owns location.hash (#/...), so the link's own "#main" must never reach it: the click is handled
+// here and changes no route. Looked up once, before any view (or untrusted content) is rendered.
+const skipLink = document.querySelector('body > a.skip-link');
+if (skipLink) skipLink.addEventListener('click', (e) => {
+  e.preventDefault();
+  // the sign-in and password screens have no <main>: their first control instead
+  const target = shell ? shell.main : root.querySelector('input:not([type="hidden"]):not([disabled]), button:not([disabled]), a[href]');
+  if (target) target.focus();
+});
 
 // ------------------------------------------------------------------ boot / auth
 async function boot() {
@@ -50,17 +62,40 @@ async function boot() {
   } catch (e) {
     if (e.status === 403 && e.code === 'password_change_required') { showChangePassword(null); return; }
     if (e.status === 403 && e.code === 'totp_enrolment_required') { showTotpEnrol(null); return; }
-    if (e.status === 401 || e.status === 403) { clearDrafts(true); clearClientState(); showLogin(); return; }   // SC-5, F-1: nothing of the last person left
-    root.replaceChildren(h('div', { class: 'auth-screen' }, h('div', { class: 'auth-card' }, logo(40), h('h1', null, 'Gateway unreachable'), h('p', { class: 'muted' }, errMsg(e)), btn('Retry', () => boot(), { variant: 'primary', icon: 'refresh' }))));
+    if (e.status === 401 || e.status === 403) {   // SC-5, F-1: nothing of the last person left
+      clearDrafts(true);
+      // security round 4 (CWE-226): when this page held a sign-in already (boot again after a password change or
+      // two-factor enrolment), it ends like an expired one - a fresh page, so no view's memory carries over
+      if (hadSession) { signIn.ended = true; closeAllModals(); showLogin(); clearClientState().finally(() => location.replace('/?signin=expired')); return; }
+      clearClientState(); showLogin(); return;
+    }
+    root.replaceChildren(h('div', { class: 'auth-screen' }, h('div', { class: 'auth-card' }, logo(40), h('h1', null, 'Cannot reach Goose Web'), h('p', { class: 'muted' }, errMsg(e)), btn('Retry', () => boot(), { variant: 'primary', icon: 'refresh' }))));
   }
 }
 
+// Security round 2: a sign-in that expired reloads the page as /?signin=expired (the 'unauthorized' handler); the
+// marker is taken out of the address at once and only makes the sign-in screen say why.
+const SIGNIN_EXPIRED = (() => {
+  try {
+    const q = new URLSearchParams(location.search);
+    if (q.get('signin') !== 'expired') return false;
+    q.delete('signin');
+    history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q.toString() : '') + location.hash);
+    return true;
+  } catch { return false; }
+})();
+let expiredSaid = false;
+
 function showLogin() {
   teardown();
+  if (SIGNIN_EXPIRED && !expiredSaid) { expiredSaid = true; toast('Your sign-in expired. Please sign in again.', { kind: 'warn' }); }
   setBaseTitle('Sign in · Goose');
   renderLogin(root, {
     authConfig: store.get('authConfig'),
     onLoggedIn: async (res) => {
+      // security round 6 (CWE-226): a sign-in on a page that already held one (a sign-out whose page load was held)
+      // gets a fresh page - nothing of the previous person's (cached chats, folder roots, uploads) carries over
+      if (hadSession) { signIn.ended = true; location.replace('/'); return; }
       if (res && res.csrf) setCsrf(res.csrf);
       if (res && res.mustChangePassword) { showChangePassword({ user: res.user || {} }); return; }
       try {
@@ -118,7 +153,14 @@ async function showTotpEnrol(me) {
 
 async function logout() {
   try { await POST('/api/auth/logout', {}, { quiet: true }); } catch { /* */ }
+  // security round 6 (CWE-226): the session is gone, so no upload or queued message can go on - the leave-the-page
+  // guards stand down and nothing holds the fresh page below
+  signIn.ended = true;
   teardown();
+  // security round 5: the sign-in screen at once and no dialog left open, whatever holds the navigation below (the
+  // person signing out may still be asked about a running upload - they are here to answer it)
+  closeAllModals();
+  showLogin();
   store.set('me', null);
   await clearClientState();
   // a fresh page load also drops everything held in memory (chat caches, drafts, asks, ?profile=)
@@ -147,6 +189,7 @@ async function clearClientState() {
 function teardown() {
   rpc.stop();
   resetPrefsSync();
+  clearToasts();     // security round 1 (CWE-226): no toast of the last person stays on the sign-in screen
   if (view && view.destroy) { try { view.destroy(); } catch { /* */ } }
   view = null;
   if (shell && shell.sidebar && shell.sidebar.destroy) shell.sidebar.destroy();
@@ -156,6 +199,7 @@ function teardown() {
 
 // ------------------------------------------------------------------ app start
 async function startApp(me) {
+  hadSession = true;
   store.set('me', me);
   setCsrf(me.csrf);
   await loadPrefs();
@@ -191,7 +235,8 @@ function buildShell() {
   const upstream = h('div', { class: 'upstream-bar', hidden: true, role: 'status' });
   const backdrop = h('div', { class: 'backdrop', onclick: () => ctx.toggleSidebar(false) });
   const profileBar = rpc.profileParam ? h('div', { class: 'impersonate-bar' }, icon('shield', 14), ' Admin view of ', h('strong', null, rpc.profileParam), '’s profile – actions are audited. ', h('a', { href: '/#/herd' }, 'Back to my profile')) : null;
-  // Spec 018: administrators see this bar on every page while a prompt guard is on and its classifier is down.
+  // Spec 018: administrators see this bar on every page while a Prompt Guard is on and its classifier is down - except on
+  // the Security pages (Admin > guard, adversary), which say it themselves (spec 051 GL-1).
   const guardBar = h('div', { class: 'upstream-bar warn guard-bar', hidden: true, role: 'status' });
   const el = h('div', { class: 'shell' }, h('div', { class: 'side-wrap' }, sidebar.el), backdrop, h('div', { class: 'main-wrap' }, profileBar, upstream, guardBar, main));
   root.replaceChildren(el);
@@ -199,21 +244,30 @@ function buildShell() {
   const renderUp = () => {
     const st = store.get('upstream'); const conn = store.get('conn');
     let text = '';
-    if (conn === 'down') text = 'Cannot reach the gateway. Retrying…';
+    if (conn === 'down') text = 'Cannot reach Goose Web. Retrying…';
     else if (st === 'starting') text = 'Starting your Goose agent…';
-    else if (st === 'down') text = 'Your Goose agent is not running. The gateway restarts it automatically.';
+    else if (st === 'down') text = 'Your Goose agent is not running. Goose Web restarts it automatically.';
     upstream.hidden = !text;
     upstream.replaceChildren(text ? icon(st === 'starting' ? 'activity' : 'alert', 14) : '', text, conn === 'down' ? h('button', { type: 'button', class: 'linkbtn', onclick: () => rpc.reconnectNow() }, 'Retry now') : '');
     upstream.className = 'upstream-bar ' + (st === 'starting' ? 'info' : 'warn');
   };
   store.on('change:upstream', renderUp); store.on('change:conn', renderUp); renderUp();
+  // GL-1: one line in UI-VOICE words; the reason is the text's tooltip (the Security page shows it in full). Redrawn only
+  // when what it says changes, so a route change does not announce the status region again.
+  let guardShown = '';
   const renderGuard = () => {
-    const g = store.get('guardHealth'); const me = store.get('me');
-    const show = !!(me && me.isAdmin && g && g.inUse && !g.healthy);
+    const g = store.get('guardHealth'); const me = store.get('me'); const r = store.get('route') || {};
+    const onSecurityPage = r.view === 'admin' && ['guard', 'adversary'].includes((r.args || [])[0]);
+    const show = !!(me && me.isAdmin && g && g.inUse && !g.healthy) && !onSecurityPage;
+    const key = show ? 'on\u0000' + String(g.reason || '') : '';
+    if (key === guardShown) return;
+    guardShown = key;
     guardBar.hidden = !show;
-    guardBar.replaceChildren(...(show ? [icon('shield', 14), ' Prompt guard: the classifier is unavailable' + (g.reason ? ' (' + String(g.reason).replace(/\.+$/, '') + ')' : '') + '. Prompts and tool calls are allowed without it (fail open); rules still apply. ', h('a', { href: '#/admin/guard' }, 'Admin > Prompt guard')] : []));
+    guardBar.replaceChildren(...(show ? [icon('shield', 14),
+      h('span', { class: 'guard-bar-text', title: g.reason ? 'Reason: ' + String(g.reason) : null }, 'Prompt Guard: the Prompt Guard 2 classifier is not available - prompts and tool calls are allowed and logged until it is, except where a guard fails closed.'),
+      h('a', { href: '#/admin/guard', class: 'guard-bar-link', style: { whiteSpace: 'nowrap' } }, 'Open Security')] : []));
   };
-  store.on('change:guardHealth', renderGuard); store.on('change:me', renderGuard); renderGuard();
+  store.on('change:guardHealth', renderGuard); store.on('change:me', renderGuard); store.on('change:route', renderGuard); renderGuard();
 }
 
 // ------------------------------------------------------------------ routing
@@ -270,6 +324,7 @@ router.on('route', async (r) => {
 });
 
 window.addEventListener('beforeunload', (e) => {
+  if (signIn.ended) return;       // security round 3: a sign-in that ended reloads the page - nothing may hold that
   const busy = hasLocalQueue();   // spec 019: the gateway keeps queued messages; only ones it never got are lost
   if (busy) { e.preventDefault(); e.returnValue = ''; }
 });
@@ -382,13 +437,19 @@ let authLost = false;
 bus.on('unauthorized', () => {
   if (authLost || !started) return;
   authLost = true;
-  toast('Your sign-in expired. Please sign in again.', { kind: 'warn' });
   clearDrafts(true);   // SC-5: the next person on this browser must not find them
   // F-1: a sign-in that ends by itself (after eight hours: the usual end) leaves as little behind as signing out -
-  // folders, pinned chats and provider lists of the last person are not for the next one on this browser
-  clearClientState();
-  teardown(); showLogin();
-  setTimeout(() => { authLost = false; }, 1500);
+  // folders, pinned chats and provider lists of the last person are not for the next one on this browser.
+  // Security round 2 (CWE-226): ... and, like a sign-out, it ends with a fresh page - the last person's uploads still
+  // in flight (and the toasts they would raise), open dialogs, the upload queue and every view's memory (the folder
+  // picker's roots) go with the old page. The sign-in screen then says why (SIGNIN_EXPIRED).
+  // Security round 3: the sign-in screen is drawn at once and every dialog closed (nothing of the last person shows,
+  // whatever holds the navigation), and the page's leave-the-page guards stand down (signIn.ended), so no "Leave
+  // site?" prompt can keep the old page.
+  signIn.ended = true;
+  closeAllModals();
+  showLogin();
+  clearClientState().finally(() => location.replace('/?signin=expired'));
 });
 bus.on('password-change-required', () => { showChangePassword(store.get('me')); });
 bus.on('totp-enrolment-required', () => { showTotpEnrol(null); });
@@ -411,8 +472,12 @@ let shortcutsModal = null;
 function openPalette(initial = '') {
   if (!started) return;
   if (paletteModal) return;
-  const inp = h('input', { class: 'palette-input', type: 'text', placeholder: 'Jump to a chat, page or action…', 'aria-label': 'Command palette', autocomplete: 'off', spellcheck: 'false', value: initial });
-  const list = h('div', { class: 'palette-list', role: 'listbox' });
+  // CP-1: the dialog is "Command palette"; its input is a combobox that controls the result listbox and points at the
+  // active option with aria-activedescendant (focus stays in the input). The result count is read out after typing.
+  const listId = uid('palette-list');
+  const inp = h('input', { class: 'palette-input', type: 'text', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': listId, placeholder: 'Jump to a chat, page or action…', 'aria-label': 'Jump to a chat, page or action', autocomplete: 'off', spellcheck: 'false', value: initial });
+  const list = h('div', { class: 'palette-list', role: 'listbox', id: listId, 'aria-label': 'Results' });
+  const status = srOnly(); status.setAttribute('role', 'status');
   let items = []; let sel = 0; let recipes = null;
   const me = store.get('me') || {};
   const actions = () => {
@@ -448,23 +513,33 @@ function openPalette(initial = '') {
     items = toks.length ? all.map((it) => ({ it, s: score(it, toks) })).filter((x) => x.s >= 0).sort((a, b) => b.s - a.s).slice(0, 60).map((x) => x.it) : all.slice(0, 60);
     if (toks.length) { const order = ['Needs you', 'Chats', 'Go to', 'Actions', 'Recipes']; items.sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group)); }
     sel = Math.min(sel, Math.max(0, items.length - 1));
-    const nodes = []; let g = null;
+    // one role=group per heading (named by it), the options inside it; option ids are <list id>-o<index>
+    const nodes = []; let g = null; let box = null;
     items.forEach((it, i) => {
-      if (it.group !== g) { g = it.group; nodes.push(h('div', { class: 'palette-group' }, g)); }
-      nodes.push(h('div', { class: ['palette-item', i === sel ? 'active' : ''], role: 'option', 'aria-selected': String(i === sel), dataset: { i: String(i) }, onmousemove: () => { if (sel !== i) { sel = i; mark(); } }, onclick: () => choose(i) },
+      if (it.group !== g) {
+        g = it.group;
+        const gid = listId + '-g' + nodes.length;
+        box = h('div', { role: 'group', 'aria-labelledby': gid }, h('div', { class: 'palette-group', id: gid, 'aria-hidden': 'true' }, g));
+        nodes.push(box);
+      }
+      box.appendChild(h('div', { class: ['palette-item', i === sel ? 'active' : ''], id: listId + '-o' + i, role: 'option', 'aria-selected': String(i === sel), dataset: { i: String(i) }, onmousemove: () => { if (sel !== i) { sel = i; mark(); } }, onclick: () => choose(i) },
         icon(it.icon || 'dot', 15), h('div', { class: 'palette-main' }, h('div', { class: 'palette-label' }, it.label), it.sub ? h('div', { class: 'palette-sub' }, it.sub) : null), it.hint ? h('span', { class: 'menu-hint' }, it.hint) : null));
     });
     list.replaceChildren(...(nodes.length ? nodes : [h('div', { class: 'palette-empty' }, 'No results')]));
+    inp.setAttribute('aria-expanded', items.length ? 'true' : 'false');
+    active();
   };
-  const mark = () => { list.querySelectorAll('.palette-item').forEach((n) => { const on = Number(n.dataset.i) === sel; n.classList.toggle('active', on); n.setAttribute('aria-selected', String(on)); if (on) n.scrollIntoView({ block: 'nearest' }); }); };
+  const active = () => { if (items.length) inp.setAttribute('aria-activedescendant', listId + '-o' + sel); else inp.removeAttribute('aria-activedescendant'); };
+  const mark = () => { list.querySelectorAll('.palette-item').forEach((n) => { const on = Number(n.dataset.i) === sel; n.classList.toggle('active', on); n.setAttribute('aria-selected', String(on)); if (on) n.scrollIntoView({ block: 'nearest' }); }); active(); };
   const choose = (i) => { const it = items[i]; if (!it) return; m.close(); setTimeout(() => it.run(), 0); };
-  inp.addEventListener('input', debounce(() => { sel = 0; draw(); }, 40));
+  const announce = debounce(() => { status.textContent = items.length ? plural(items.length, 'result') : 'No results'; }, 600);
+  inp.addEventListener('input', debounce(() => { sel = 0; draw(); announce(); }, 40));
   inp.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown') { e.preventDefault(); sel = Math.min(items.length - 1, sel + 1); mark(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); sel = Math.max(0, sel - 1); mark(); }
     else if (e.key === 'Enter') { e.preventDefault(); choose(sel); }
   });
-  const m = modal({ body: h('div', { class: 'palette' }, h('div', { class: 'palette-head' }, icon('search', 16), inp, kbd('Esc')), list), size: 'md', className: 'palette-modal', onClose: () => { if (paletteModal === m) paletteModal = null; } });
+  const m = modal({ ariaLabel: 'Command palette', body: h('div', { class: 'palette' }, h('div', { class: 'palette-head' }, icon('search', 16), inp, kbd('Esc')), list, status), size: 'md', className: 'palette-modal', onClose: () => { if (paletteModal === m) paletteModal = null; } });
   paletteModal = m;
   draw();
   setTimeout(() => inp.focus(), 0);

@@ -16,9 +16,10 @@ must be within the limit; an upload belongs to the person who started it (32 ran
 SHA-256; another person's id is "not found"); bytes go straight to disk (at most WRITE_BYTES held per piece) into a
 hidden partial file created exclusively in the same folder; a piece is all or nothing and must start exactly where
 the last one ended; the server never takes more bytes than declared; the partial file is never followed when it was
-replaced by a link or another file (its volume:file-index is stored and compared on the handle that was opened); at
-the last byte it is renamed to a name that never replaces another file ("report (1).pdf"). Free disk space is checked
-first. Idle partial files go after 24 hours (`cleanup`, maintenance loop).
+replaced by a link or another file (its volume:file-index - on Linux with its file handle too, as ext4 and xfs give
+the inode number of a deleted file to the next new one: `file_ident` - is stored and compared on the handle that was
+opened); at the last byte it is renamed to a name that never replaces another file ("report (1).pdf"). Free disk
+space is checked first. Idle partial files go after 24 hours (`cleanup`, maintenance loop).
 
 Spec 041 (the Files page): `target: "folder"` puts the file in the folder `dir` itself instead of <dir>\\Web_Uploads -
 the same write checks of the folder as written and as it resolves, refused with 403 files_off without the Files
@@ -39,6 +40,7 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import sys
 import time
 import weakref
 from pathlib import Path
@@ -47,7 +49,9 @@ from typing import Any
 from starlette.requests import ClientDisconnect, Request
 from starlette.routing import Route
 
-from .context import HTTPError, body_json
+from . import policy as pol
+from . import security, shareio
+from .context import HTTPError, body_json, share_release, share_thread
 
 log = logging.getLogger("goose_web")
 
@@ -229,9 +233,74 @@ class _Swapped(Exception):
     """The partial file is not the file this upload created (replaced by a link or another file)."""
 
 
-def file_ident(st) -> str:
-    """volume:file-index of a stat result ('' when the file system gives no index)."""
-    return f"{st.st_dev}:{st.st_ino}" if getattr(st, "st_ino", 0) else ""
+_AT_FDCWD = -100                       # name_to_handle_at(2): a path (relative to the current folder) ...
+_AT_EMPTY_PATH = 0x1000                # ... or, with an empty path, the open descriptor itself
+_MAX_HANDLE_SZ = 128
+_NAME_TO_HANDLE: list = []             # [libc's name_to_handle_at, or None where there is none]: looked up once
+
+
+def _handle_hex(at) -> str:
+    """Linux: the file handle name_to_handle_at(2) gives for `at` - a path (a final link is not followed, as with
+    os.lstat) or an open descriptor - as hex; '' when there is none (a file system without handles: EOPNOTSUPP, or
+    ENOSYS / EPERM, a path with a NUL, no such function, any error). The handle encodes the inode number and its
+    generation, which changes when the number is given to a new file."""
+    try:
+        import ctypes
+        if not _NAME_TO_HANDLE:
+            try:
+                fn = ctypes.CDLL(None, use_errno=True).name_to_handle_at
+                fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                               ctypes.c_int]
+                fn.restype = ctypes.c_int
+            except Exception:
+                fn = None
+            _NAME_TO_HANDLE.append(fn)
+        fn = _NAME_TO_HANDLE[0]
+        if fn is None:
+            return ""
+        if isinstance(at, int):
+            dirfd, name, flags = at, b"", _AT_EMPTY_PATH
+        else:
+            dirfd, name, flags = _AT_FDCWD, os.fsencode(at), 0
+            if b"\0" in name:
+                return ""          # the kernel would read the path up to the NUL: another file
+        # struct file_handle: unsigned int handle_bytes (in: the room given), int handle_type, then the bytes
+        buf = ctypes.create_string_buffer(_MAX_HANDLE_SZ.to_bytes(4, sys.byteorder), 8 + _MAX_HANDLE_SZ)
+        mount_id = ctypes.c_int()
+        if fn(dirfd, name, buf, ctypes.byref(mount_id), flags) != 0:
+            return ""
+        raw = buf.raw
+        n = int.from_bytes(raw[:4], sys.byteorder)
+        return raw[8:8 + n].hex() if 0 < n <= _MAX_HANDLE_SZ else ""
+    except Exception:
+        return ""
+
+
+def file_ident(st, at=None) -> str:
+    """volume:file-index of a stat result ('' when the file system gives no index). On Linux, given `at` - the path
+    the stat result was taken from (os.lstat) or the open descriptor (os.fstat) - also the file handle:
+    volume:file-index:handle (`_handle_hex`; two parts where there is none). ext4 and xfs give the inode number of a
+    deleted file to the next new file at once, so a file deleted and made again under the same name has the old
+    volume:file-index; the handle's generation tells the two apart. NTFS never reuses a file ID: on Windows, and
+    without `at`, the identity is volume:file-index."""
+    if not getattr(st, "st_ino", 0):
+        return ""
+    ident = f"{st.st_dev}:{st.st_ino}"
+    if at is not None and sys.platform == "linux":
+        handle = _handle_hex(at)
+        if handle:
+            return f"{ident}:{handle}"
+    return ident
+
+
+def same_ident(stored: str, st, at=None) -> bool:
+    """`st` (taken from `at`, see file_ident) is the file whose identity is `stored`. An identity stored before the
+    file handle was part of it (volume:file-index only) is compared on those two parts."""
+    stored = str(stored or "")
+    now = file_ident(st, at)
+    if now == stored:
+        return True
+    return stored.count(":") == 1 and ":".join(now.split(":")[:2]) == stored
 
 
 def is_link(st) -> bool:
@@ -242,58 +311,66 @@ def _set_hidden(p: Path, hidden: bool) -> None:
     if os.name != "nt":
         return
     try:
-        import ctypes
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.GetFileAttributesW.restype = ctypes.c_uint32
-        k32.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
-        k32.SetFileAttributesW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
-        attrs = k32.GetFileAttributesW(str(p))
-        if attrs == 0xFFFFFFFF:
-            return
-        new = (attrs | 0x2) if hidden else (attrs & ~0x2)
-        if new != attrs:
-            k32.SetFileAttributesW(str(p), new or 0x80)
+        shareio.set_hidden(p, hidden)      # R6-3: on a share through the item's verified handle
     except Exception:   # cosmetic: a visible partial file is no problem
         log.debug("upload: hidden attribute not changed on %s", p, exc_info=True)
 
 
 def _create_partial(d: Path) -> tuple[Path, str]:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     for _ in range(5):
         p = d / f"{PARTIAL_PREFIX}{secrets.token_hex(12)}{PARTIAL_SUFFIX}"
         try:
-            fd = os.open(p, flags, 0o600)
+            # R6-3 (CWE-367): on a share made inside the folder's verified handle, hidden from the start
+            fd = shareio.create_excl(p, hidden=True)
         except FileExistsError:
             continue
         try:
-            ident = file_ident(os.fstat(fd))
+            ident = file_ident(os.fstat(fd), fd)
         finally:
             os.close(fd)
-        _set_hidden(p, True)
+        if not shareio.on_share(p):
+            _set_hidden(p, True)
         return p, ident
     raise HTTPError(409, "name_taken", "Could not create the upload file")
 
 
 def _same_place(p: Path, real_dir: str, ident: str) -> bool:
     """`p` is the file `ident`, as a plain file, in the folder that resolved to `real_dir` when the upload started."""
+    if shareio.on_share(p):
+        # R6-3: on a share the file's own verified handle is asked - its kind, identity and final path
+        try:
+            fd = shareio.open_file(p)
+        except (OSError, ValueError):
+            return False
+        try:
+            st, rp = os.fstat(fd), security.final_path(fd)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+        if not rp or is_link(st) or not stat.S_ISREG(st.st_mode) or (ident and not same_ident(ident, st, None)):
+            return False
+        return os.path.normcase(os.path.dirname(rp)) == os.path.normcase(real_dir)
     try:
         st = os.lstat(p)
         rp = os.path.realpath(p)
     except (OSError, ValueError):
         return False
-    if is_link(st) or not stat.S_ISREG(st.st_mode) or (ident and file_ident(st) != ident):
+    if is_link(st) or not stat.S_ISREG(st.st_mode) or (ident and not same_ident(ident, st, p)):
         return False
     return os.path.normcase(os.path.dirname(rp)) == os.path.normcase(real_dir)
 
 
 def _open_partial(row: dict) -> int:
-    st = os.lstat(row["partial"])      # FileNotFoundError: gone
-    if is_link(st) or not stat.S_ISREG(st.st_mode):
-        raise _Swapped()
-    fd = os.open(row["partial"], os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    if not shareio.on_share(row["partial"]):          # a share: the verified handle's own fstat below (R6-3)
+        st = os.lstat(row["partial"])      # FileNotFoundError: gone
+        if is_link(st) or not stat.S_ISREG(st.st_mode):
+            raise _Swapped()
+    fd = shareio.open_file(row["partial"], write=True)
     try:
         st2 = os.fstat(fd)
-        if not stat.S_ISREG(st2.st_mode) or (row["file_id"] and file_ident(st2) != row["file_id"]):
+        if is_link(st2) or not stat.S_ISREG(st2.st_mode) or \
+                (row["file_id"] and not same_ident(row["file_id"], st2, fd)):
             raise _Swapped()
     except BaseException:
         os.close(fd)
@@ -305,13 +382,22 @@ def _discard(path: str, ident: str) -> bool:
     """Delete our own file at `path` (never a link, never another file); True when it is gone."""
     if not path:
         return True
+    if shareio.on_share(path):
+        # R6-3: on a share the check and the delete are of one verified handle
+        try:
+            return shareio.unlink(path, check=lambda st: not is_link(st) and stat.S_ISREG(st.st_mode) and
+                                  (not ident or same_ident(ident, st, None)))
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            return False
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return True
     except OSError:
         return False
-    if is_link(st) or not stat.S_ISREG(st.st_mode) or (ident and file_ident(st) != ident):
+    if is_link(st) or not stat.S_ISREG(st.st_mode) or (ident and not same_ident(ident, st, path)):
         return False
     try:
         os.unlink(path)
@@ -336,10 +422,11 @@ def _hash_partial(row: dict, upto: int) -> Any:
     """Spec 041: the SHA-256 state of the first `upto` bytes of the partial file - when the state kept in memory is
     missing (a restart) or behind. Only the file this upload created is read. Blocking."""
     h = hashlib.sha256()
-    fd = os.open(row["partial"], os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    fd = shareio.open_file(row["partial"])         # a share: through a verified handle (R6-3)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or (row["file_id"] and file_ident(st) != row["file_id"]):
+        if is_link(st) or not stat.S_ISREG(st.st_mode) or \
+                (row["file_id"] and not same_ident(row["file_id"], st, fd)):
             raise _Swapped()
         left = upto
         while left > 0:
@@ -357,14 +444,16 @@ def _hash_finished(target: Path, ident: str) -> tuple[str, int, int]:
     """Spec 041 / assessment F-5: (SHA-256, size, modification time in ns) of the finished file of a folder upload,
     read once - on Windows through a handle that lets nobody write while it reads. Only the file this upload created
     is read. Blocking."""
-    if os.name == "nt":
+    if shareio.on_share(target):
+        fd = shareio.open_file(target, share=0x1)      # R6-3: a verified handle; FILE_SHARE_READ only
+    elif os.name == "nt":
         from . import files
         fd = files._hopen(target, files._GENERIC_READ, follow=False, share=0x1)   # FILE_SHARE_READ only
     else:
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or is_link(st) or (ident and file_ident(st) != ident):
+        if not stat.S_ISREG(st.st_mode) or is_link(st) or (ident and not same_ident(ident, st, fd)):
             raise _Swapped()
         h = hashlib.sha256()
         while data := os.read(fd, 4 * MB):
@@ -377,7 +466,8 @@ def _hash_finished(target: Path, ident: str) -> tuple[str, int, int]:
 
 def _rename_noreplace(src: Path, dst: Path) -> None:
     if os.name == "nt":
-        os.rename(src, dst)        # MoveFileExW without MOVEFILE_REPLACE_EXISTING: never replaces a file
+        # MoveFileExW without MOVEFILE_REPLACE_EXISTING: never replaces a file; a share: the verified handle (R6-3)
+        shareio.rename(src, dst)
     else:
         os.link(src, dst)          # fails when dst exists
         os.unlink(src)
@@ -386,9 +476,14 @@ def _rename_noreplace(src: Path, dst: Path) -> None:
 def _place(row: dict) -> Path:
     """Rename the finished partial file to its name in the folder; "name (1).ext" ... when the name is taken."""
     src = Path(row["partial"])
-    st = os.lstat(src)
-    if is_link(st) or not stat.S_ISREG(st.st_mode) or (row["file_id"] and file_ident(st) != row["file_id"]):
-        raise _Swapped()
+    share = shareio.on_share(src)
+
+    def ours(st) -> bool:
+        return not is_link(st) and stat.S_ISREG(st.st_mode) and \
+            not (row["file_id"] and not same_ident(row["file_id"], st, None if share else src))
+    if not share:
+        if not ours(os.lstat(src)):
+            raise _Swapped()
     d = Path(row["dir"])
     first = Path(row["name"])
     stem, suf = first.stem, first.suffix
@@ -397,7 +492,12 @@ def _place(row: dict) -> Path:
         if os.path.lexists(target):
             continue
         try:
-            _rename_noreplace(src, target)
+            if share:
+                # R6-3: the partial file's identity checked and the rename made through one verified handle
+                if not shareio.rename(src, target, check=ours):
+                    raise _Swapped()
+            else:
+                _rename_noreplace(src, target)
             return target
         except FileExistsError:
             continue
@@ -430,6 +530,30 @@ def session_arg(value: Any) -> str:
     if s and not SESSION_RE.match(s):
         raise HTTPError(400, "bad_session", "session must be a chat id")
     return s
+
+
+def _share_io(u: dict):
+    """fn(*args) for a request handler: for a path on a share in a worker thread, as this person's share work
+    (context.share_thread - one slot for the whole request, 429 when the person has none free), else inline."""
+    async def io(fn, *args):
+        if any(isinstance(a, (str, os.PathLike)) and pol.is_unc_path(str(a)) for a in args):
+            return await share_thread(u, fn, *args)
+        return fn(*args)
+    return io
+
+def _upload_io(u: Any, row: dict):
+    """fn(*args) in a worker thread for an upload - when its folder is on a share as this person's share work
+    (context.share_thread: the request's slot, or after share_release one slot while each call runs, waiting for
+    one), else asyncio.to_thread. Security loop 2 round 4 (CWE-770): the writes, fsync, close, hashing, placing,
+    hiding and discarding of an upload on a slow share never pile up outside the share gate."""
+    on_share = pol.is_unc_path(str(row.get("dir") or "")) or pol.is_unc_path(str(row.get("partial") or ""))
+    who = u if isinstance(u, dict) else {"id": row.get("user_id")}
+
+    async def io(fn, *args):
+        if on_share:
+            return await share_thread(who, fn, *args)
+        return await asyncio.to_thread(fn, *args)
+    return io
 
 
 def _upload_dir(c, u: dict, raw_dir: str) -> Path:
@@ -516,7 +640,7 @@ def record_saved(c, u: dict, target: Path, size: int, mime: str, d: Path, profil
     so retention knows it. Returns the id for the page."""
     upload_id = secrets.token_urlsafe(32)
     try:
-        ident = file_ident(os.lstat(target))
+        ident = file_ident(os.lstat(target), target)
         real = os.path.realpath(d)
     except OSError:
         ident, real = "", ""
@@ -566,6 +690,12 @@ async def _start(c, u: dict, request: Request):
     if target not in ("chat", "folder"):
         raise HTTPError(400, "bad_request", 'target must be "chat" or "folder"')
     folder = target == "folder"
+    if not folder and security.is_unc_path(raw_dir):
+        # security loop 2 (CWE-367): chat attachments go to the chat's folder, which is never a network location -
+        # as the single-request route (api.fs_upload) refuses it; a share gets its uploads from the Files page
+        # (target "folder", through verified handles), and Web_Uploads is never made or cleaned up by name on one
+        raise HTTPError(400, "bad_path", "Attachments are saved in the chat's folder, which cannot be a network "
+                                         "location. Upload to a share from the Files page.")
     if folder:
         from . import files
         files.gate(c, u)            # spec 041: the Files switch (403 files_off)
@@ -582,31 +712,35 @@ async def _start(c, u: dict, request: Request):
         profile = profile_for(c, u, b.get("profile"))
         session = session_arg(b.get("session"))
     mime = "".join(ch for ch in str(b.get("mime") or "")[:200] if ch.isprintable())
-    d = _folder_dir(c, u, raw_dir) if folder else _upload_dir(c, u, raw_dir)
-    api._refuse_agents_dir(u, d)
+    # security round 1 (CWE-400): for a folder on a share every check and file system call below runs in a worker
+    # thread - they wait on SMB, which must never stall the event loop. Security round 3 (CWE-770): through the
+    # person's share slot, which this request then holds until its answer (context.share_thread)
+    io = _share_io(u)
+    d = await io(_folder_dir if folder else _upload_dir, c, u, raw_dir)
+    await io(api._refuse_agents_dir, u, d)
     api._refuse_hint_name(u, name)
-    api._refuse_agents_dir(u, d / name)
+    await io(api._refuse_agents_dir, u, d / name)
     now = time.time()
     n_open = c.db.one("SELECT COUNT(*) AS n FROM uploads WHERE user_id=? AND state='open' AND updated_at>=?",
                       (u["id"], now - IDLE_SECONDS))["n"]
     if n_open >= MAX_OPEN_PER_USER:
         raise HTTPError(429, "too_many_uploads", f"You have {n_open} unfinished uploads. Wait for them to finish or "
                                                  "cancel some.")
-    _check_disk(c, d, size, now)
+    await io(_check_disk, c, d, size, now)
     if not folder:       # the folder of a folder upload exists (_folder_dir); nothing is made on the way
         try:
-            await asyncio.to_thread(d.mkdir, parents=True, exist_ok=True)
+            await asyncio.to_thread(shareio.makedirs, d, True)
         except PermissionError:
             raise HTTPError(403, "read_only_folder", api.READ_ONLY_MESSAGE)
-    _recheck(c, u, d)    # R-5: looked at again right before the file is made
-    real_dir = os.path.realpath(d)
+    await io(_recheck, c, u, d)    # R-5: looked at again right before the file is made
+    real_dir = await io(os.path.realpath, d)
     try:
-        partial, ident = await asyncio.to_thread(_create_partial, d)
+        partial, ident = await _upload_io(u, {"dir": str(d)})(_create_partial, d)
     except PermissionError:
         raise HTTPError(403, "read_only_folder", api.READ_ONLY_MESSAGE)
-    if not _same_place(partial, real_dir, ident) or not c.path_ok(u, str(partial), write=True):
+    if not await io(_same_place, partial, real_dir, ident) or not await io(c.path_ok, u, str(partial), True):
         # a junction swapped in between the check and the create: the file is not where it was meant to be
-        await asyncio.to_thread(_discard, str(partial), ident)
+        await _upload_io(u, {"dir": str(d)})(_discard, str(partial), ident)
         log.warning("upload: the folder %s changed while an upload of %s started; refused", d, u["username"])
         raise HTTPError(403, "path_forbidden", "The upload folder changed while the upload was starting. Try again.")
     upload_id = secrets.token_urlsafe(32)
@@ -643,18 +777,21 @@ async def one(request: Request):
 
 
 async def _abort(c, row: dict) -> dict:
+    uio = _upload_io(None, row)            # loop 2 round 4: a share: through the share gate
     if row["state"] == "done":
         raise HTTPError(409, "upload_done", "This upload is complete; the file stays in " +
                         ("its folder." if row.get("target") == "folder" else "Web_Uploads."))
     if row["state"] != "open":
         return {"state": row["state"]}
     live = _live(c.db)
+    if row["id"] not in live.busy:
+        # loop 2 round 6 (CWE-459): the partial file goes FIRST - when the share gate refuses a slot (429) nothing has
+        # changed, so the cancel can be sent again and the 24-hour cleanup still finds the upload open
+        await uio(_discard, row["partial"], row["file_id"])
     c.db.execute("UPDATE uploads SET state='aborted', updated_at=? WHERE id=? AND state='open'", (time.time(), row["id"]))
     live.hashes.pop(row["id"], None)
     if row["id"] in live.busy:
         live.cancel.add(row["id"])     # the piece being received stops and deletes the file
-    else:
-        await asyncio.to_thread(_discard, row["partial"], row["file_id"])
     return {"state": "aborted"}
 
 
@@ -672,6 +809,7 @@ def _content_length(request: Request) -> int | None:
 
 
 async def _put(c, u: dict, row: dict, request: Request) -> dict:
+    uio = _upload_io(u, row)               # loop 2 round 4: a share: through the share gate
     if row["state"] != "open":
         raise HTTPError(409, "upload_ended", "This upload has ended" + (" (complete)" if row["state"] == "done" else ""),
                         received=row["received"], state=row["state"])
@@ -700,9 +838,9 @@ async def _put(c, u: dict, row: dict, request: Request) -> dict:
     live.puts[u["id"]] = live.puts.get(u["id"], 0) + 1
     fd: int | None = None
     try:
-        _recheck(c, u, Path(row["dir"]))
+        await _share_io(u)(_recheck, c, u, Path(row["dir"]))     # security rounds 1-3: a share off the loop, gated
         try:
-            fd = await asyncio.to_thread(_open_partial, row)
+            fd = await uio(_open_partial, row)
         except FileNotFoundError:
             _end(c, key, "aborted", "the partial file disappeared")
             raise HTTPError(410, "upload_lost", "The partial file is gone; start this upload again.")
@@ -712,23 +850,27 @@ async def _put(c, u: dict, row: dict, request: Request) -> dict:
                         row["dir"])
             raise HTTPError(409, "upload_lost", "The partial file was changed by something else; start this upload "
                                                 "again.")
-        have = os.fstat(fd).st_size
+        # security round 2 (CWE-400): on a share each of these is an SMB round trip - never on the event loop
+        have = (await uio(os.fstat, fd)).st_size
         if have < offset:
-            os.close(fd)
+            await uio(os.close, fd)
             fd = None
-            await asyncio.to_thread(_discard, row["partial"], row["file_id"])
+            await uio(_discard, row["partial"], row["file_id"])
             _end(c, key, "aborted", "the partial file was cut short")
             raise HTTPError(410, "upload_lost", "The partial file lost data; start this upload again.")
         if have > offset:      # a piece that ended half-way earlier (or a write by someone else): cut back
-            os.ftruncate(fd, offset)
+            await uio(os.ftruncate, fd, offset)
         os.lseek(fd, offset, os.SEEK_SET)
         h = await _hash_at(c, u, row, offset) if row.get("target") == "folder" else None
+        # security round 6 (CWE-770): the piece may come in slowly - no share slot is held while it does (the
+        # checks above are done; the finish takes a slot again, waiting for one)
+        share_release()
         try:
-            n = await _receive(request, fd, offset, int(row["size"]), live, key, h)
+            n = await _receive(request, fd, offset, int(row["size"]), live, key, h, uio=uio)
         except ClientDisconnect:
             raise HTTPError(400, "disconnected", "The connection ended during the piece")
         received = offset + n
-        await asyncio.to_thread(os.fsync, fd)
+        await uio(os.fsync, fd)
         now = time.time()
         c.db.execute("UPDATE uploads SET received=?, updated_at=? WHERE id=? AND state='open'", (received, now, key))
         if h is not None:      # spec 041: the hash moves on only with a piece that was kept whole
@@ -737,13 +879,13 @@ async def _put(c, u: dict, row: dict, request: Request) -> dict:
             raise HTTPError(409, "upload_cancelled", "The upload was cancelled")
         if received < int(row["size"]):
             return {"received": received, "size": row["size"], "done": False}
-        os.close(fd)
+        await uio(os.close, fd)
         fd = None
         file = await _finish(c, u, {**row, "received": received}, request)
         return {"received": received, "size": row["size"], "done": True, "file": file}
     finally:
         if fd is not None:
-            os.close(fd)
+            await uio(os.close, fd)
         live.busy.discard(key)
         left = live.puts.get(u["id"], 1) - 1
         if left > 0:
@@ -752,27 +894,30 @@ async def _put(c, u: dict, row: dict, request: Request) -> dict:
             live.puts.pop(u["id"], None)
         if key in live.cancel:
             live.cancel.discard(key)
-            await asyncio.to_thread(_discard, row["partial"], row["file_id"])
+            await uio(_discard, row["partial"], row["file_id"])
 
 
 async def _hash_at(c, u: dict, row: dict, offset: int) -> Any:
     """Spec 041: a copy of the SHA-256 state of a folder upload at `offset` (a failed piece leaves the kept state as
     it was); read from the partial file when there is none for that point (a restart)."""
+    uio = _upload_io(u, row)
     st = _live(c.db).hashes.get(row["id"])
     if st is not None and st[0] == offset:
         return st[1].copy()
     try:
-        return await asyncio.to_thread(_hash_partial, row, offset)
+        return await uio(_hash_partial, row, offset)
     except (_Swapped, OSError):
         _end(c, row["id"], "aborted", "the partial file was replaced")
         log.warning("upload: the partial file of %s in %s was replaced; the upload is ended", u["username"], row["dir"])
         raise HTTPError(409, "upload_lost", "The partial file was changed by something else; start this upload again.")
 
 
-async def _receive(request: Request, fd: int, offset: int, size: int, live: _Live, key: str, h: Any = None) -> int:
+async def _receive(request: Request, fd: int, offset: int, size: int, live: _Live, key: str, h: Any = None,
+                   uio: Any = None) -> int:
     """Write one piece to disk while it arrives: at most WRITE_BYTES are gathered before each write. All or
     nothing: whatever goes wrong, the file is cut back to where the piece started. `h`: a SHA-256 state the bytes
     are added to (spec 041; the caller keeps it only when the piece is kept)."""
+    uio = uio or (lambda fn, *a: asyncio.to_thread(fn, *a))
     parts: list[bytes] = []
     held = 0
     n = 0
@@ -797,20 +942,20 @@ async def _receive(request: Request, fd: int, offset: int, size: int, live: _Liv
             if len(piece) >= WRITE_BYTES:
                 if parts:
                     data, parts, held = b"".join(parts), [], 0
-                    await asyncio.to_thread(_write_all, fd, data, h)
-                await asyncio.to_thread(_write_all, fd, piece, h)
+                    await uio(_write_all, fd, data, h)
+                await uio(_write_all, fd, piece, h)
                 continue
             parts.append(piece)
             held += len(piece)
             if held >= WRITE_BYTES:
                 data, parts, held = b"".join(parts), [], 0
-                await asyncio.to_thread(_write_all, fd, data, h)
+                await uio(_write_all, fd, data, h)
         if parts:
-            await asyncio.to_thread(_write_all, fd, b"".join(parts), h)
+            await uio(_write_all, fd, b"".join(parts), h)
     except BaseException:
-        try:
-            os.ftruncate(fd, offset)
-        except OSError:
+        try:      # all or nothing; in a worker thread (security round 2: an SMB round trip on a share)
+            await uio(os.ftruncate, fd, offset)
+        except (OSError, asyncio.CancelledError):
             pass
         raise
     finally:
@@ -830,8 +975,9 @@ def _end(c, key: str, state: str, note: str) -> None:
 async def _finish(c, u: dict, row: dict, request: Request) -> dict:
     """The last byte is in: the partial file gets its final name (never replacing a file), the upload is recorded
     and audited (name, size, folder - no content)."""
+    uio = _upload_io(u, row)               # loop 2 round 4: a share: through the share gate
     d = Path(row["dir"])
-    _recheck(c, u, d)
+    await _share_io(u)(_recheck, c, u, d)      # security rounds 1-3: a share off the loop, gated
     folder = row.get("target") == "folder"
     if folder:     # F-9: ... and at the finish (switched off while the last piece arrived: it is not placed)
         from . import files
@@ -843,11 +989,11 @@ async def _finish(c, u: dict, row: dict, request: Request) -> dict:
             sha = st[1].hexdigest()
         else:
             try:
-                sha = (await asyncio.to_thread(_hash_partial, row, int(row["size"]))).hexdigest()
+                sha = (await uio(_hash_partial, row, int(row["size"]))).hexdigest()
             except (_Swapped, OSError):
                 pass          # _place below finds out what happened to the file
     try:
-        target = await asyncio.to_thread(_place, row)
+        target = await uio(_place, row)
     except FileNotFoundError:
         _end(c, row["id"], "aborted", "the partial file disappeared")
         raise HTTPError(410, "upload_lost", "The partial file is gone; start this upload again.")
@@ -856,9 +1002,10 @@ async def _finish(c, u: dict, row: dict, request: Request) -> dict:
         raise HTTPError(409, "upload_lost", "The partial file was changed by something else; start this upload again.")
     except PermissionError:
         raise HTTPError(403, "read_only_folder", _api().READ_ONLY_MESSAGE)
-    if not _same_place(target, row["real_dir"], row["file_id"]) or not c.path_ok(u, str(target), write=True):
+    if not await _share_io(u)(_same_place, target, row["real_dir"], row["file_id"]) or \
+            not await _share_io(u)(c.path_ok, u, str(target), True):
         # the folder was swapped for a link during the rename: the file is not kept where it landed
-        await asyncio.to_thread(_discard, str(target), row["file_id"])
+        await uio(_discard, str(target), row["file_id"])
         _end(c, row["id"], "aborted", "the folder changed while the file was being finished")
         log.warning("upload: the folder %s changed while an upload of %s was finished; the file was removed", d,
                     u["username"])
@@ -869,11 +1016,15 @@ async def _finish(c, u: dict, row: dict, request: Request) -> dict:
     mtime_ns = None
     if folder:     # assessment F-5: the finished file is read once - it must be exactly the bytes that arrived
         try:
-            disk, disk_size, mtime_ns = await files.heavy(_hash_finished, target, row["file_id"], who=u["id"])
+            # loop 3 round 1 (CWE-770): on a share the whole-file read runs through the share gate (uio), never in
+            # the Files pool with no share slot; a local folder keeps the Files pool and its per-person limit
+            on_share = pol.is_unc_path(str(row.get("dir") or ""))
+            disk, disk_size, mtime_ns = await (uio(_hash_finished, target, row["file_id"]) if on_share else
+                                               files.heavy(_hash_finished, target, row["file_id"], who=u["id"]))
         except (_Swapped, OSError):
             disk, disk_size = "", -1
         if not sha or disk != sha or disk_size != int(row["size"]):
-            await asyncio.to_thread(_discard, str(target), row["file_id"])
+            await uio(_discard, str(target), row["file_id"])
             _end(c, row["id"], "aborted", "the file changed on the server while it was uploaded")
             log.warning("upload: %s in %s (by %s) is not the file that was uploaded; it was not kept", target.name,
                         d, u["username"])
@@ -883,14 +1034,14 @@ async def _finish(c, u: dict, row: dict, request: Request) -> dict:
                     ok=False)
             raise HTTPError(409, "upload_changed", "The file was changed on the server while it was being uploaded, "
                                                    "so it was not kept. Upload it again.")
-    _set_hidden(target, False)
+    await uio(_set_hidden, target, False)      # security round 2: an SMB round trip on a share
     now = time.time()
     mime = row["mime"] or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
     n = c.db.execute_count("UPDATE uploads SET state='done', path=?, partial='', received=?, mime=?, completed_at=?, "
                            "updated_at=? WHERE id=? AND state='open'",
                            (str(target), row["size"], mime, now, now, row["id"]))
     if n == 0:     # cancelled while it was being renamed
-        await asyncio.to_thread(_discard, str(target), row["file_id"])
+        await uio(_discard, str(target), row["file_id"])
         raise HTTPError(409, "upload_cancelled", "The upload was cancelled")
     if folder:     # spec 041: a file of the Files page - in no chat, audited with its SHA-256
         c.db.execute("UPDATE uploads SET sha256=?, mtime_ns=? WHERE id=?", (sha, mtime_ns, row["id"]))

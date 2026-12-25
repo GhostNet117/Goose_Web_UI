@@ -1599,7 +1599,7 @@ def test_the_self_test_believes_what_it_sees(monkeypatch):
     monkeypatch.setattr(sb, "delete_container", lambda name: True)
     monkeypatch.setattr(sb, "dismiss", lambda sid, desktop="": [])
     monkeypatch.setattr(sb, "allowed", lambda path, sids, right: True)
-    py = r"C:\py\python.exe"
+    py = r"C:\py\python.exe" if sys.platform == "win32" else "/py/python.exe"     # a path in this system's form
     monkeypatch.setattr(sb, "session_info", lambda: {"session": 0, "windowStation": "Service-0x0-1a2b3$", "desktop": "Default",
                                                      "interactive": False, "build": 20348,
                                                      "windowStationLetsContainersIn": False, "desktopLetsContainersIn": False})
@@ -1642,7 +1642,7 @@ def test_the_self_test_believes_what_it_sees(monkeypatch):
     res = sb.selftest(py)
     ok, text = sb.selftest_text(res)
     assert not ok and "were not tried" in text and "says nothing about a member's agent" in text
-    assert undone == [os.path.realpath(r"C:\py")]       # a grant that failed half-way is taken off as well (S-7)
+    assert undone == [os.path.realpath(os.path.dirname(py))]   # a grant that failed half-way is taken off as well (S-7)
     for none in ("", None):
         res = sb.selftest(none or "")
         assert not res["ok"] and "no Python was given" in sb.selftest_text(res)[1]

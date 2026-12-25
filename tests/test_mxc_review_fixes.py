@@ -15,7 +15,7 @@ import pytest
 
 from goose_web import egress as eg
 from goose_web import mxc
-from goose_web.config import DEFAULTS, IS_WINDOWS, Settings, _deep_merge, sandbox_config_problems, sandbox_on
+from goose_web.config import DEFAULTS, IS_LINUX, IS_WINDOWS, Settings, _deep_merge, sandbox_config_problems, sandbox_on
 
 WIN = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only")
 
@@ -311,13 +311,14 @@ def test_mx7_a_sandbox_enabled_typo_fails_closed(tmp_path):
         s = settings(tmp_path, enabled=v)
         assert sandbox_on(s) is True, v
         assert any("sandbox.enabled" in p for p in sandbox_config_problems(s)), v
-    for v, want in (("auto", IS_WINDOWS), (None, IS_WINDOWS), ("", IS_WINDOWS), (True, True), ("false", False),
+    auto = IS_WINDOWS or IS_LINUX         # spec 048: auto = on where MXC runs (wxc-exec on Windows, lxc-exec on Linux)
+    for v, want in (("auto", auto), (None, auto), ("", auto), (True, True), ("false", False),
                     ("off", False), ("No", False), (0, False), (1, True), (" ON ", True), (False, False)):
         s = settings(tmp_path, enabled=v)
         assert sandbox_on(s) is want, v
         assert not any("sandbox.enabled" in p for p in sandbox_config_problems(s)), v
     s = Settings(_deep_merge(DEFAULTS, {"paths": {"profiles_root": str(tmp_path / "p")}}), None)   # key not set
-    assert sandbox_on(s) is IS_WINDOWS and sandbox_config_problems(s) == []
+    assert sandbox_on(s) is auto and sandbox_config_problems(s) == []
 
 
 async def test_mx7_a_member_worker_with_the_typo_does_not_start(tmp_path, monkeypatch):
@@ -370,7 +371,6 @@ def test_mx8_a_file_next_to_the_executor_stops_every_launch(tmp_path, monkeypatc
     monkeypatch.undo()
     # availability says so (Admin > System, sandbox status) ...
     monkeypatch.setattr(mxc, "AVAILABILITY", mxc.Availability())
-    monkeypatch.setattr(mxc, "IS_WINDOWS", True)
     monkeypatch.setattr(mxc, "windows_build", lambda: (26100, 9974))
     st = mxc.availability(s, refresh=True)
     assert not st["available"] and "userenv.dll" in st["reason"]
@@ -378,7 +378,7 @@ def test_mx8_a_file_next_to_the_executor_stops_every_launch(tmp_path, monkeypatc
     from tests.test_mxc import _fake_package
     tgz = _fake_package(tmp_path, monkeypatch, exe=exe.read_bytes())
     mxc.install(s, file=str(tgz), if_missing=True, log=lambda m: None, signature=lambda p: SIGNED)
-    assert sorted(p.name for p in vdir.iterdir()) == ["install.json", "wxc-exec.exe"]
+    assert sorted(p.name for p in vdir.iterdir()) == ["install.json", mxc.MXC_PIN["exe"]]
 
 
 def test_mx8_probe_runs_only_a_verified_executor(tmp_path, monkeypatch):

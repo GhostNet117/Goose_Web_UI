@@ -57,7 +57,8 @@ def test_shipped_patterns_are_bounded_and_linear():
         t = time.perf_counter()
         G.evaluate_tool_rules(ctx, "developer__shell", "", {"command": s})
         G.evaluate_tool_rules(ctx, "splunk__search", "", {"query": s})
-        assert time.perf_counter() - t < 4.0, w   # was 43-307 s per regex (reports A and D); ~1 s on an N100
+        # ~1 s on an N100, 4-5 s on a 2-vCPU VM; the regression was 43-307 s per regex (reports A and D)
+        assert time.perf_counter() - t < 10.0, w
 
 
 @pytest.mark.parametrize("p", [r"^(\w+\s?)*$", r"(a+)+b", r"(.*,)*x", r"(?:x|y+)*z", r"((ab)*c)+"])
@@ -662,17 +663,24 @@ def test_plugins_in_a_shared_folder_are_refused_even_with_allow_shell(tmp_path):
     _plugin(ws, "mine")
     shell = {**ANYCHAT, "allow_shell": True}
     roots = [str(ws), str(teamdir)]
+    # SD-5: the folder written another way - trailing spaces are a Win32 alias; elsewhere "/." (abspath folds it)
+    alias = str(teamdir) + "  " if sys.platform == "win32" else str(teamdir) + "/."
     with pytest.raises(pol.Denied, match="shared folder"):
         pol.check("session/new", {"cwd": str(teamdir)}, is_admin=False, policy=shell, roots=roots)
     with pytest.raises(pol.Denied, match="shared folder"):
-        pol.check("session/new", {"cwd": str(teamdir) + "  "}, is_admin=False, policy=shell, roots=roots)  # SD-5
+        pol.check("session/new", {"cwd": alias}, is_admin=False, policy=shell, roots=roots)  # SD-5
     pol.check("session/new", {"cwd": str(ws)}, is_admin=False, policy=shell, roots=roots)          # own workspace
     with pytest.raises(pol.Denied, match="allow_shell"):
         pol.check("session/new", {"cwd": str(ws)}, is_admin=False, policy=ANYCHAT, roots=roots)
 
 
 def test_session_cwd_is_forwarded_in_canonical_form(tmp_path):
-    p = {"cwd": str(tmp_path) + " ", "additionalDirectories": [str(tmp_path) + "\\.\\"]}
+    # SD-5: a trailing space and "\.\" are Win32 aliases of the folder; elsewhere "/." and "//./" (abspath folds them)
+    if sys.platform == "win32":
+        cwd, extra = str(tmp_path) + " ", str(tmp_path) + "\\.\\"
+    else:
+        cwd, extra = str(tmp_path) + "/.", str(tmp_path) + "//./"
+    p = {"cwd": cwd, "additionalDirectories": [extra]}
     pol.check("session/new", p, is_admin=True, policy={}, roots=[])
     assert p["cwd"] == str(tmp_path) and p["additionalDirectories"] == [str(tmp_path)]
 

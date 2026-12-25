@@ -58,8 +58,12 @@ def test_sandbox_default_is_auto(monkeypatch):
             return self.v
     assert cfgmod.DEFAULTS["sandbox"]["enabled"] == "auto"
     monkeypatch.setattr(cfgmod, "IS_WINDOWS", True)
+    monkeypatch.setattr(cfgmod, "IS_LINUX", False)
     assert cfgmod.sandbox_on(S("auto")) is True and cfgmod.sandbox_on(S(False)) is False
     monkeypatch.setattr(cfgmod, "IS_WINDOWS", False)
+    monkeypatch.setattr(cfgmod, "IS_LINUX", True)              # spec 048: Linux has MXC too (lxc-exec + bubblewrap)
+    assert cfgmod.sandbox_on(S("auto")) is True and cfgmod.sandbox_on(S(False)) is False
+    monkeypatch.setattr(cfgmod, "IS_LINUX", False)             # elsewhere (macOS) there is no backend: auto is off
     assert cfgmod.sandbox_on(S("auto")) is False and cfgmod.sandbox_on(S(True)) is True
     assert cfgmod.sandbox_on(S("off")) is False and cfgmod.sandbox_on(S("true")) is True
 

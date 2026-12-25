@@ -1,5 +1,5 @@
 // Sidebar: brand, new chat, search, herd summary, nav, sessions grouped by working folder.
-import { h, btn, iconBtn, menu, relTime, debounce, kbd, toast, toastError, confirmDialog, promptDialog, input } from '../ui.js';
+import { h, btn, iconBtn, menu, relTime, debounce, kbd, toast, toastError, confirmDialog, promptDialog, input, isMac } from '../ui.js';
 import { icon, logo } from '../icons.js';
 import { store, bus, policy } from '../store.js';
 import { router } from '../router.js';
@@ -86,7 +86,9 @@ export function renderSidebar(ctx) {
     const active = r.view === 'chat' && r.args[0] === s.sessionId;
     const chat = peekChat(s.sessionId);
     const st = runningElsewhere(s.sessionId) ? 'elsewhere' : statusFor(s.sessionId) || (chat && chat.running ? 'working' : null) || (elsewhereDoneFor(s.sessionId) ? 'done' : null);
-    const more = iconBtn('more', 'Chat actions', (e) => { e.preventDefault(); e.stopPropagation(); rowMenu(more, s); }, { size: 'sm', class: 'row-more' });
+    // SYS-14: a real <button> in the tab order, named after its chat (the CSS keeps it focusable, never display:none)
+    const more = iconBtn('more', 'Actions for ' + sessionTitle(s), (e) => { e.preventDefault(); e.stopPropagation(); rowMenu(more, s); }, { size: 'sm', class: 'row-more' });
+    more.setAttribute('aria-haspopup', 'menu');
     return h('a', {
       class: ['srow', active ? 'active' : '', isArchived(s) ? 'archived' : ''], href: '#/chat/' + encodeURIComponent(s.sessionId), role: 'treeitem', title: sessionTitle(s) + '\n' + (s.cwd || ''),
     }, h('span', { class: 'sdot s-' + (st || 'none') + (st === 'working' || st === 'needs_you' || st === 'elsewhere' ? ' pulse' : ''), title: st === 'elsewhere' ? 'Working elsewhere (read-only here)' : st === 'error' ? ((agentFor(s.sessionId) || {}).error || 'Error') : null }), h('span', { class: 'srow-title' }, sessionTitle(s)),
@@ -177,7 +179,7 @@ export function renderSidebar(ctx) {
     if (!nodes.length) {
       if (sessionsState.loading) nodes.push(h('div', { class: 'skel-wrap' }, ...Array.from({ length: 6 }, (_, i) => h('div', { class: 'skel', style: { width: (55 + ((i * 29) % 40)) + '%' } }))));
       else if (sessionsState.error) nodes.push(h('div', { class: 'side-empty' }, 'Could not load chats. ', h('button', { type: 'button', class: 'linkbtn', onclick: () => loadSessions() }, 'Retry')));
-      else nodes.push(h('div', { class: 'side-empty' }, sessionsState.query ? 'No chats match “' + sessionsState.query + '”' : 'No chats yet. Start one!'));
+      else nodes.push(h('div', { class: 'side-empty' }, sessionsState.query ? 'No chats match “' + sessionsState.query + '”' : 'No chats yet. Use New chat to start one.'));
     }
     if (sessionsState.loading && nodes.length && sessionsState.items.size) nodes.push(h('div', { class: 'side-more' }, h('span', { class: 'spinner' }), ' Loading…'));
     else if (sessionsState.nextCursor) nodes.push(h('button', { type: 'button', class: 'side-more linkbtn', onclick: () => loadMore() }, 'Load more'));
@@ -194,7 +196,7 @@ export function renderSidebar(ctx) {
     else if (c === 'open' && up === 'starting') { label = 'Goose starting…'; cls = 'warn'; }
     else if (c === 'open' && up === 'down') { label = 'Goose down'; cls = 'err'; }
     connPill.className = 'conn-pill conn-' + cls;
-    connPill.title = c === 'open' ? 'Gateway connected; Goose ' + up : 'Click to retry now';
+    connPill.title = c === 'open' ? 'Connected to Goose Web. Your Goose agent: ' + ({ ready: 'running', starting: 'starting', down: 'not running' }[up] || up || 'unknown') : 'Click to retry now';
     connPill.replaceChildren(h('span', { class: 'conn-dot' }), h('span', null, label));
   };
 
@@ -226,7 +228,9 @@ export function renderSidebar(ctx) {
       iconBtn('x', 'Close sidebar', () => ctx.toggleSidebar(false), { class: 'only-mobile' })),
     h('div', { class: 'side-actions' },
       btn('New chat', () => router.go('/new'), { icon: 'plus', variant: 'primary', class: 'side-new', title: 'New chat (Alt+N)' }),
-      iconBtn('command', 'Command palette (Ctrl+K)', () => ctx.openPalette())),
+      // GL-2: the Mac command glyph only on a Mac; "Ctrl K" keys everywhere else
+      isMac() ? iconBtn('command', 'Command palette (\u2318K)', () => ctx.openPalette())
+        : btn(kbd('Ctrl', 'K'), () => ctx.openPalette(), { variant: 'ghost', title: 'Command palette (Ctrl+K)', class: 'side-palette' })),
     herdBox,
     navEl,
     h('div', { class: 'side-search-row' }, search, filterBtn),

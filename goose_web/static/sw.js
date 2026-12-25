@@ -1,5 +1,5 @@
 // Goose Web service worker: caches the app shell only. Never caches /api/* or /ws.
-const VERSION = 'gw-shell-v37';
+const VERSION = 'gw-shell-v46';   // UX feel pass (2026-12-24): motion tokens, press feedback, scroll shadows, toast coalescing (app.css, ui.js)
 const SHELL = [
   '/',
   '/manifest.webmanifest',
@@ -11,6 +11,7 @@ const SHELL = [
   '/static/vendor/purify.es.mjs',
   '/static/vendor/highlight.min.js',
   '/static/vendor/qrcode.esm.js',
+  '/static/vendor/fonts/InterVariable-latin.woff2',
   '/static/js/app.js',
 ];
 

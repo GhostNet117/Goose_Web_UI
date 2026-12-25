@@ -32,6 +32,7 @@ and change is audited (files.*), which also reaches activity.jsonl and so the SI
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import hashlib
 import logging
@@ -52,9 +53,10 @@ from starlette.responses import FileResponse, Response
 from starlette.routing import Route
 
 from . import policy as pol
-from . import security
-from .context import HTTPError, body_json
-from .uploads import PARTIAL_PREFIX, _set_hidden, file_ident, is_link
+from . import security, shareio
+from . import winshare
+from .context import HTTPError, body_json, share_release, share_thread
+from .uploads import PARTIAL_PREFIX, _set_hidden, file_ident, is_link, same_ident
 
 log = logging.getLogger("goose_web")
 
@@ -182,10 +184,18 @@ def is_recycle_name(name: Any) -> bool:
 def has_recycle_component(path: Any) -> bool:
     """True if `path` has a recycle folder component, as written or resolved (8.3 names, links). Fails closed."""
     cands = [str(path or "")]
-    try:
-        cands.append(os.path.realpath(cands[0]))
-    except (OSError, ValueError, RuntimeError):
-        return True
+    if security.is_unc_path(cands[0]):
+        # security round 2 (CWE-770): a network path is resolved the bounded way (policy._real: a known location
+        # only, one time budget, never on the event loop) - not resolvable = refused
+        r = pol._real(cands[0])
+        if r is None:
+            return True
+        cands.append(r)
+    else:
+        try:
+            cands.append(os.path.realpath(cands[0]))
+        except (OSError, ValueError, RuntimeError):
+            return True
     for cand in cands:
         rest = os.path.splitdrive(cand)[1]
         if any(is_recycle_name(part) for part in rest.replace("/", "\\").split("\\")):
@@ -208,10 +218,24 @@ def _within(path: Any, root: Any) -> bool:
 
 
 def _real(p: Any) -> str:
+    if security.is_unc_path(str(p or "")):
+        # spec 051: a network path only inside a known network location, bounded in time (policy._real_unc, A-12)
+        r = pol._real(str(p))
+        return os.path.normcase(r) if r else ""
     try:
         return os.path.normcase(os.path.realpath(str(p)))
     except (OSError, ValueError, RuntimeError):
         return ""
+
+
+def _real_top(p: Any) -> str:
+    """A CONFIGURED folder (a location, a team's folder) as it resolves - a network location lexically, in its
+    canonical form (spec 051: listing folders never opens an SMB connection; the path being accessed is resolved
+    with _real)."""
+    if security.is_unc_path(str(p or "")):
+        canon = pol.network_location(p)
+        return os.path.normcase(os.path.normpath(canon)) if canon else ""
+    return _real(p)
 
 
 def _arg_path(raw: Any) -> str:
@@ -234,6 +258,36 @@ def _check(c, u: dict, path: str, write: bool = False) -> Path:
         if e.code == "path_forbidden":
             raise HTTPError(403, "denied", e.message)
         raise
+
+
+_io = pol.off_loop_for_network      # security round 1: fn(*args) in a worker thread when a path is on a share
+
+
+def _net(*paths: Any) -> bool:
+    return any(p and security.is_unc_path(str(p)) for p in paths)
+
+
+async def _acheck(c, u: dict, path: str, write: bool = False) -> Path:
+    """_check for a request handler. Security round 1 (CWE-400): a network path is checked in a worker thread - its
+    checks may wait on SMB (reachability, link resolution), which must never stall the event loop every user
+    shares. A local path is checked as before."""
+    if _net(path):
+        return await share_thread(u, _check, c, u, path, write)     # rounds 2-5: a few per person at once (429)
+    return _check(c, u, path, write)
+
+
+async def _apath_ok(c, u: dict, path: str, write: bool = False) -> bool:
+    """c.path_ok for a request handler: in a worker thread for a network path (security round 1)."""
+    if _net(path):
+        return await share_thread(u, c.path_ok, u, path, write)
+    return c.path_ok(u, path, write)
+
+
+async def _apin(c, u: dict, src: Path, dest_dir: Any, dest_real: str = "") -> "_Pin":
+    """_pin for a request handler: in a worker thread when a path is on a share (security round 1)."""
+    if _net(src, dest_dir):
+        return await share_thread(u, _pin, c, u, src, dest_dir, dest_real)
+    return _pin(c, u, src, dest_dir, dest_real)
 
 
 def clean_name(raw: Any) -> str:
@@ -265,17 +319,40 @@ def locations(c, u: dict, policy: dict) -> list[dict]:
         native = c.profiles.is_native(u)
         out = [{"path": ws, "label": "Home" if native else "My workspace", "kind": "home" if native else "workspace",
                 "access": "write"}]
-        return out + [{"path": d, "label": d.rstrip("\\") or d, "kind": "drive", "access": "write"} for d in _drives()]
+        out += [{"path": d, "label": d.rstrip("\\") or d, "kind": "drive", "access": "write"} for d in _drives()]
+        # spec 051: the teams' network locations (an administrator reaches a share only through one of them)
+        labels = _all_labels(c)
+        return out + [{"path": r, "label": pol.root_label(labels, r) or _share_label(r), "kind": "network",
+                       "access": "write", **({"noCwd": True} if os.name == "nt" else {})} for r in c.network_roots()]
     c.profiles.ensure_layout(u)
     team_folder = policy.get("team_folder")
     team_name = str((policy.get("team") or {}).get("name") or "")
     ro = set(c.read_roots_for(u, policy))
     out = []
+    labels = policy.get("root_labels") or {}
     for i, r in enumerate(c.roots_for(u, policy)):
-        kind = "workspace" if i == 0 else "team" if r == team_folder else "extra"
+        kind = "workspace" if i == 0 else "team" if r == team_folder else \
+            "network" if security.is_unc_path(r) else "extra"
+        # spec 051 FR-010: the name the administrator gave the location, else the folder's (or share's) name
         label = ("My workspace" if kind == "workspace" else f"{team_name} team folder" if kind == "team" else
-                 os.path.basename(r.rstrip("\\/")) or r)
-        out.append({"path": r, "label": label, "kind": kind, "access": "read" if r in ro else "write"})
+                 pol.root_label(labels, r) or (_share_label(r) if kind == "network" else
+                                               os.path.basename(r.rstrip("\\/")) or r))
+        out.append({"path": r, "label": label, "kind": kind, "access": "read" if r in ro else "write",
+                    **({"noCwd": True} if kind == "network" and os.name == "nt" else {})})
+    return out
+
+
+def _share_label(r: str) -> str:
+    """'share' or 'folder (share)' for a network location without a name."""
+    parts = (pol.network_location(r) or r)[2:].split("\\")
+    return parts[-1] if len(parts) <= 2 else f"{parts[-1]} ({parts[1]})"
+
+
+def _all_labels(c) -> dict:
+    out: dict = {}
+    for t in c.db.query("SELECT policy FROM teams"):
+        tp = t["policy"] if isinstance(t["policy"], dict) else {}
+        out.update(pol.clean_root_labels(tp.get("root_labels")))
     return out
 
 
@@ -283,7 +360,26 @@ class _Tops(list):
     """The top folders (as configured) with what each resolves to."""
     def __init__(self, paths: list[str]) -> None:
         super().__init__(dict.fromkeys(paths))
-        self.real = {r for r in (_real(t) for t in self) if r}
+        self.real = {r for r in (_real_top(t) for t in self) if r}
+
+
+def _stored_tops(p: dict) -> list[str]:
+    """The locations (read and write) of a stored team policy or person's overrides as tops. A network location counts
+    in its lexical canonical form WHATEVER usable_root says at the moment (security loop 4 round 1, CWE-636: a failed
+    name lookup makes a network location unusable for a while - its top must stay protected, as deny_list keeps a
+    network deny); a local one when usable_root takes it, as before. A network top the caller cannot write makes
+    _location_of / _acheck refuse (fail closed)."""
+    out: list[str] = []
+    for k in ("allowed_roots", "read_roots"):
+        for r in p.get(k) or []:
+            if not isinstance(r, str) or "\x00" in r:
+                continue
+            net = pol.network_location(r) if security.is_unc_path(r) else ""
+            if net:
+                out.append(str(net))
+            elif os.path.isabs(r) and pol.usable_root(r):
+                out.append(r)
+    return out
 
 
 def _tops(c, u: dict, policy: dict) -> _Tops:
@@ -303,15 +399,14 @@ def _tops(c, u: dict, policy: dict) -> _Tops:
                 tops.append(tf)
         except Exception:
             pass
-        tops += [str(r) for k in ("allowed_roots", "read_roots") for r in tp.get(k) or []
-                 if isinstance(r, str) and os.path.isabs(r) and not security.is_unc_path(r)]
+        # spec 051: a network location is a top too (never renamed, moved or deleted; its own recycle folder)
+        tops += _stored_tops(tp)
     # every person's extra folders and workspace too: nobody moves or deletes one (or the profile folder or the
     # profiles root holding it) from the Files page, and what an administrator deletes in one lands in its own
     # recycle folder
     for m in c.db.users():
         ov = m.get("policy_overrides") if isinstance(m.get("policy_overrides"), dict) else {}
-        tops += [str(r) for k in ("allowed_roots", "read_roots") for r in ov.get(k) or []
-                 if isinstance(r, str) and os.path.isabs(r) and not security.is_unc_path(r)]
+        tops += _stored_tops(ov)
         try:
             tops.append(str(c.profiles.workspace(m)))
         except Exception:
@@ -324,10 +419,26 @@ def _tops(c, u: dict, policy: dict) -> _Tops:
 def _location_of(path: Any, tops: list[str]) -> str | None:
     """The deepest top folder `path` lies in."""
     best = None
+    net = security.is_unc_path(str(path))
+    # security round 5 (CWE-41): on a share, the path as it resolves too (long names for an 8.3 alias) - off the loop
+    real = _real(path) if net else ""
     for t in tops:
-        if _within(path, t) and (best is None or len(_norm(t)) > len(_norm(best))):
+        # security round 4 (CWE-41): a share top is matched by its server's identity too (another name of the
+        # server - an address, a short name - is the same top); an unknown address counts as the same (fail closed)
+        unc_top = net and security.is_unc_path(str(t))
+        inside = _within(path, t) or (unc_top and (pol.unc_contains(t, path) or (real and pol.unc_contains(t, real))))
+        if inside and (best is None or _depth(t) > _depth(best)):
             best = t
     return best
+
+
+def _depth(t: Any) -> int:
+    """How many folders deep a top is (server and share count for a network one) - the deepest top that holds a
+    path is its location; two spellings of one server have different lengths, so the length is no measure."""
+    canon = pol.network_location(t) if security.is_unc_path(str(t)) else ""
+    if canon:
+        return len(canon[2:].split("\\"))
+    return len([x for x in _norm(t).replace("/", "\\").split("\\") if x])
 
 
 def _is_top(path: Any, tops: list[str]) -> bool:
@@ -335,12 +446,19 @@ def _is_top(path: Any, tops: list[str]) -> bool:
     n = _norm(path)
     if any(n == _norm(t) or _within(t, path) for t in tops):
         return True
+    if security.is_unc_path(str(path)) and any(security.is_unc_path(str(t)) and pol.unc_contains(path, t)
+                                                for t in tops):
+        return True       # security round 4 (CWE-41): a share top (or one inside) by another name of its server
     try:
         if is_link(os.lstat(path)):
             return False      # a link to a top folder is only a link: renaming or deleting it leaves the folder
     except (OSError, ValueError):
         return False
     r = _real(path)
+    if not r and security.is_unc_path(str(path)):
+        return True     # security round 2: a share path that cannot be resolved may be a top folder by another name
+    if r and security.is_unc_path(r) and any(security.is_unc_path(str(t)) and pol.unc_contains(r, t) for t in tops):
+        return True     # security round 5 (CWE-41): as it resolves (an 8.3 alias), by its server's identity too
     reals = getattr(tops, "real", None)
     if reals is None:
         reals = {x for x in (_real(t) for t in tops) if x}
@@ -447,9 +565,188 @@ def _text_kind(head: bytes) -> str | None:
     return "text" if controls <= len(body) // 100 else None
 
 
+def _same_share(a: Any, b: Any) -> bool:
+    """Two network paths on the same server and share, as written (case-folded) - the rule policy._real_unc keeps."""
+    x, y = pol.network_location(str(a)), pol.network_location(str(b))
+    return bool(x and y) and pol._plain_path(x).split("\\")[2:4] == pol._plain_path(y).split("\\")[2:4]
+
+
+def open_checked(p: Any, mode: str = "rb"):
+    """open() for a file Goose Web reads itself. Security round 6 (CWE-367): on a share, the OPEN handle must still be
+    on the server and share that were checked - a DFS referral or a redirect the share's server sends for this very
+    open (not for the check's open before it) is refused. A local file is opened as before. Security loop 2: on
+    Windows through a verified handle (winshare.open_verified - where it is AND where it physically is, a DFS
+    referral's target, on the checked server and share)."""
+    if mode == "rb" and _share_here(p):
+        fd = winshare.fd_of(winshare.open_verified(str(p), expect=lambda fp: _same_share(fp, p)))
+        try:
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+    f = open(p, mode)
+    if security.is_unc_path(str(p)):
+        try:
+            final = security.final_path(f.fileno())
+            if not final or not _same_share(final, p):
+                raise winshare.SentElsewhere(f"the share sent {p} to another place ({final or 'unknown'})")
+        except BaseException:
+            f.close()
+            raise
+    return f
+
+
 def _read_head(p: Path, n: int = HEAD_BYTES) -> bytes:
-    with open(p, "rb") as f:
+    with open_checked(p) as f:
         return f.read(n)
+
+
+# ---------------------------------------------------------------------- share folders listed through a handle
+SHARE_LIST_MAX = 50_000       # entries of one share folder held at once by a walk (a listing asks for fewer)
+
+
+def _share_here(p: Any) -> bool:
+    """A network folder whose listing goes through a verified handle (winshare; Windows - a share mounted on Linux is
+    a local path)."""
+    return os.name == "nt" and security.is_unc_path(str(p))
+
+
+def _share_base(final: str, p: Any) -> str | None:
+    """A share folder's final path (its handle's) in the form policy._real_unc gives - the base a listing's names are
+    compared under against the deny list - or None when it is not on the checked server and share."""
+    r = os.path.normpath(final)
+    if not security.is_unc_path(r) or not _same_share(r, p):
+        return None
+    return r.lower() if sys.platform == "win32" else r
+
+
+class _ShareEntry:
+    """One entry of a share folder listed through the folder's verified handle (winshare.list_dir) - the parts of
+    os.DirEntry the listings use. stat() is the entry's own data from that listing: a link's own, never followed and
+    never a second lookup by name (security finding R6-3, CWE-367)."""
+    __slots__ = ("name", "path", "_st", "_dir")
+
+    def __init__(self, folder: str, e: dict) -> None:
+        self.name = e["name"]
+        # loop 2 round 3 (CWE-41): joined as text - os.path.join would let a name with a drive replace the folder
+        self.path = folder.rstrip("\\/") + "\\" + e["name"]
+        attrs = e["attributes"]
+        self._dir = bool(e["is_dir"])
+        if e["is_reparse"] and e["reparse_tag"] == winshare.IO_REPARSE_TAG_SYMLINK:
+            mode = stat.S_IFLNK
+        else:
+            mode = (stat.S_IFDIR | 0o111) if self._dir else stat.S_IFREG
+        mode |= 0o444 if attrs & stat.FILE_ATTRIBUTE_READONLY else 0o666
+
+        def f(ns: int) -> float:
+            s, rest = divmod(ns, 10 ** 9)
+            return s + rest * 1e-9
+        at, mt, ct = e["atime_ns"], e["mtime_ns"], e["ctime_ns"]
+        self._st = os.stat_result(
+            (mode, e["file_id"], 0, 1, 0, 0, e["size"], at // 10 ** 9, mt // 10 ** 9, ct // 10 ** 9),
+            {"st_atime": f(at), "st_mtime": f(mt), "st_ctime": f(ct), "st_atime_ns": at, "st_mtime_ns": mt,
+             "st_ctime_ns": ct, "st_birthtime": f(ct), "st_birthtime_ns": ct, "st_file_attributes": attrs,
+             "st_reparse_tag": e["reparse_tag"]})
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return self._dir
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return not self._dir
+
+    def is_symlink(self) -> bool:
+        return stat.S_ISLNK(self._st.st_mode)
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        return self._st
+
+    def inode(self) -> int:
+        return self._st.st_ino
+
+
+def _share_entries(folder: str, limit: int) -> tuple[list[_ShareEntry], str | None]:
+    """A share folder listed through its verified handle (security finding R6-3, CWE-367): opened ONCE - the handle
+    must be on the server and share that were checked, else winshare.SentElsewhere - and listed through that very
+    handle, at most `limit` entries. Also the folder's final path as _share_base gives it (None: nothing comparable,
+    the caller lists nothing). Blocking (SMB)."""
+    seen: list[str] = []
+
+    def expect(fp: str) -> bool:
+        seen.append(fp)
+        return _same_share(fp, folder)
+    with winshare.held(winshare.open_verified(folder, expect=expect, directory=True)) as h:
+        # loop 2 round 2 (CWE-41): seen[0] is the open's normalised FINAL path (expect is asked again for the
+        # physical name, which keeps the caller's spelling - an 8.3 alias would slip past the lexical deny list)
+        return [_ShareEntry(folder, e) for e in winshare.list_dir(h, limit=limit)], _share_base(seen[0], folder)
+
+
+def scan_checked(p: Any, limit: int):
+    """os.scandir(p) for a listing - but a network folder on Windows is listed through its verified handle
+    (_share_entries, at most `limit` entries). A context manager giving the entries' iterator, like os.scandir;
+    `.base` on the result is the share folder's deny-list base (None for a local folder)."""
+    if _share_here(p):
+        entries, base = _share_entries(str(p), limit)
+        return _Listed(entries, base)
+    return os.scandir(p)
+
+
+class _Listed:
+    """scan_checked's answer for a share folder: an os.scandir-like context manager over entries already read."""
+
+    def __init__(self, entries: list, base: str | None) -> None:
+        self.entries, self.base = entries, base
+
+    def __enter__(self):
+        return iter(self.entries)
+
+    def __iter__(self):                  # os.scandir's object is iterated directly too (_walk)
+        return iter(self.entries)
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+
+def stat_checked(p: Any) -> os.stat_result:
+    """os.stat(p) - for a share item from its verified handle (_share_stat; loop 2 round 3, CWE-367)."""
+    return _share_stat(p) if _share_here(p) else os.stat(p)
+
+
+def is_file_checked(p: Any) -> bool:
+    """Path.is_file - for a share item from its verified handle (False when it is not on the checked share)."""
+    try:
+        return stat.S_ISREG(stat_checked(p).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _share_stat(p: Any) -> os.stat_result:
+    """os.stat of a share item (a file or a folder) taken from one handle verified to be - where it is and where it
+    physically is - on the checked server and share (winshare.SentElsewhere otherwise). Blocking (SMB)."""
+    fd = winshare.fd_of(winshare.open_verified(str(p), expect=lambda fp: _same_share(fp, p), directory=None))
+    try:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def _open_share_file(p: Any):
+    """A share file for a download: opened ONCE through a verified handle (winshare.open_verified - on the checked
+    server and share, else winshare.SentElsewhere; a folder: IsADirectoryError) as a binary file object, with its
+    stat taken from that very handle. Blocking (SMB)."""
+    fd = winshare.fd_of(winshare.open_verified(str(p), expect=lambda fp: _same_share(fp, p)))
+    try:
+        f = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise IsADirectoryError(str(p))
+        return f, st
+    except BaseException:
+        f.close()
+        raise
 
 
 def _decode_text(data: bytes, kind: str) -> str:
@@ -463,7 +760,7 @@ def _decode_text(data: bytes, kind: str) -> str:
 # ---------------------------------------------------------------------- what is known about a file
 def _hash_file(path: str) -> tuple[str, int, float, int, bool]:
     """SHA-256 of a regular file: (hex, size, mtime, mtime in ns, unchanged while read)."""
-    with open(path, "rb") as f:
+    with open_checked(path) as f:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise IsADirectoryError(path)
@@ -508,7 +805,7 @@ def _known(c, items: list[dict]) -> None:
             st = os.lstat(x["path"])
         except OSError:
             continue
-        if r["file_id"] and file_ident(st) != r["file_id"]:
+        if r["file_id"] and not same_ident(r["file_id"], st, x["path"]):
             continue        # another file with that name now
         x["uploadedBy"], x["uploadedAt"] = r["username"], r["completed_at"]
         for k in HASH_KEYS:
@@ -581,7 +878,8 @@ def _repath(c, old: Any, new: Any) -> None:
 # ---------------------------------------------------------------------- moving things (never replacing)
 def _rename_noreplace(src: Any, dst: Any) -> None:
     if os.name == "nt":
-        os.rename(src, dst)        # MoveFileExW without MOVEFILE_REPLACE_EXISTING: never replaces anything
+        # MoveFileExW without MOVEFILE_REPLACE_EXISTING: never replaces anything; a share: the verified handle (R6-3)
+        shareio.rename(src, dst)
         return
     if os.path.lexists(dst):
         raise FileExistsError(errno.EEXIST, "File exists", str(dst))
@@ -600,7 +898,13 @@ def _clear_readonly(func, path, _exc) -> None:
 
 def _remove_tree(p: Any) -> None:
     """Delete a file, a link (never what it points to) or a folder tree (links inside it are removed, not
-    followed)."""
+    followed). On a share every item through its own verified handle (R6-3, shareio.remove_tree)."""
+    if shareio.on_share(p):
+        try:
+            shareio.remove_tree(p)
+        except FileNotFoundError:
+            pass
+        return
     try:
         st = os.lstat(p)
     except FileNotFoundError:
@@ -640,7 +944,9 @@ def _walk(root: str, strict: bool = False):
     while stack:
         d = stack.pop()
         try:
-            it = os.scandir(d)
+            it = scan_checked(d, SHARE_LIST_MAX)        # a share folder: through its verified handle (R6-3)
+            if isinstance(it, _Listed) and len(it.entries) >= SHARE_LIST_MAX:
+                raise OSError(errno.E2BIG, "the share folder holds too many entries to walk", d)
         except FileNotFoundError:
             continue
         except OSError:
@@ -698,8 +1004,8 @@ class _HasLink(Exception):
 
 @dataclass(frozen=True)
 class _Pin:
-    """What was checked: the item's identity (volume:file index; '' when the file system has none) and - resolved,
-    normcase - the folder it is in and the folder it goes to."""
+    """What was checked: the item's identity (uploads.file_ident: volume:file index, on Linux with the file handle;
+    '' when the file system has none) and - resolved, normcase - the folder it is in and the folder it goes to."""
     ident: str
     parent: str
     dest: str
@@ -716,21 +1022,33 @@ def _pin(c, u: dict, src: Path, dest_dir: Any, dest_real: str = "") -> _Pin:
     parent, dest = _real(src.parent), dest_real or _real(dest_dir)
     if not (_resolved_ok(c, u, parent) and _resolved_ok(c, u, dest)):
         raise HTTPError(403, "denied", CHANGED)
-    return _Pin(file_ident(st), parent, dest)
+    return _Pin(file_ident(st, src), parent, dest)
 
 
 def _resolved_ok(c, u: dict, real: str) -> bool:
     """A resolved folder (no links, no `..`) the person may write: inside one of their writable folders as those
     resolve (a team folder may sit behind a junction), never the system folder or a UNC path, and never inside a
     denied folder (spec 048: deny_roots wins over the grant of their parent)."""
-    if not real or security.is_unc_path(real) or c.in_system_dir(real):
+    if not real:
         return False
-    if u["role"] == "admin":
-        return os.path.isabs(real)
-    wr = c.write_roots_for(u)
-    if pol._hits_deny(real, list(getattr(wr, "deny", None) or [])):
+    if security.is_unc_path(real):
+        # spec 051: inside a network location this person may write (an administrator: any team's location) - A-12
+        # still refuses every other network path
+        if not pol._known_location(pol.network_location(real) or ""):
+            return False
+        if pol.network_overlaps_protected(real, c.protected_folders(), contains=False):     # security round 1
+            return False
+        wr = pol.Roots(c.network_roots(), []) if u["role"] == "admin" else c.write_roots_for(u)
+    else:
+        if c.in_system_dir(real):
+            return False
+        if u["role"] == "admin":
+            return os.path.isabs(real)
+        wr = c.write_roots_for(u)
+    # `real` is resolved already: compared as it is (security round 1: one resolution, no second SMB round trip)
+    if pol._hits_deny(real, list(getattr(wr, "deny", None) or []), resolved=pol._norm(real)):
         return False
-    roots = [_real(r) for r in wr]
+    roots = [_real_top(r) for r in wr]
     return any(r and (real == r or real.startswith(r.rstrip("\\/") + os.sep)) for r in roots)
 
 
@@ -771,6 +1089,12 @@ def _hopen(path: Any, access: int, follow: bool, share: int = _SHARE_READ_WRITE)
     if h is None or h == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
+        if security.is_unc_path(str(path)):
+            # security loop 2 round 2 (CWE-367): an item on a share held for a move, copy or delete must also be
+            # PHYSICALLY where its final path says (a DFS referral's target) - the callers compare that final path
+            # with the place that was checked; the physical name cannot be told = refused
+            if not winshare._placed(h, winshare.final_path(h), None):
+                raise winshare.SentElsewhere(f"the share sent {path} to another place")
         return msvcrt.open_osfhandle(h, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     except BaseException:
         k.CloseHandle(h)
@@ -797,16 +1121,12 @@ def _hpath(fd: int) -> str:
 
 
 def _hrename(fd: int, dst: str) -> None:
-    """Rename the held item to `dst` (a full path) - FileRenameInfo, never replacing anything."""
+    """Rename the held item to `dst` (a full path) - FileRenameInfo, never replacing anything. FIX
+    2026-12-24-rename-utf16-length: the name is sized in UTF-16 units (winshare.rename) - sized in code points, a path
+    with two characters outside the BMP failed and one only worked by Windows reading past the buffer."""
+    from . import winshare
     ctypes, msvcrt, wintypes, k = _win()
-    n = len(dst)
-
-    class _RenameInfo(ctypes.Structure):
-        _fields_ = [("replace", wintypes.DWORD), ("root", wintypes.HANDLE), ("length", wintypes.DWORD),
-                    ("name", wintypes.WCHAR * (n + 1))]
-    info = _RenameInfo(0, None, n * 2, dst)
-    if not k.SetFileInformationByHandle(msvcrt.get_osfhandle(fd), 3, ctypes.byref(info), ctypes.sizeof(info)):
-        raise ctypes.WinError(ctypes.get_last_error())
+    winshare.rename(msvcrt.get_osfhandle(fd), dst)
 
 
 def _rename_item(fd: int, dst: str) -> None:
@@ -931,29 +1251,44 @@ def _copy_across(fd: int, origin: str, dfd: int, name: str) -> list[str]:
 def _copy_file(sfd: int, st, dst: str) -> None:
     """The held file `sfd` copied to the new file `dst` (its times and read-only flag too). Blocking."""
     os.lseek(sfd, 0, os.SEEK_SET)
-    out = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0))
+    share = shareio.on_share(dst)
+    out = shareio.create_excl(dst)          # a share: made inside the folder's verified handle (R6-3)
     try:
         while chunk := os.read(sfd, COPY_BLOCK):
             view = memoryview(chunk)
             while len(view):
                 view = view[os.write(out, view):]
+        if share:      # times and the read-only flag through the new file's own handle, never by name
+            shareio.set_times(out, dst, st.st_atime_ns, st.st_mtime_ns, readonly=not st.st_mode & stat.S_IWRITE)
     finally:
         os.close(out)
+    if share:
+        return
     os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
     if not st.st_mode & stat.S_IWRITE:
         os.chmod(dst, stat.S_IREAD)
 
 
+def _names_in(d: str) -> list[str]:
+    """The names in the folder `d` - a share folder listed through its verified handle (security loop 2 round 2,
+    CWE-367); OSError when a share folder holds SHARE_LIST_MAX entries or more (nothing is copied or deleted
+    half-way on a guess)."""
+    listing = scan_checked(d, SHARE_LIST_MAX)
+    if isinstance(listing, _Listed) and len(listing.entries) >= SHARE_LIST_MAX:
+        raise OSError(errno.E2BIG, "the share folder holds too many entries", d)
+    with listing as it:
+        return [e.name for e in it]
+
+
 def _copy_dir(src: str, dst: str, st) -> None:
     """The held folder `src` copied into the new folder `dst`, entry by entry: each one opened, found to be right
     there (not a link leading elsewhere: _HasLink) and held while it is copied; `dst` is held while it fills."""
-    os.mkdir(dst)
+    shareio.mkdir(dst)                      # a share: made inside the parent's verified handle (R6-3)
     dfd = _hopen(dst, _LIST_DIRECTORY, follow=False)
     try:
         if os.path.normcase(_hpath(dfd)) != os.path.normcase(dst) or is_link(os.fstat(dfd)):
             raise _Changed(dst)
-        with os.scandir(src) as it:
-            names = [e.name for e in it]
+        names = _names_in(src)
         for nm in names:
             sp = os.path.join(src, nm)
             try:
@@ -972,7 +1307,7 @@ def _copy_dir(src: str, dst: str, st) -> None:
                     _copy_file(cfd, cst, os.path.join(dst, nm))
             finally:
                 os.close(cfd)
-        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+        shareio.set_dir_times(dst, st.st_atime_ns, st.st_mtime_ns)
     finally:
         os.close(dfd)
 
@@ -982,8 +1317,7 @@ def _delete_entries(d: str) -> list[str]:
     be right there and deleted through its handle (a link: the link itself). Returns what could not be deleted."""
     left: list[str] = []
     try:
-        with os.scandir(d) as it:
-            names = [e.name for e in it]
+        names = _names_in(d)
     except OSError:
         return [d]
     for nm in names:
@@ -1013,7 +1347,7 @@ def _delete_entries(d: str) -> list[str]:
 def _move_item_posix(src: Path, dst: Path, pin: _Pin) -> list[str]:
     """_move_item where items cannot be held open by handle: looked at before and after, put back on a mismatch."""
     st = os.lstat(src)
-    if (pin.ident and file_ident(st) != pin.ident) or _real(src.parent) != pin.parent or \
+    if (pin.ident and not same_ident(pin.ident, st, src)) or _real(src.parent) != pin.parent or \
             _real(dst.parent) != pin.dest:
         raise _Changed(str(src))
     try:
@@ -1042,7 +1376,7 @@ def _move_item_posix(src: Path, dst: Path, pin: _Pin) -> list[str]:
         except OSError:
             return [str(src)]
         return []
-    if (pin.ident and file_ident(os.lstat(dst)) != pin.ident) or _real(dst.parent) != pin.dest:
+    if (pin.ident and not same_ident(pin.ident, os.lstat(dst), dst)) or _real(dst.parent) != pin.dest:
         _rename_noreplace(dst, src)
         raise _Changed(str(dst))
     return []
@@ -1063,11 +1397,18 @@ async def _move_pinned(c, u: dict, src: Path, dst: Path, pin: _Pin) -> list[str]
         raise _os_error(e)
 
 
+SENT_ELSEWHERE = "The share sent this item to another place; nothing was read or changed."
+
+
 def _os_error(e: OSError, what: str = "") -> HTTPError:
     if isinstance(e, FileExistsError):
         return HTTPError(409, "exists", "Something with that name is already there; nothing was replaced.")
     if isinstance(e, FileNotFoundError):
         return HTTPError(404, "not_found", NOT_FOUND)
+    if isinstance(e, winshare.SentElsewhere):
+        # spec 051 release: a share's server sent the open to another place (a DFS referral or a redirect) - said as
+        # such, never as a plain access denied by the file system (SentElsewhere is a PermissionError)
+        return HTTPError(403, "denied", SENT_ELSEWHERE + what)
     if isinstance(e, PermissionError):
         return HTTPError(403, "denied", "Access denied by the file system (or the file is in use)" + what)
     return HTTPError(409, "failed", f"{e.__class__.__name__}: {e.strerror or e}"[:300])
@@ -1261,10 +1602,14 @@ async def locations_route(request: Request):
                    "recycleDays": recycle_days(c.settings)})
 
 
-def _scan(p: Path, hidden: bool, q: str) -> tuple[list[dict], bool]:
+def _scan(p: Path, hidden: bool, q: str) -> tuple[list[dict], bool, str | None]:
+    """The folder's entries for list_route, whether there were more than SCAN_MAX, and a share folder's deny-list
+    base from its own handle (scan_checked; None for a local folder)."""
     out: list[dict] = []
     truncated = False
-    with os.scandir(p) as it:
+    listing = scan_checked(p, SCAN_MAX + 1)
+    base = getattr(listing, "base", None)
+    with listing as it:
         for i, e in enumerate(it):
             if i >= SCAN_MAX:
                 truncated = True
@@ -1281,13 +1626,13 @@ def _scan(p: Path, hidden: bool, q: str) -> tuple[list[dict], bool]:
                 continue
             out.append({"name": e.name, "path": e.path, "dir": is_dir, "size": 0 if is_dir else st.st_size,
                         "mtime": st.st_mtime, "mtime_ns": st.st_mtime_ns, "hidden": hid})
-    return out, truncated
+    return out, truncated, base
 
 
 async def list_route(request: Request):
     api, c, u, policy = _begin(request)
     qp = request.query_params
-    p = _check(c, u, _arg_path(qp.get("path")))
+    p = await _acheck(c, u, _arg_path(qp.get("path")))
     offset = _int(qp.get("offset"), 0, 0, 10 ** 9)
     limit = _int(qp.get("limit"), LIST_LIMIT_DEFAULT, 1, LIST_LIMIT_MAX)
     sort = qp.get("sort") or "name"
@@ -1296,10 +1641,13 @@ async def list_route(request: Request):
         raise HTTPError(400, "bad_request", "sort is name, size or mtime; order is asc or desc")
     q = (qp.get("q") or "").strip().casefold()[:200]
     hidden = (qp.get("hidden") or "0") in ("1", "true")
-    if not await asyncio.to_thread(p.is_dir):
+    # a share folder on Windows: its verified handle says whether it is a folder (no lookup by name first, R6-3)
+    if not _share_here(p) and not await asyncio.to_thread(p.is_dir):
         raise HTTPError(404, "not_found", "Folder not found")
     try:
-        entries, truncated = await asyncio.to_thread(_scan, p, hidden, q)
+        entries, truncated, base = await asyncio.to_thread(_scan, p, hidden, q)
+    except winshare.SentElsewhere:
+        raise HTTPError(403, "denied", "The share sent this folder to another place; it is not listed.")
     except PermissionError:
         raise HTTPError(403, "denied", "Access denied by the file system")
     except (FileNotFoundError, NotADirectoryError):
@@ -1307,7 +1655,15 @@ async def list_route(request: Request):
 
     deny = list(getattr(c.roots_for(u, policy), "deny", None) or [])      # spec 048: denied sub-folders are hidden
     if deny:
-        entries = [x for x in entries if not pol._hits_deny(x["path"], deny)]
+        # security round 2 (CWE-41): on a share, the listed folder resolved once + each listed name (api.fs_list).
+        # R6-3: on Windows that folder is the listing's own handle (base from _scan), never a separate resolution
+        if _net(p) and not _share_here(p):
+            base = await asyncio.to_thread(pol.listing_base, str(p))
+        if _net(p) and base is None:
+            entries = []          # the share folder cannot be resolved: nothing is shown (fail closed)
+        else:
+            entries = [x for x in entries if not pol._hits_deny(os.path.join(base, x["name"]) if base else x["path"],
+                                                                 deny, lexical_unc=True)]
 
     def by(x):
         return x["name"].casefold() if sort == "name" else (x[sort], x["name"].casefold())
@@ -1319,11 +1675,11 @@ async def list_route(request: Request):
     for x in page:
         x.pop("mtime_ns", None)
     tops = [loc["path"] for loc in await asyncio.to_thread(locations, c, u, policy)]
-    loc = _location_of(p, tops)
+    loc = await _io(_location_of, p, tops)
     at_top = loc is None or _norm(p) == _norm(loc) or p.parent == p
-    parent = None if at_top or not c.path_ok(u, str(p.parent)) else str(p.parent)
+    parent = None if at_top or not await _apath_ok(c, u, str(p.parent)) else str(p.parent)
     out = {"path": str(p), "parent": parent, "location": loc, "total": len(entries), "offset": offset,
-           "access": "write" if c.path_ok(u, str(p), write=True) else "read", "entries": page}
+           "access": "write" if await _apath_ok(c, u, str(p), write=True) else "read", "entries": page}
     if truncated:
         out["truncated"] = True
     return api.ok(out)
@@ -1331,15 +1687,18 @@ async def list_route(request: Request):
 
 async def info_route(request: Request):
     api, c, u, _ = _begin(request)
-    p = _check(c, u, _arg_path(request.query_params.get("path")))
+    p = await _acheck(c, u, _arg_path(request.query_params.get("path")))
     try:
-        st = await asyncio.to_thread(os.stat, p)
+        # loop 2 round 2 (CWE-367): a share item's facts come from one verified handle, never a stat by name
+        st = await asyncio.to_thread(_share_stat if _share_here(p) else os.stat, p)
+    except winshare.SentElsewhere:
+        raise HTTPError(403, "denied", "The share sent this item to another place; nothing is shown.")
     except OSError:
         raise HTTPError(404, "not_found", NOT_FOUND)
     is_dir = stat.S_ISDIR(st.st_mode)
     out = {"name": p.name or str(p), "path": str(p), "dir": is_dir, "size": 0 if is_dir else st.st_size,
            "mtime": st.st_mtime, "ctime": getattr(st, "st_birthtime", st.st_ctime),
-           "access": "write" if c.path_ok(u, str(p), write=True) else "read", "type": "folder"}
+           "access": "write" if await _apath_ok(c, u, str(p), write=True) else "read", "type": "folder"}
     if not is_dir:
         try:
             out["type"] = detect_type(await asyncio.to_thread(_read_head, p), st.st_size)
@@ -1354,9 +1713,9 @@ async def info_route(request: Request):
 async def hash_route(request: Request):
     api, c, u, _ = _begin(request)
     b = await _body(request, 16 * 1024)
-    p = _check(c, u, _arg_path(b.get("path")))
+    p = await _acheck(c, u, _arg_path(b.get("path")))
     try:
-        st = await asyncio.to_thread(os.stat, p)
+        st = await asyncio.to_thread(stat_checked, p)      # a share: its verified handle (loop 2 round 3)
     except OSError:
         raise HTTPError(404, "not_found", NOT_FOUND)
     if not stat.S_ISREG(st.st_mode):
@@ -1402,7 +1761,7 @@ async def audit_file(c, request: Request, u: dict, p: Path, action: str, route: 
     is the whole file, the SHA-256 of exactly those bytes - never a stored one, which may be stale (assessment
     F-5); a part is recorded as such."""
     try:
-        st = await asyncio.to_thread(os.stat, p)
+        st = await asyncio.to_thread(stat_checked, p)      # a share: its verified handle (loop 2 round 3)
     except OSError:
         raise HTTPError(404, "not_found", "File not found")
     detail: dict[str, Any] = {"size": st.st_size}
@@ -1418,17 +1777,80 @@ async def audit_file(c, request: Request, u: dict, p: Path, action: str, route: 
     return detail
 
 
+# Security loop 2 note: a share file is sent through Starlette's FileResponse._open_file (starlette 1.10: every body
+# path opens the file there). Without that hook the verified handle would go unused and the file be opened again by
+# name - share downloads are refused instead (download_response).
+_OPEN_HOOK = callable(getattr(FileResponse, "_open_file", None))
+
+
+class _GatedFile:
+    """A verified share file read for a download through the share gate (security loop 2 round 5, CWE-770): each read,
+    seek and the close run as this person's share work (context.share_thread - after share_release one slot while
+    each call runs, waiting for one), never in a worker thread outside the gate, so open downloads of a slow share
+    cannot tie up the threads every other request needs."""
+
+    def __init__(self, fp: Any, user: Any) -> None:
+        self._fp, self._user = fp, user
+
+    async def read(self, n: int = -1) -> bytes:
+        return await share_thread(self._user, self._fp.read, n)
+
+    async def seek(self, pos: int, whence: int = 0) -> int:
+        return await share_thread(self._user, self._fp.seek, pos, whence)
+
+    async def aclose(self) -> None:
+        try:
+            await share_thread(self._user, self._fp.close)
+        except Exception:             # a refused slot (outside a request) never leaves the handle open
+            await asyncio.to_thread(self._fp.close)
+
+
 class _SentFile(FileResponse):
     """A FileResponse whose body is watched as it goes out (assessment F-5, F-16): the files.download audit row is
     written when the answer has ended, with the SHA-256 of exactly the bytes that were sent when they were the whole
     file; a part (Range) or a download that did not finish is recorded as such, without one. HEAD sends nothing and
     records nothing."""
 
-    def __init__(self, path: Path, *, record, **kw: Any) -> None:
+    def __init__(self, path: Path, *, record, opened: Any = None, share_user: Any = None, **kw: Any) -> None:
         super().__init__(path, **kw)
         self._record = record
+        # security finding R6-3 (CWE-367): a share file is sent from the open file that was verified (and stat'ed:
+        # stat_result) - never opened again by name, which a DFS referral could send elsewhere
+        self._opened = opened
+        self._share_user = share_user    # loop 2 round 5 (CWE-770): its reads go through the share gate
+
+    @contextlib.asynccontextmanager
+    async def _open_file(self):
+        if self._opened is None:
+            async with super()._open_file() as f:
+                yield f
+            return
+        import anyio
+        fp, self._opened = self._opened, None             # sent once
+        af = _GatedFile(fp, self._share_user) if self._share_user is not None else anyio.wrap_file(fp)
+        try:
+            yield af
+        finally:
+            with anyio.CancelScope(shield=True):           # closing must finish even when the transfer is cancelled
+                await af.aclose()
+
+    async def _close_unsent(self) -> None:
+        if self._opened is not None:                       # HEAD, a bad Range: the verified file was never read
+            import anyio
+            fp, self._opened = self._opened, None
+            with anyio.CancelScope(shield=True):
+                if self._share_user is not None:
+                    await _GatedFile(fp, self._share_user).aclose()
+                else:
+                    await anyio.to_thread.run_sync(fp.close)
 
     async def __call__(self, scope, receive, send) -> None:
+        try:
+            await self._send(scope, receive, send)
+        finally:
+            await self._close_unsent()
+
+    async def _send(self, scope, receive, send) -> None:
         if scope.get("type") != "http" or str(scope.get("method") or "GET").upper() == "HEAD":
             await super().__call__(scope, receive, send)
             return
@@ -1499,12 +1921,44 @@ def _download_record(c, request: Request, u: dict, p: Path, size: int, route: st
 async def download_response(c, request: Request, u: dict, p: Path, route: str = "") -> Response:
     """The file as a download (both download routes): octet-stream + attachment + sandbox CSP; Range is answered
     (resuming); audited files.download when it has been sent (_SentFile)."""
+    if _share_here(p):
+        # security finding R6-3 (CWE-367): a share file is opened ONCE, its handle verified to be on the checked
+        # server and share, stat'ed and sent through that very handle - no lookup or open by name after the check
+        if not _OPEN_HOOK:
+            raise HTTPError(503, "unavailable", "This server cannot send a file from a share safely (its Starlette "
+                                                "has no file-open hook); ask an administrator to update Goose Web.")
+        try:
+            fp, st = await asyncio.to_thread(_open_share_file, p)
+        except winshare.SentElsewhere:
+            raise HTTPError(403, "denied", "The share sent this file to another place; it is not sent.")
+        except IsADirectoryError:
+            raise HTTPError(404, "not_found", "File not found")
+        except PermissionError:
+            raise HTTPError(403, "denied", "Access denied by the file system")
+        except OSError:
+            raise HTTPError(404, "not_found", "File not found")
+        share_release()      # security round 6 (CWE-770): a client that does not read holds no share slot
+        return _SentFile(p, record=_download_record(c, request, u, p, st.st_size, route), opened=fp, stat_result=st,
+                         share_user=u, filename=p.name, media_type="application/octet-stream",
+                         content_disposition_type="attachment",
+                         headers={"Cache-Control": "no-store", "Content-Security-Policy": SANDBOX_CSP,
+                                  "X-Content-Type-Options": "nosniff"})
     try:
         st = await asyncio.to_thread(os.stat, p)
     except OSError:
         raise HTTPError(404, "not_found", "File not found")
     if not stat.S_ISREG(st.st_mode):
         raise HTTPError(404, "not_found", "File not found")
+    if _net(p):
+        # security round 6: the file is where it was checked, as the share's server answers this open (CWE-367; the
+        # streamed open after it relies on the share's server being one an administrator trusts - see ADMINISTRATION)
+        try:
+            await asyncio.to_thread(lambda: open_checked(p).close())
+        except PermissionError:
+            raise HTTPError(403, "denied", "The share sent this file to another place; it is not sent.")
+        except OSError:
+            raise HTTPError(404, "not_found", "File not found")
+        share_release()      # security round 6 (CWE-770): a client that does not read holds no share slot
     return _SentFile(p, record=_download_record(c, request, u, p, st.st_size, route), filename=p.name,
                      media_type="application/octet-stream", content_disposition_type="attachment",
                      headers={"Cache-Control": "no-store", "Content-Security-Policy": SANDBOX_CSP,
@@ -1513,20 +1967,20 @@ async def download_response(c, request: Request, u: dict, p: Path, route: str = 
 
 async def download_route(request: Request):
     api, c, u, _ = _begin(request)
-    p = _check(c, u, _arg_path(request.query_params.get("path")))
+    p = await _acheck(c, u, _arg_path(request.query_params.get("path")))
     return await download_response(c, request, u, p)
 
 
 def _read_upto(p: Path, n: int) -> bytes:
-    with open(p, "rb") as f:
+    with open_checked(p) as f:
         return f.read(n)
 
 
 async def preview_route(request: Request):
     api, c, u, _ = _begin(request)
-    p = _check(c, u, _arg_path(request.query_params.get("path")))
+    p = await _acheck(c, u, _arg_path(request.query_params.get("path")))
     try:
-        st = await asyncio.to_thread(os.stat, p)
+        st = await asyncio.to_thread(stat_checked, p)      # a share: its verified handle (loop 2 round 3)
     except OSError:
         raise HTTPError(404, "not_found", "File not found")
     if not stat.S_ISREG(st.st_mode):
@@ -1540,7 +1994,10 @@ async def preview_route(request: Request):
         if st.st_size > PREVIEW_IMAGE_MAX:
             raise HTTPError(415, "no_preview", f"Images larger than {PREVIEW_IMAGE_MAX // 1048576} MB are not "
                                                "previewed; download it instead.")
-        data = await asyncio.to_thread(_read_upto, p, PREVIEW_IMAGE_MAX + 1)
+        try:
+            data = await asyncio.to_thread(_read_upto, p, PREVIEW_IMAGE_MAX + 1)
+        except OSError as e:          # spec 051 release: a refused or sent-elsewhere read is an answer, never a 500
+            raise _os_error(e)
         # what is sent is looked at again: the file may have changed since its first bytes were read
         if len(data) > PREVIEW_IMAGE_MAX or IMAGE_TYPES.get(detect_type(data[:HEAD_BYTES], len(data))) != mime:
             raise HTTPError(415, "no_preview", "This file has no preview; download it instead.")
@@ -1549,7 +2006,10 @@ async def preview_route(request: Request):
             "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": SANDBOX_CSP, "Cache-Control": "no-store"})
     if kind.startswith("text") or kind == "empty":
-        data = await asyncio.to_thread(_read_upto, p, PREVIEW_TEXT_BYTES)
+        try:
+            data = await asyncio.to_thread(_read_upto, p, PREVIEW_TEXT_BYTES)
+        except OSError as e:          # spec 051 release: a refused or sent-elsewhere read is an answer, never a 500
+            raise _os_error(e)
         await audit_file(c, request, u, p, "files.preview", sent=data, kind="text")
         return api.ok({"kind": "text", "type": kind, "content": _decode_text(data, kind),
                        "truncated": st.st_size > PREVIEW_TEXT_BYTES})
@@ -1559,19 +2019,19 @@ async def preview_route(request: Request):
 async def mkdir_route(request: Request):
     api, c, u, _ = _begin(request)
     b = await _body(request, 16 * 1024)
-    parent = _check(c, u, _arg_path(b.get("path")), write=True)
+    parent = await _acheck(c, u, _arg_path(b.get("path")), write=True)
     name = clean_name(b.get("name"))
     api._refuse_hint_name(u, name)
     target = parent / name
-    api._refuse_agents_dir(u, target)
-    _check(c, u, str(target), write=True)
+    await _io(api._refuse_agents_dir, u, target)
+    await _acheck(c, u, str(target), write=True)
     if not await asyncio.to_thread(parent.is_dir):
         raise HTTPError(404, "not_found", "Folder not found")
     try:
-        await asyncio.to_thread(os.mkdir, target)
+        await asyncio.to_thread(shareio.mkdir, target)      # a share: inside the parent's verified handle (R6-3)
     except OSError as e:
         raise _os_error(e)
-    if not c.path_ok(u, str(target), write=True):     # the folder was swapped for a link meanwhile
+    if not await _apath_ok(c, u, str(target), write=True):     # the folder was swapped for a link meanwhile
         await asyncio.to_thread(_remove_empty, target)
         raise HTTPError(403, "denied", "The folder changed while the new folder was made; try again.")
     c.audit(request, "files.mkdir", u, target=str(target))
@@ -1580,7 +2040,7 @@ async def mkdir_route(request: Request):
 
 def _remove_empty(p: Path) -> None:
     try:
-        os.rmdir(p)
+        shareio.rmdir(p)
     except OSError:
         pass
 
@@ -1588,22 +2048,22 @@ def _remove_empty(p: Path) -> None:
 async def rename_route(request: Request):
     api, c, u, policy = _begin(request, manage=True)
     b = await _body(request, 16 * 1024)
-    src = _check(c, u, _arg_path(b.get("path")), write=True)
+    src = await _acheck(c, u, _arg_path(b.get("path")), write=True)
     name = clean_name(b.get("name"))
     tops = await asyncio.to_thread(_tops, c, u, policy)
-    _protect(c, u, src, tops, policy)
+    await _io(_protect, c, u, src, tops, policy)
     await _protect_tree(u, src)
-    if not os.path.lexists(src):
+    if not await _io(os.path.lexists, src):
         raise HTTPError(404, "not_found", NOT_FOUND)
     dst = src.parent / name
     api._refuse_hint_name(u, name)
-    api._refuse_agents_dir(u, dst)
-    _check(c, u, str(dst), write=True)
+    await _io(api._refuse_agents_dir, u, dst)
+    await _acheck(c, u, str(dst), write=True)
     if str(dst) == str(src):
         return api.ok({"path": str(src)})
-    if os.path.lexists(dst) and os.path.normcase(str(dst)) != os.path.normcase(str(src)):
+    if await _io(os.path.lexists, dst) and os.path.normcase(str(dst)) != os.path.normcase(str(src)):
         raise HTTPError(409, "exists", f"'{name}' already exists in this folder; nothing was replaced.")
-    await _move_pinned(c, u, src, dst, _pin(c, u, src, src.parent))
+    await _move_pinned(c, u, src, dst, await _apin(c, u, src, src.parent))
     _repath(c, src, dst)
     c.audit(request, "files.rename", u, target=str(dst), detail={"from": str(src), "to": str(dst)})
     return api.ok({"path": str(dst)})
@@ -1624,8 +2084,8 @@ async def move_route(request: Request):
     api, c, u, policy = _begin(request, manage=True)
     b = await _body(request, 2 * 1024 * 1024)
     paths = _paths_arg(b)
-    to = _check(c, u, _arg_path(b.get("to")), write=True)
-    api._refuse_agents_dir(u, to)
+    to = await _acheck(c, u, _arg_path(b.get("to")), write=True)
+    await _io(api._refuse_agents_dir, u, to)
     if not await asyncio.to_thread(to.is_dir):
         raise HTTPError(404, "not_found", "Folder not found")
     tops = await asyncio.to_thread(_tops, c, u, policy)
@@ -1633,23 +2093,23 @@ async def move_route(request: Request):
     failed: list[dict] = []
     for raw in paths:
         try:
-            src = _check(c, u, _arg_path(raw), write=True)
-            _protect(c, u, src, tops, policy)
+            src = await _acheck(c, u, _arg_path(raw), write=True)
+            await _io(_protect, c, u, src, tops, policy)
             await _protect_tree(u, src)
             try:
-                st = os.lstat(src)
+                st = await _io(os.lstat, src)
             except OSError:
                 raise HTTPError(404, "not_found", NOT_FOUND)
             dst = to / src.name
-            api._refuse_agents_dir(u, dst)
-            _check(c, u, str(dst), write=True)
-            r_to, r_src = _real(to), _real(src)
+            await _io(api._refuse_agents_dir, u, dst)
+            await _acheck(c, u, str(dst), write=True)
+            r_to, r_src = await _io(_real, to), await _io(_real, src)
             if stat.S_ISDIR(st.st_mode) and not is_link(st) and (_within(to, src) or (r_to and r_src and
                                                                                        _within(r_to, r_src))):
                 raise HTTPError(400, "bad_request", "A folder cannot be moved into itself or one of its folders.")
-            if os.path.lexists(dst):
+            if await _io(os.path.lexists, dst):
                 raise HTTPError(409, "exists", f"'{src.name}' already exists there; nothing was replaced.")
-            left = await _move_pinned(c, u, src, dst, _pin(c, u, src, to))
+            left = await _move_pinned(c, u, src, dst, await _apin(c, u, src, to))
             _repath(c, src, dst)
             detail: dict[str, Any] = {"from": str(src), "to": str(dst)}
             item = {"from": str(src), "to": str(dst)}
@@ -1678,16 +2138,16 @@ def _recycle_slot(loc: Path, rid: str) -> tuple[Path, str, str]:
         st = os.lstat(rec)
         return not is_link(st) and stat.S_ISDIR(st.st_mode) and os.path.dirname(_real(rec)) == _real(loc)
     try:
-        os.mkdir(rec)
+        shareio.mkdir(rec)                  # a share: everything here through verified handles (R6-3)
     except FileExistsError:
         pass
     if not ours():
         moved = loc / f"{RECYCLE_DIR}.conflict-{secrets.token_hex(4)}"
-        os.rename(rec, moved)
+        shareio.rename(rec, moved)
         aside = str(moved)
         log.warning("files: %s was not the recycle folder of Goose Web; moved aside to %s", rec, moved)
         try:
-            os.mkdir(rec)
+            shareio.mkdir(rec)
         except FileExistsError:
             pass
         if not ours():
@@ -1695,7 +2155,7 @@ def _recycle_slot(loc: Path, rid: str) -> tuple[Path, str, str]:
                                            "administrator.")
     _set_hidden(rec, True)
     slot = rec / rid
-    os.mkdir(slot)
+    shareio.mkdir(slot)
     return slot, os.path.join(_real(rec), rid), aside
 
 
@@ -1708,15 +2168,15 @@ async def delete_route(request: Request):
     failed: list[dict] = []
     for raw in paths:
         try:
-            src = _check(c, u, _arg_path(raw), write=True)
-            _protect(c, u, src, tops, policy)
+            src = await _acheck(c, u, _arg_path(raw), write=True)
+            await _io(_protect, c, u, src, tops, policy)
             await _protect_tree(u, src)
-            if not os.path.lexists(src):
+            if not await _io(os.path.lexists, src):
                 raise HTTPError(404, "not_found", NOT_FOUND)
-            loc = _location_of(src, tops)
+            loc = await _io(_location_of, src, tops)      # round 4: share tops compared by server identity
             if loc is None:
                 raise HTTPError(403, "denied", "This item is in none of your locations.")
-            _check(c, u, loc, write=True)
+            await _acheck(c, u, loc, write=True)
             rid = secrets.token_hex(10)
             try:
                 slot, slot_real, aside = await asyncio.to_thread(_recycle_slot, Path(loc), rid)
@@ -1727,7 +2187,7 @@ async def delete_route(request: Request):
                         detail={"movedTo": aside})
             dst = slot / src.name
             try:
-                left = await _move_pinned(c, u, src, dst, _pin(c, u, src, slot, slot_real))
+                left = await _move_pinned(c, u, src, dst, await _apin(c, u, src, slot, slot_real))
             except HTTPError:
                 await asyncio.to_thread(_remove_empty, slot)
                 raise
@@ -1768,12 +2228,12 @@ def _recycle_view(r: dict, days: int) -> dict:
 
 async def recycle_route(request: Request):
     api, c, u, _ = _begin(request)
-    loc = _check(c, u, _arg_path(request.query_params.get("location")))
+    loc = await _acheck(c, u, _arg_path(request.query_params.get("location")))
     days = recycle_days(c.settings)
     rows = c.db.query("SELECT * FROM file_recycle WHERE location=? COLLATE NOCASE ORDER BY deleted_at DESC LIMIT ?",
                       (str(loc), RECYCLE_LIST_MAX))
     items = [_recycle_view(r, days) for r in rows if _norm(r["location"]) == _norm(loc)
-             and c.path_ok(u, os.path.dirname(r["original_path"]), write=True)]
+             and await _apath_ok(c, u, os.path.dirname(r["original_path"]), write=True)]
     # F-13: what the bin holds, and whether this person may empty it before its time (administrators)
     return api.ok({"items": items, "size": sum(int(x["size"] or 0) for x in items), "canEmpty": u["role"] == "admin"})
 
@@ -1785,7 +2245,7 @@ async def empty_route(request: Request):
     if u["role"] != "admin":
         raise HTTPError(403, "denied", "Only an administrator can empty a recycle bin before its time.")
     b = await _body(request, 16 * 1024)
-    loc = _check(c, u, _arg_path(b.get("location")), write=True)
+    loc = await _acheck(c, u, _arg_path(b.get("location")), write=True)
     now = time.time()
     purged = failed = 0
     for r in c.db.query("SELECT * FROM file_recycle WHERE location=? COLLATE NOCASE ORDER BY deleted_at", (str(loc),)):
@@ -1845,23 +2305,24 @@ async def restore_route(request: Request):
         raise HTTPError(404, "not_found", NOT_FOUND)
     orig = Path(r["original_path"])
     try:
-        _check(c, u, str(r["location"]), write=True)
-        parent = _check(c, u, str(orig.parent), write=True)
+        await _acheck(c, u, str(r["location"]), write=True)
+        parent = await _acheck(c, u, str(orig.parent), write=True)
     except HTTPError as e:
         if e.code == "denied":
             raise HTTPError(404, "not_found", NOT_FOUND)    # an item of a folder this person cannot reach
         raise
     api._refuse_hint_name(u, orig.name)
-    api._refuse_agents_dir(u, orig)
+    await _io(api._refuse_agents_dir, u, orig)
     src = await asyncio.to_thread(_restore_source, r)
     try:
-        await asyncio.to_thread(parent.mkdir, parents=True, exist_ok=True)
+        # security loop 2 (CWE-367): on a share each missing folder is made inside the verified handle of the one above
+        await asyncio.to_thread(shareio.makedirs, parent, True)
     except OSError as e:
         raise _os_error(e)
-    if not c.path_ok(u, str(parent), write=True):
+    if not await _apath_ok(c, u, str(parent), write=True):
         raise HTTPError(403, "denied", "The original folder changed; the item is not restored.")
     dst = await asyncio.to_thread(_free_name, orig, bool(r["is_dir"]))
-    left = await _move_pinned(c, u, src, dst, _pin(c, u, src, parent))
+    left = await _move_pinned(c, u, src, dst, await _apin(c, u, src, parent))
     out: dict[str, Any] = {"path": str(dst)}
     detail: dict[str, Any] = {"id": rid, "size": r["size"], "deletedBy": r["deleted_by"]}
     if left:
@@ -1888,7 +2349,7 @@ async def restore_route(request: Request):
 
 async def activity_route(request: Request):
     api, c, u, _ = _begin(request)
-    p = _check(c, u, _arg_path(request.query_params.get("path")))
+    p = await _acheck(c, u, _arg_path(request.query_params.get("path")))
     limit = _int(request.query_params.get("limit"), ACTIVITY_DEFAULT, 1, ACTIVITY_MAX)
     o = str(p)
     like = _like_prefix(o)

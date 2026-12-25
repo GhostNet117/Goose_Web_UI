@@ -1,10 +1,12 @@
 """Shared runtime context and request helpers (auth, CSRF, client IP, JSON errors)."""
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -38,6 +40,156 @@ class HTTPError(Exception):
 
     def response(self) -> JSONResponse:
         return JSONResponse({"error": self.code, "message": self.message, **self.extra}, status_code=self.status)
+
+
+# Security rounds 2-3 (CWE-770): work on a path on a share runs in a worker thread (it may wait on SMB). One person
+# has at most SHARE_CHECKS_PER_PERSON share requests at a time (each holds its slot until its response is sent:
+# ShareRequests) - beyond that the request is refused at once (429), so one person cannot fill the thread pools
+# every user's requests share.
+# Security round 5: all people together have at most SHARE_WORK_TOTAL share requests at once - half of asyncio's
+# default thread pool (min(32, CPUs + 4) threads), so share work never takes the threads the other requests (local
+# files, uploads, sign-in) need - and one person at most half of those (up to 4), so no one person holds them all.
+SHARE_WORK_TOTAL = max(2, min(32, (os.cpu_count() or 1) + 4) // 2)
+# loop 2 round 6 (CWE-770): at most half of a server's in-flight resolutions too (policy.UNC_INFLIGHT_PER_SERVER) -
+# one person's share requests never hold every resolution slot of a server, so others' paths are not refused
+SHARE_CHECKS_PER_PERSON = max(1, min(pol.UNC_INFLIGHT_PER_SERVER // 2, SHARE_WORK_TOTAL // 2))
+_SHARE_GATES: "weakref.WeakKeyDictionary[Any, dict[Any, Any]]" = weakref.WeakKeyDictionary()
+SHARE_BUSY = ("Too many requests for a network share are running for you at once; try again in a moment.")
+
+
+class _ShareHold:
+    __slots__ = ("gate", "total", "done", "running", "owed")
+
+    def __init__(self) -> None:
+        self.gate: Any = None       # the person's slot, held from the request's first share call ...
+        self.total: Any = None      # ... with one of the SHARE_WORK_TOTAL slots ...
+        self.done = False           # ... until the response has been sent (then a late task cannot use it)
+        self.running = 0            # hardening (CWE-770): its share calls whose thread has not ended yet
+        self.owed = False           # the slots go back once those threads have ended
+
+
+def _give_back(hold: "_ShareHold") -> None:
+    """The hold's slots go back now - or, while one of its calls still runs in a thread (its task was cancelled, a
+    thread cannot be stopped), when the last of them ends: a slot always stands for a running thread."""
+    if hold.running:
+        hold.owed = True
+        return
+    for sem in (hold.gate, hold.total):
+        if sem is not None:
+            sem.release()
+    hold.gate = hold.total = None
+    hold.owed = False
+
+
+async def _until_ended(fn: Any, args: tuple, on_end: Any) -> Any:
+    """fn(*args) in a worker thread; on_end() runs when the THREAD has ended - also when the awaiting task is
+    cancelled first (asyncio.to_thread would let the caller go while the thread runs on)."""
+    import asyncio
+    import functools
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    fut = loop.run_in_executor(None, functools.partial(ctx.run, fn, *args))
+
+    def ended(f: Any) -> None:
+        if not f.cancelled():
+            f.exception()            # retrieved: an error after a cancelled caller is not reported twice
+        on_end()
+
+    fut.add_done_callback(ended)
+    return await asyncio.shield(fut)
+
+
+_SHARE_REQUEST: "contextvars.ContextVar[_ShareHold | None]" = contextvars.ContextVar("gw_share_request", default=None)
+
+
+class ShareRequests:
+    """Security round 3 (CWE-770), pure ASGI middleware: an HTTP request that touches a share holds ONE of its
+    person's SHARE_CHECKS_PER_PERSON slots from its first share check (share_thread) until its response has been
+    sent - the listing, reads, writes and the download stream of that request included - so one person's share
+    requests never use more than that many threads at a time. A request beyond that is refused at once (429)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        hold = _ShareHold()
+        token = _SHARE_REQUEST.set(hold)
+
+        async def sending(msg: Any) -> None:
+            if not hold.done and msg.get("type") == "http.response.start":
+                # security loop 2 round 2 (CWE-770): the answer starts - the request's share work is done, so a
+                # client that reads its body slowly holds no slot (as share_release; later share calls of a streamed
+                # answer take a slot each while they run)
+                hold.done = True
+                _give_back(hold)
+            await send(msg)
+        try:
+            await self.app(scope, receive, sending)
+        finally:
+            _SHARE_REQUEST.reset(token)
+            hold.done = True
+            _give_back(hold)
+
+
+def share_release() -> None:
+    """Security round 6 (CWE-770): this request stops holding its share slots - called right before it waits on the
+    client (a download's body going out, an upload piece coming in), so a client that does not read or send holds no
+    slot. Its later share calls each take a slot only while they run (waiting for one, not refused)."""
+    hold = _SHARE_REQUEST.get()
+    if hold is None or hold.done:
+        return
+    hold.done = True
+    _give_back(hold)
+
+
+async def share_thread(user: Any, fn: Any, *args: Any) -> Any:
+    """fn(*args) in a worker thread, for a path on a share. The first such call of an HTTP request takes one of this
+    person's SHARE_CHECKS_PER_PERSON slots (and one of SHARE_WORK_TOTAL) for the request (ShareRequests); its later
+    calls run in it. Outside a request (or without the middleware) each call takes a slot while it runs. No slot free:
+    429 - except for a request that was let in already and gave its slots back (share_release) or a task it left
+    behind: those calls wait for a slot."""
+    import asyncio
+    hold = _SHARE_REQUEST.get()
+    late = hold is not None and hold.done
+    if late:
+        hold = None                                        # let in earlier: on its own now, per call (it waits)
+    if hold is not None and hold.gate is not None:
+        return await _held(hold, fn, args)                 # this request holds its person's slot already
+    loop = asyncio.get_running_loop()
+    gates = _SHARE_GATES.setdefault(loop, {})
+    key = (user or {}).get("id") if isinstance(user, dict) else user
+    gate = gates.get(key) or gates.setdefault(key, asyncio.Semaphore(SHARE_CHECKS_PER_PERSON))
+    total = gates.get("__total__") or gates.setdefault("__total__", asyncio.Semaphore(SHARE_WORK_TOTAL))
+    if not late and (gate.locked() or total.locked()):
+        raise HTTPError(429, "busy", SHARE_BUSY)
+    await gate.acquire()                                   # free: at once; a late call waits its turn
+    try:
+        await total.acquire()
+    except BaseException:
+        gate.release()
+        raise
+    if hold is not None:
+        hold.gate, hold.total = gate, total                # given back when the response has been sent
+        return await _held(hold, fn, args)
+
+    def free() -> None:                                    # hardening (CWE-770): when the thread has ended
+        total.release()
+        gate.release()
+    return await _until_ended(fn, args, free)
+
+
+async def _held(hold: "_ShareHold", fn: Any, args: tuple) -> Any:
+    """fn(*args) in a thread under the request's held slots, counted until the thread has ended."""
+    hold.running += 1
+
+    def ended() -> None:
+        hold.running -= 1
+        if hold.owed and not hold.running:
+            _give_back(hold)
+    return await _until_ended(fn, args, ended)
 
 
 @dataclass
@@ -190,11 +342,69 @@ class Ctx:
         system_dir (database, TLS keys, backups, logs, sandbox records) and never a UNC/device path - for
         administrators too (A-6, A-12). A member writes only in the writable folders (spec 031); both the path as
         written and the path with links resolved must lie in them (policy.path_allowed)."""
-        if not path or security.is_unc_path(path) or self.in_system_dir(path):
+        if not path:
+            return False
+        if security.is_unc_path(path):
+            # Spec 051: a network path only inside a network location an administrator gave a team (or a person) -
+            # for administrators too: A-12 still keeps the gateway from opening an SMB connection anywhere else.
+            # A share of this computer is never a location (network_location_problem), so the system folder cannot
+            # be reached this way.
+            canon = pol.network_location(path)
+            if not canon:
+                return False
+            # security rounds 1-2 (A-6 / C-11 on shares, CWE-41): the system folder, the profiles root and the native
+            # Goose roots may themselves be on a share (a redirected AppData) - never reached through a location
+            # either, by any name of their server, as written or as resolved (path_allowed `protected`)
+            roots = pol.Roots(self.network_roots(), []) if user["role"] == "admin" else \
+                (self.write_roots_for(user) if write else self.roots_for(user))
+            # path_allowed compares lexically first: a path in no location is refused with no name lookup and no
+            # connection; one inside a location is resolved by policy._real_unc (known, reachable, bounded)
+            return pol.path_allowed(canon, roots, protected=self.protected_folders())
+        if self.in_system_dir(path):
             return False
         if user["role"] == "admin":
             return os.path.isabs(path)
         return pol.path_allowed(path, self.write_roots_for(user) if write else self.roots_for(user))
+
+    def protected_folders(self) -> list[str]:
+        """Security round 1: the folders no network location may expose (policy.protected_folders) - the system
+        folder, the profiles root and the native Goose roots (the default one, the stored native_root and every
+        native profile)."""
+        from .config import default_native_goose_root
+        natives = [default_native_goose_root()]
+        try:
+            natives.append(str(self.db.get_setting("native_root") or ""))
+            natives += [str(u.get("profile_path") or "") for u in self.db.users() if u.get("profile_mode") == "native"]
+        except Exception:
+            pass
+        return pol.protected_folders(profiles_root=str(self.settings.profiles_root),
+                                     system_dir=str(self.settings.system_dir), native_roots=[n for n in natives if n])
+
+    def network_roots(self) -> list[str]:
+        """Spec 051: every network location of every team and every person's overrides (canonical form) - the only
+        network folders an administrator's file browser may open."""
+        out: list[str] = []
+        try:
+            rows = [t.get("policy") for t in self.db.query("SELECT policy FROM teams")]
+            rows += [u.get("policy_overrides") for u in self.db.users()]
+        except Exception:
+            return []
+        for p in rows:
+            if isinstance(p, str):
+                try:
+                    import json as _json
+                    p = _json.loads(p or "{}")
+                except ValueError:
+                    p = {}
+            if not isinstance(p, dict):
+                continue
+            for k in ("allowed_roots", "read_roots"):
+                for r in p.get(k) or []:
+                    if isinstance(r, str) and security.is_unc_path(r) and pol.usable_root(r):
+                        out.append(pol.network_location(r))
+        out = list(dict.fromkeys(out))
+        pol.register_network_roots(out)        # stored policies: administrator-made (A-12 guard of policy._real)
+        return out
 
     def in_system_dir(self, path: str) -> bool:
         """True when `path` is system_dir or below it, compared both as written and after resolving links
@@ -327,8 +537,12 @@ class Ctx:
         deny = list(getattr(roots, "deny", None) or [])
         # Spec 025: both backends' facts; the worker picks the backend at start (MXC, or the AppContainer fallback).
         # Every value is stable between calls: a changed spec marks the worker for a restart when it is quiet.
+        # Spec 051: the AppContainer backend's grants are ACL entries - never on a network location (it would change
+        # the share's ACL on another computer); MXC grants them (spike 2026-12-23).
+        ac_roots = [r for r in roots if not security.is_unc_path(r)]
+        ac_ro = [r for r in ro_roots if not security.is_unc_path(r)]
         return {"name": name, "profile_root": root, "relays": relays,
-                "grants": sb.desired_grants(root, roots, read_dirs, self.settings.goose_binary, read_roots=ro_roots),
+                "grants": sb.desired_grants(root, ac_roots, read_dirs, self.settings.goose_binary, read_roots=ac_ro),
                 "caps": sb.NETWORK_CAPS.get(net, sb.NETWORK_CAPS["internet"]),
                 "backend": sandbox_backend(self.settings), "config_problems": sandbox_config_problems(self.settings),
                 "network": net, "relay_targets": [r["target"] for r in relays], "mxc_grants": mxc_grants,

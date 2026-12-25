@@ -79,18 +79,22 @@ def test_install_from_file_verifies_and_is_idempotent(tmp_path, monkeypatch):
     exe = mxc.exe_path(s)
     assert exe.is_file() and mxc.verify_exe(exe) == "" and rec["sha256"] == mxc.MXC_PIN["exe_sha256"]
     assert json.loads((exe.parent / "install.json").read_text())["contract"] == "1.0.0"
-    assert sorted(p.name for p in exe.parent.iterdir()) == ["install.json", "wxc-exec.exe"]   # only the executor
+    assert sorted(p.name for p in exe.parent.iterdir()) == ["install.json", mxc.MXC_PIN["exe"]]   # only the executor
     assert [p.name for p in mxc.mxc_dir(s).iterdir()] == [mxc.MXC_PIN["version"]]          # no stage/old left
     out.clear()
     mxc.install(s, file=str(tgz), if_missing=True, log=out.append, signature=lambda p: SIGNED)
     assert "nothing to do" in out[0]
-    # a bad signature never installs (and an installed executor with a bad signature is replaced only by a good one)
-    with pytest.raises(mxc.MxcError, match="signature"):
-        mxc.install(s, file=str(tgz), force=True, log=out.append, signature=lambda p: {"status": "HashMismatch",
-                                                                                      "subject": ""})
-    with pytest.raises(mxc.MxcError, match="signed by"):
-        mxc.install(s, file=str(tgz), force=True, log=out.append,
-                    signature=lambda p: {"status": "Valid", "subject": "CN=Someone Else"})
+    # a bad signature never installs (and an installed executor with a bad signature is replaced only by a good one);
+    # Linux (spec 048): lxc-exec has no code signature - the npm integrity and the file's SHA-256 are the pin
+    if mxc.IS_WINDOWS:
+        with pytest.raises(mxc.MxcError, match="signature"):
+            mxc.install(s, file=str(tgz), force=True, log=out.append, signature=lambda p: {"status": "HashMismatch",
+                                                                                          "subject": ""})
+        with pytest.raises(mxc.MxcError, match="signed by"):
+            mxc.install(s, file=str(tgz), force=True, log=out.append,
+                        signature=lambda p: {"status": "Valid", "subject": "CN=Someone Else"})
+    else:
+        assert mxc.signature_problem({"status": "HashMismatch", "subject": ""}) == ""
     assert mxc.verify_exe(exe) == "" and [p.name for p in mxc.mxc_dir(s).iterdir()] == [mxc.MXC_PIN["version"]]
 
 
@@ -152,7 +156,8 @@ def test_pinned_handle_denies_writes_until_closed(tmp_path):
 
 
 # ------------------------------------------------------------------ probe / build / availability
-def test_probe_and_build_requirements():
+def test_probe_and_build_requirements(monkeypatch):
+    monkeypatch.setattr(mxc, "IS_WINDOWS", True)          # the Windows probe (wxc-exec --probe); pure, so on any OS
     assert mxc.probe_problems(GOOD_PROBE) == []
     assert "tier" in mxc.probe_problems({**GOOD_PROBE, "tier": "dacl-augmented"})[0]
     bad = json.loads(json.dumps(GOOD_PROBE))
@@ -163,6 +168,10 @@ def test_probe_and_build_requirements():
     assert mxc.probe_problems({}) and mxc.build_problem((0, 0))
     assert mxc.build_problem((26100, 9277)) and mxc.build_problem((22631, 9999))
     assert mxc.build_problem((26100, 9278)) == "" and mxc.build_problem((26200, 1)) == ""
+    monkeypatch.setattr(mxc, "IS_WINDOWS", False)         # Linux (spec 048): lxc-exec --available-backends
+    assert mxc.probe_problems({"bubblewrap": True, "capabilities": ["proxyEnforcement"]}) == []
+    assert "no bubblewrap backend" in mxc.probe_problems({})[0]
+    assert "proxy-only network" in mxc.probe_problems({"bubblewrap": True, "capabilities": []})[0]
 
 
 def test_availability_is_computed_once_and_rechecked_after_a_failure(tmp_path, monkeypatch):
@@ -173,6 +182,7 @@ def test_availability_is_computed_once_and_rechecked_after_a_failure(tmp_path, m
         calls["probe"] += 1
         return dict(GOOD_PROBE), ""
     monkeypatch.setattr(mxc, "IS_WINDOWS", True)
+    monkeypatch.setattr(mxc, "IS_LINUX", False)           # the Windows checks (build, signature, probe) on any OS
     monkeypatch.setattr(mxc, "windows_build", lambda: (26100, 9974))
     monkeypatch.setattr(mxc, "verify_install", lambda vdir: "")
     monkeypatch.setattr(mxc, "authenticode", lambda p, timeout=60: SIGNED)
@@ -203,8 +213,13 @@ def test_summary_fallback_and_fail_closed(tmp_path, monkeypatch):
     s = settings(tmp_path, enabled=True)
     assert mxc.summary(s)["membersCanStart"] is False
     sm = mxc.summary(settings(tmp_path, enabled=True, fallback="appcontainer"))
-    assert sm["membersCanStart"] is True and "AppContainer fallback" in sm["reason"]
-    assert mxc.summary(settings(tmp_path, enabled=True, backend="appcontainer"))["membersCanStart"] is True
+    if cfgmod.IS_WINDOWS:
+        assert sm["membersCanStart"] is True and "AppContainer fallback" in sm["reason"]
+        assert mxc.summary(settings(tmp_path, enabled=True, backend="appcontainer"))["membersCanStart"] is True
+    else:   # Linux (spec 048): no AppContainer - either setting is a configuration error, members' agents fail closed
+        assert sm["membersCanStart"] is False and "needs Windows" in sm["reason"]
+        sm = mxc.summary(settings(tmp_path, enabled=True, backend="appcontainer"))
+        assert sm["membersCanStart"] is False and "needs Windows" in sm["reason"]
 
 
 # ------------------------------------------------------------------ policy builder
@@ -220,10 +235,11 @@ def _layout(tmp_path):
 def test_grant_filter_refuses_the_gateways_folders(tmp_path):
     ctx = _layout(tmp_path)
     pr = Path(ctx["profiles_root"])
+    drive = tmp_path.anchor                               # a drive root: C:\ on Windows, / on Linux
     grants = {str(pr / "alice"): "modify", str(pr / "_teams" / "1"): "modify", str(tmp_path / "tools" / "py"): "read",
               str(tmp_path / "goose"): "read", str(pr / "bob"): "modify", str(pr / "bob" / "x"): "read",
               str(pr): "read", str(pr / "_system"): "modify", str(pr / "_system" / "logs"): "read",
-              str(tmp_path): "read", "C:\\": "read", "relative\\dir": "modify",
+              str(tmp_path): "read", drive: "read", "relative\\dir": "modify",
               str(tmp_path / "code"): "modify", str(tmp_path / "code" / "goose_web" / "sub"): "modify",
               str(tmp_path / "native" / "config"): "read"}
     kept, refused = mxc.filter_grants(grants, **ctx)
@@ -235,7 +251,7 @@ def test_grant_filter_refuses_the_gateways_folders(tmp_path):
     other_sys = {**ctx, "system_dir": str(tmp_path / "elsewhere" / "_system")}       # system folder elsewhere
     assert "profiles root" in mxc.grant_problem(str(pr), "read", **other_sys)
     assert "system folder" in why[os.path.normcase(str(pr / "_system" / "logs"))]
-    assert "drive or share root" in why[os.path.normcase("C:\\")] and "absolute" in why[os.path.normcase("relative\\dir")]
+    assert "drive or share root" in why[os.path.normcase(drive)] and "absolute" in why[os.path.normcase("relative\\dir")]
     assert "never writable" in why[os.path.normcase(str(tmp_path / "code"))]
     assert "native" in why[os.path.normcase(str(tmp_path / "native" / "config"))]
     # the install folder may be read (program folders), just never written
@@ -263,19 +279,26 @@ def test_policy_is_deterministic_and_locked_down(tmp_path):
               proxy_url="http://gw-1:tok@127.0.0.1:5555", system_drive="C:")
     a, b = mxc.build_policy(**kw), mxc.build_policy(**kw)
     assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
-    assert a["version"] == "1.0.0" and a["containment"] == "processcontainer"
+    win = mxc.IS_WINDOWS                                  # Linux (spec 048): the bubblewrap request, same contract
+    assert a["version"] == "1.0.0" and a["containment"] == ("processcontainer" if win else "bubblewrap")
     pr = a["process"]
-    assert pr["commandLine"] == '"C:\\Program Files\\Goose\\goose.exe" acp' and pr["inheritDefaultEnv"] is False
+    assert pr["commandLine"] == ('"C:\\Program Files\\Goose\\goose.exe" acp' if win else
+                                 "'C:\\Program Files\\Goose\\goose.exe' acp") and pr["inheritDefaultEnv"] is False
     assert not any(e.upper().startswith(("HTTPS_PROXY=", "NO_PROXY=")) for e in pr["env"])
     assert "NODE_USE_ENV_PROXY=1" in pr["env"] and "LOCALAPPDATA=C:\\LA" in pr["env"]
     assert a["filesystem"] == {"readwritePaths": sorted(["D:\\Team Share\\x", str(tmp_path / "p")], key=os.path.normcase),
                                "readonlyPaths": ["C:\\Tools\\Py"]}
-    assert a["network"] == {"egress": {"default": "deny"}, "ingress": {"default": "allow", "hostLoopback": "allow"}}
-    assert a["runtimeConfig"] == {"networkProxy": "http://gw-1:tok@127.0.0.1:5555"}
-    assert a["ui"] == {"disable": False, "clipboard": "none", "injection": False}
-    pc = a["processContainer"]
-    assert pc["ui"] == {"desktopSystemControl": False, "systemSettings": "none", "ime": False}
-    assert "C:\\" in pc["filesystem"]["enumeratePaths"] and "D:\\" in pc["filesystem"]["enumeratePaths"]
+    if win:
+        assert a["network"] == {"egress": {"default": "deny"}, "ingress": {"default": "allow", "hostLoopback": "allow"}}
+        assert a["runtimeConfig"] == {"networkProxy": "http://gw-1:tok@127.0.0.1:5555"}
+        assert a["ui"] == {"disable": False, "clipboard": "none", "injection": False}
+        pc = a["processContainer"]
+        assert pc["ui"] == {"desktopSystemControl": False, "systemSettings": "none", "ime": False}
+        assert "C:\\" in pc["filesystem"]["enumeratePaths"] and "D:\\" in pc["filesystem"]["enumeratePaths"]
+    else:   # the proxy is reached through slirp, never the host loopback; no credential in it; no UI to restrict
+        assert a["network"] == {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}}
+        assert a["runtimeConfig"] == {"networkProxy": "http://127.0.0.1:5555"} and "gw-1:tok" not in json.dumps(a)
+        assert "ui" not in a and "processContainer" not in a
     assert "telemetry" not in json.dumps(a)
     none = mxc.build_policy(**{**kw, "proxy_url": ""})
     assert none["network"] == {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}}
@@ -286,13 +309,17 @@ def test_policy_is_deterministic_and_locked_down(tmp_path):
     assert json.loads(pf.read_text(encoding="utf-8")) == a and [p.name for p in pf.parent.iterdir()] == ["x.json"]
 
 
-def test_explain_exit():
+def test_explain_exit(monkeypatch):
     js = '{"error":{"code":"policy_validation","message":"missing LOCALAPPDATA"}}'
     assert mxc.explain_exit(1, "noise\n" + js + "\n") == \
         "MXC refused to start the sandbox (policy_validation): missing LOCALAPPDATA"
+    monkeypatch.setattr(mxc, "IS_WINDOWS", True)          # wxc-exec: NTSTATUS exit codes (pure, so on any OS)
     assert "Win32k" in mxc.explain_exit(0xC0000142, "")
     assert "Win32k" in mxc.explain_exit(-1073741502, "")                          # the same code, signed
     assert mxc.explain_exit(7, "boom\nlast line") == "wxc-exec exited with code 7: last line"
+    monkeypatch.setattr(mxc, "IS_WINDOWS", False)         # Linux (spec 048): lxc-exec, no NTSTATUS codes
+    assert mxc.explain_exit(7, "boom\nlast line") == "lxc-exec exited with code 7: last line"
+    assert mxc.explain_exit(0xC0000142, "") == f"lxc-exec exited with code {0xC0000142}"
 
 
 # ------------------------------------------------------------------ workers
@@ -410,7 +437,12 @@ async def test_mxc_worker_starts_talks_and_stops(tmp_path, monkeypatch):
     assert w.state == "ready" and w.backend == "mxc" and w.transport == "stdio" and w.proxy_port
     assert (cfgd / "config.yaml").read_text(encoding="utf-8") == "OPENAI_HOST: http://127.0.0.1:4000\n"
     pol = launched[0]
-    assert pol["runtimeConfig"]["networkProxy"].endswith(f"@127.0.0.1:{w.proxy_port}")
+    wrapper = Path(spec["profile_root"]) / ".goose-web" / "proxy" / "exec.sh"
+    if mxc.IS_WINDOWS:
+        assert pol["runtimeConfig"]["networkProxy"].endswith(f"@127.0.0.1:{w.proxy_port}")
+    else:   # Linux (spec 048): the policy names the proxy without its credential; the wrapper in the profile has it
+        assert pol["runtimeConfig"]["networkProxy"] == f"http://127.0.0.1:{w.proxy_port}"
+        assert wm.proxies.proxies["alice"].token in wrapper.read_text(encoding="utf-8")
     assert os.path.realpath(spec["profile_root"]) in pol["filesystem"]["readwritePaths"]
     assert not any("_system" in p for p in pol["filesystem"]["readwritePaths"])   # refused grant dropped
     assert "gateway-secret-value" not in json.dumps(pol)                          # allow-listed env only
@@ -420,10 +452,12 @@ async def test_mxc_worker_starts_talks_and_stops(tmp_path, monkeypatch):
     assert json.loads(got)["result"] == {"protocolVersion": 1}
     assert w.describe()["sandboxBackend"] == "mxc" and Path(w.policy_file).is_file()
     port, url = w.proxy_port, pol["runtimeConfig"]["networkProxy"]
+    cred = url if mxc.IS_WINDOWS else wrapper.read_text(encoding="utf-8")
     pf = Path(w.policy_file)
     await wm.restart("alice")                                                     # crash/restart parity
     assert w.state == "ready" and w.proxy_port == port                            # the proxy survives restarts
-    assert launched[1]["runtimeConfig"]["networkProxy"] != url                    # with a new credential
+    assert (launched[1]["runtimeConfig"]["networkProxy"] if mxc.IS_WINDOWS
+            else wrapper.read_text(encoding="utf-8")) != cred                     # with a new credential
     await wm.stop("alice")
     assert not pf.exists() and w.state == "stopped"                               # policy file removed on stop
     assert "alice" in wm.proxies.proxies

@@ -3,7 +3,7 @@
 // be forced: "wait until nothing runs" (the default) or "restart now" for an administrator who knows what it costs.
 // The page never chooses where code comes from - it shows what each server-side check found and starts that.
 import { h, section, card, badge, banner, actionBtn, skeleton, errMsg, fmtDateTime, relTime, promptDialog,
-         confirmDialog, toast, checkbox } from '../ui.js';
+         confirmDialog, toast, checkbox, empty, btn } from '../ui.js';
 import { GET, POST } from '../api.js';
 
 const STATE_KIND = {
@@ -21,10 +21,10 @@ function stateLine(st) {
   const [kind, label] = STATE_KIND[st.state] || ['info', st.state];
   return h('div', { class: 'row wrap' }, badge(label, kind),
     h('span', { class: 'muted small grow' },
-      (st.from || '?') + ' -> ' + (st.to || '?')
+      (st.from || '?') + ' → ' + (st.to || '?')
       + (st.by ? ', started by ' + st.by : '')
       + (st.startedAt ? ' at ' + fmtDateTime(st.startedAt * 1000) : '')
-      + (st.force ? ' - FORCED (running work was interrupted)' : '')
+      + (st.force ? ' - forced (running work was interrupted)' : '')
       + (st.result ? ': ' + st.result : '')));
 }
 
@@ -71,7 +71,7 @@ async function forceChoice(kind) {
   } catch { /* the herd is a courtesy here: an unknown list must not block a forced start */ }
   const box = h('div', { class: 'stack-sm' },
     h('div', null, kind === 'web'
-      ? 'A forced Goose Web update restarts the gateway as soon as it has the new code: every chat that is running is interrupted.'
+      ? 'A forced Goose Web update restarts Goose Web as soon as it has the new code: every chat that is running is interrupted.'
       : 'A forced Goose update replaces the goose binary while chats may be running: the workers are restarted as soon as it is installed, and their running turns are interrupted.'),
     running.length
       ? h('div', null, h('strong', null, running.length + ' running now: '), document.createTextNode(running.slice(0, 8).join(', ') + (running.length > 8 ? ' and ' + (running.length - 8) + ' more' : '')))
@@ -114,11 +114,11 @@ function updatesSection() {
       hint: web
         ? 'Runs scripts\\upgrade.ps1 in the background: backs up the database and config.yaml, installs '
           + latest.tag + ' (commit ' + String(latest.commit).slice(0, 12) + '), runs its checks and '
-          + 'restarts the gateway. Without "force" it waits up to ' + ((d.web && d.web.waitHours) || 12)
+          + 'restarts Goose Web. Without "force" it waits up to ' + ((d.web && d.web.waitHours) || 12)
           + ' h until nothing runs; with it, running chats are interrupted.'
         : 'Runs this box\'s Goose updater for ' + version + ' (the configured installer on Windows, the root-owned '
           + 'goose-update worker on Linux): it downloads the release, checks its SHA-256 against the release, and '
-          + 'replaces the goose binary. The gateway keeps serving; the workers pick up the new binary when they '
+          + 'replaces the goose binary. Goose Web keeps serving; the workers pick up the new binary when they '
           + 'restart.',
       extra: forceBox,
       validate: (v) => v ? '' : 'Required',
@@ -173,12 +173,16 @@ function updatesSection() {
     box.replaceChildren(...out.filter(Boolean));
   };
 
-  (async () => {
+  const first = async () => {
     try {
       data = await GET('/api/admin/update'); draw();
       if (busy(data.status.web) || busy(data.status.goose)) poll();
-    } catch (e) { box.replaceChildren(banner('error', errMsg(e))); }
-  })();
+    } catch (e) {
+      box.replaceChildren(empty('alert', 'Could not load the update status', errMsg(e),
+        btn('Try again', () => { box.replaceChildren(skeleton(3)); first(); }, { size: 'sm', icon: 'refresh' })));
+    }
+  };
+  first();
   return section('Updates', null, box);
 }
 

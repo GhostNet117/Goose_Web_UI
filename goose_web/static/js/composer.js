@@ -1,5 +1,5 @@
 // Composer: autosizing input with slash commands, @mentions, attachments, send/stop/steer.
-import { h, btn, iconBtn, autosize, toast, toastError, pickFile, fmtBytes, kbd, baseName } from './ui.js';
+import { h, btn, iconBtn, autosize, toast, toastError, pickFile, fmtBytes, kbd, baseName, plural } from './ui.js';
 import { icon } from './icons.js';
 import { uploadFile, uploadLimits } from './uploader.js';
 import { GET, qs } from './api.js';
@@ -87,6 +87,7 @@ export class Composer {
     this.stopBtn.hidden = !running;
     this.steerBtn.hidden = !running || !this.o.onSteer;
     this.sendBtn.title = running ? 'Queue message (Enter) — sent when the current run finishes' : 'Send (Enter)';
+    this.sendBtn.setAttribute('aria-label', running ? 'Queue message' : 'Send');
     this.sendBtn.replaceChildren(icon(running ? 'queue' : 'send', 15));
   }
   setProgress(text) { this.progress.hidden = !text; this.progress.replaceChildren(text ? h('span', { class: 'spinner', style: { width: '11px', height: '11px' } }) : '', text ? h('span', null, text) : ''); }
@@ -99,7 +100,7 @@ export class Composer {
     this.queueRow.replaceChildren(...queue.map((q, i) => {
       const blocks = Array.isArray(q) ? q : (q.blocks || null);
       const text = blocks ? (blocks.filter((b) => b.type === 'text').map((b) => b.text).join(' ') || '[attachment]')
-        : ((q.preview || '') + (q.attachments ? ' [+' + q.attachments + ' attachment' + (q.attachments > 1 ? 's' : '') + ']' : '') || '[attachment]');
+        : ((q.preview || '') + (q.attachments ? ' [+' + plural(q.attachments, 'attachment') + ']' : '') || '[attachment]');
       const foreign = !q.local && (foreignOnly || (!!q.by && !!me && q.by.toLowerCase() !== me.toLowerCase()));
       const held = !!q.held || foreign;
       const tag = q.held ? (q.tag || (q.steer ? 'Steer not delivered' : 'Not sent yet')) : foreign ? 'Queued by ' + (q.by || 'someone else') : null;
@@ -295,7 +296,7 @@ export class Composer {
         h('span', { class: 'att-name' }, a.name), loading ? a.pctEl : h('span', { class: 'att-size' }, fmtBytes(a.size)),
         note ? h('span', { class: 'att-note', title: note }, 'link only') : null,
         loading ? h('span', { class: 'att-progress', role: 'progressbar', 'aria-label': 'Upload progress' }, a.barEl) : null,
-        iconBtn('x', loading ? 'Cancel upload' : 'Remove', () => this.removeAtt(a), { size: 'sm' }));
+        iconBtn('x', loading ? 'Cancel upload' : 'Remove ' + a.name, () => this.removeAtt(a), { size: 'sm' }));
     }));
   }
 

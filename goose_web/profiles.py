@@ -800,8 +800,12 @@ class Profiles:
                     # not feed the team by itself: a member would change what the others run (review Z-4).
                     if writable is None:
                         writable = self._member_writable_folders()
-                    o = os.path.normcase(os.path.realpath(origin))
-                    if any(o == w or o.startswith(w + os.sep) for w in writable):
+                    # Security loop 4 round 1 (CWE-829): since spec 051 members (and their agents) may write network
+                    # locations, so a source on a share - written as one, or reached through a mapped drive or a link
+                    # (it resolves to a network path) - is never followed by itself (fails closed: which shares are
+                    # theirs is not worked out by resolving shares). The administrator offers it again by hand.
+                    o = "" if is_unc_path(origin) else os.path.normcase(os.path.realpath(origin))
+                    if not o or is_unc_path(o) or any(o == w or o.startswith(w + os.sep) for w in writable):
                         log.info("library: %s %s of team %s is not followed: its source %s is in a folder members can "
                                  "write", it["kind"], name, it["team_id"], origin)
                         continue
@@ -815,19 +819,28 @@ class Profiles:
         return out
 
     def _member_writable_folders(self) -> list[str]:
-        """Folders some member's agent may write: every team folder, every team's extra folders, every member's
-        profile (resolved, case-folded)."""
+        """Folders some member's agent may write: every team folder, every team's and every person's local extra
+        folders, every member's profile (resolved, case-folded). A network location is not listed (resolving it would
+        touch the share): refresh_library refuses every source on a network path instead (security loop 4)."""
         out = [os.path.join(str(self.root), "_teams")]
         for t in self.db.query("SELECT policy FROM teams"):
             pol_ = t.get("policy") if isinstance(t.get("policy"), dict) else json.loads(t.get("policy") or "{}")
-            # Spec 047: a network (UNC) path is not a folder members can write (the file API and the sandbox
-            # refuse it), and resolving one would touch the share - left out.
             out += [str(r) for r in (pol_.get("allowed_roots") or []) if r and not is_unc_path(str(r))]
             if pol_.get("share_folder") and not is_unc_path(str(pol_["share_folder"])):
                 out.append(str(pol_["share_folder"]))
         for u in self.db.users():
             if u.get("role") != "admin" and not self.is_native(u):
                 out.append(str(self.root_for(u)))
+            # security loop 4 round 1: a person's own extra folders (policy overrides) are written by that member too
+            ov = u.get("policy_overrides")
+            if isinstance(ov, str):
+                try:
+                    ov = json.loads(ov or "{}")
+                except ValueError:
+                    ov = {}
+            ov = ov if isinstance(ov, dict) else {}
+            out += [str(r) for r in (ov.get("allowed_roots") or []) if isinstance(r, str) and r and r != "*"
+                    and not is_unc_path(r)]
         return [os.path.normcase(os.path.realpath(p)) for p in out if p and not is_unc_path(p)]
 
     def _model_gateway_provider(self, user: dict) -> tuple[str, dict] | None:

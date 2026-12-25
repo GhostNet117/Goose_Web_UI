@@ -19,6 +19,8 @@ from goose_web import sandbox as sb
 from goose_web.context import HTTPError
 from tests.test_team_profiles import ANYCHAT, client_for, env, sign_in, team, user  # noqa: F401  (env: fixture)
 
+WIN = sys.platform == "win32"   # "the same folder written another way": other case and a trailing \ only on Windows
+
 
 def _junction(link, target) -> bool:
     r = subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
@@ -45,7 +47,7 @@ def test_read_only_wins_where_the_lists_meet(tmp_path):
     other.mkdir()
     W = str(ws)
     # the same folder in both lists (override read-only, team writable): read-only
-    p = {"allowed_roots": [str(rw), str(other)], "read_roots": [str(rw).upper() + "\\"]}
+    p = {"allowed_roots": [str(rw), str(other)], "read_roots": [str(rw).upper() + "\\" if WIN else str(rw) + "/"]}
     assert pol.user_write_roots(p, W) == [W, str(other)]
     assert [x.lower().rstrip("\\") for x in pol.user_read_roots(p, W)] == [str(rw).lower()]
     # a read-only folder inside a writable one: the outer folder is only read, too
@@ -78,7 +80,7 @@ def test_cleaning_a_team_policy(tmp_path):
             c({"read_roots": bad})
         assert e.value.status == 400 and e.value.code == "bad_folder"
     # the same folder in both lists is read-only, however it is written
-    out = c({"allowed_roots": [rw, kb.upper() + "\\"], "read_roots": [kb]})
+    out = c({"allowed_roots": [rw, kb.upper() + "\\" if WIN else kb + "/"], "read_roots": [kb]})
     assert out["read_roots"] == [kb] and out["allowed_roots"] == [rw]
 
 
@@ -91,7 +93,7 @@ def test_a_read_only_folder_cannot_lie_inside_a_writable_one(tmp_path):
     pol.check_team_folders({"allowed_roots": [str(rw)], "read_roots": [str(kb)]}, **where)              # side by side
     pol.check_team_folders({"allowed_roots": [str(kb / "notes")], "read_roots": [str(kb)]}, **where)    # writable inside read-only
     for policy, extra in (({"allowed_roots": [str(rw)], "read_roots": [str(rw / "kb")]}, {}),
-                          ({"allowed_roots": [str(rw)], "read_roots": [str(rw).upper()]}, {}),
+                          ({"allowed_roots": [str(rw)], "read_roots": [str(rw).upper() if WIN else str(rw) + "/"]}, {}),
                           ({"share_folder": str(rw), "read_roots": [str(rw / "kb")]}, {}),
                           ({"read_roots": [str(rw / "kb")]}, {"own_team_folder": str(rw)})):
         with pytest.raises(ValueError, match="read-only folder cannot be, or lie inside"):

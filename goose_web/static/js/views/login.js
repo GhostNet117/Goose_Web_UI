@@ -1,5 +1,5 @@
 // Login (local + TOTP step, OIDC, LDAP label) and forced change-password screens.
-import { h, btn, input, field, toastError } from '../ui.js';
+import { h, btn, iconBtn, input, field, toastError, uid } from '../ui.js';
 import { icon, logo } from '../icons.js';
 import { POST, setCsrf, ApiError } from '../api.js';
 import { router } from '../router.js';
@@ -23,27 +23,50 @@ const LOGIN_ERRORS = new Map([
 ]);
 export function loginErrorText(code) { return LOGIN_ERRORS.get(String(code)) || 'Sign-in failed. Try again.'; }
 
+// SI-1: a "Show password" button next to a password field. It is a toggle: the name stays "Show password" and
+// aria-pressed says whether the password is shown (a toggle's name must not change with its state). The field is a
+// password field again when its form is submitted, so a browser never keeps the typed password in its autofill
+// history of text fields. Returns the row that field() labels (the label points at the input inside).
+function withReveal(inp) {
+  let hooked = false;
+  const b = iconBtn('eye', 'Show password', () => show(inp.type === 'password'), { class: 'pw-reveal' });
+  const show = (on) => {
+    inp.type = on ? 'text' : 'password';
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.replaceChildren(icon(on ? 'eyeOff' : 'eye', 15));
+    if (on && !hooked && inp.form) { hooked = true; inp.form.addEventListener('submit', () => show(false)); }
+  };
+  b.setAttribute('aria-pressed', 'false');
+  b.style.flex = 'none';
+  return h('div', { class: 'row pw-field' }, inp, b);
+}
+
 export function renderLogin(root, { authConfig, onLoggedIn }) {
   const cfg = authConfig || {};
   const brand = cfg.brand || {};
   const r = router.current();
-  const user = input({ autocomplete: 'username', name: 'username', placeholder: 'Username', autofocus: true, 'aria-label': 'Username' });
-  const pass = input({ type: 'password', autocomplete: 'current-password', name: 'password', placeholder: 'Password', 'aria-label': 'Password' });
+  // SI-1: named by their visible field labels (no placeholder repeating the label, no aria-label overriding it)
+  const user = input({ autocomplete: 'username', name: 'username', autofocus: true });
+  const pass = input({ type: 'password', autocomplete: 'current-password', name: 'password' });
   const totp = input({ inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '123 456', maxlength: 8, 'aria-label': 'Authentication code', class: 'inp totp-inp' });
   const err = h('div', { class: 'auth-err', role: 'alert' });
   const submit = btn('Sign in', null, { variant: 'primary', type: 'submit', class: 'auth-submit' });
   let step = 'password';
   const totpField = field('Authentication code', totp, 'Enter the 6-digit code from your authenticator app.');
   totpField.hidden = true;
-  const credFields = h('div', { class: 'stack' }, field(cfg.ldap && cfg.ldap.enabled ? (cfg.ldap.label || 'Directory') + ' username' : 'Username', user), field('Password', pass));
+  const credFields = h('div', { class: 'stack' }, field(cfg.ldap && cfg.ldap.enabled ? (cfg.ldap.label || 'Directory') + ' username' : 'Username', user), field('Password', withReveal(pass)));
 
   // spec 037: "Keep me signed in" - off by default; ticked, the sign-in survives closing the browser and lasts
   // cfg.rememberHours (24 at most, set by the administrator); 0 = the administrator switched it off: no checkbox.
   const keepHours = Number(cfg.rememberHours) || 0;
   const remember = h('input', { type: 'checkbox', checked: false, 'data-remember': '1' });
-  const keepField = keepHours > 0 ? h('label', { class: 'chk', title: 'Closing the browser does not sign you out. Leave it off on a shared or public computer.' },
+  const keepField = keepHours > 0 ? h('label', { class: 'chk' },
     remember, h('span', null, 'Keep me signed in (' + keepHours + (keepHours === 1 ? ' hour)' : ' hours)'))) : null;
+  // SI-1: the warning is helper text under the checkbox (it was only a tooltip), linked with aria-describedby
+  const keepHint = keepField ? h('div', { class: 'field-hint', id: 'keep-signed-in-hint' }, 'Closing the browser does not sign you out. Leave it off on a shared or public computer.') : null;
+  if (keepHint) remember.setAttribute('aria-describedby', keepHint.id);
   const form = h('form', { class: 'auth-form', autocomplete: 'on' }, credFields, totpField, keepField, err, submit);
+  if (keepHint) keepField.after(keepHint);
 
   if (r.query && r.query.error) err.textContent = loginErrorText(r.query.error);
 
@@ -83,7 +106,8 @@ export function renderLogin(root, { authConfig, onLoggedIn }) {
       showLocal ? form : null,
       oidc.length ? h('div', { class: 'auth-sep' }, h('span', null, showLocal ? 'or' : 'Sign in with')) : null,
       oidc.length ? h('div', { class: 'stack' }, oidc) : null,
-      h('div', { class: 'auth-foot muted small' }, cfg.version ? 'v' + cfg.version : '', cfg.ldap && cfg.ldap.enabled ? ' · ' + (cfg.ldap.label || 'LDAP') + ' accounts supported' : ''))));
+      // SI-1: the footer text in the muted token (--fg-2, >= 4.5:1); .auth-foot alone is the lighter --fg-3
+      h('div', { class: 'auth-foot muted small' }, h('span', { class: 'muted' }, cfg.version ? 'v' + cfg.version : '', cfg.ldap && cfg.ldap.enabled ? ' · ' + (cfg.ldap.label || 'LDAP') + ' accounts supported' : '')))));
   setTimeout(() => user.focus(), 50);
 }
 
@@ -108,11 +132,13 @@ export function strengthScore(pw) {
 
 // Reusable password change form. onDone() after success.
 export function passwordForm({ username = '', onDone, forced = false }) {
-  const cur = input({ type: 'password', autocomplete: 'current-password', placeholder: forced ? 'Temporary password' : 'Current password' });
-  const nw = input({ type: 'password', autocomplete: 'new-password', placeholder: 'New password' });
-  const conf = input({ type: 'password', autocomplete: 'new-password', placeholder: 'Repeat new password' });
+  // SI-1: no placeholders that repeat the field labels; each field has a Show password toggle
+  const cur = input({ type: 'password', autocomplete: 'current-password' });
+  const nw = input({ type: 'password', autocomplete: 'new-password' });
+  const conf = input({ type: 'password', autocomplete: 'new-password' });
   const meter = h('div', { class: 'pw-meter' }, ...Array.from({ length: 5 }, () => h('span')));
-  const hints = h('ul', { class: 'pw-hints' });
+  const hints = h('ul', { class: 'pw-hints', id: uid('pw-rules') });
+  nw.setAttribute('aria-describedby', hints.id);   // the rules list (updated while typing) describes the new password
   const err = h('div', { class: 'auth-err', role: 'alert' });
   const submit = btn('Change password', null, { variant: 'primary', type: 'submit' });
   const ALL = ['At least 12 characters', 'A lowercase letter', 'An uppercase letter', 'A number', 'A symbol'];
@@ -122,14 +148,16 @@ export function passwordForm({ username = '', onDone, forced = false }) {
     const score = pw ? strengthScore(pw) : 0;
     meter.dataset.score = String(score);
     [...meter.children].forEach((s, i) => s.classList.toggle('on', i < score));
-    const items = ALL.map((t) => h('li', { class: probs.includes(t) ? 'bad' : 'good' }, icon(probs.includes(t) ? 'x' : 'check', 12), t));
+    // AT-1 (spec 051): neutral marks until the person types - a rule is not "failed" before anything was typed
+    const items = ALL.map((t) => !pw ? h('li', { class: 'todo' }, icon('dot', 12), t)
+      : h('li', { class: probs.includes(t) ? 'bad' : 'good' }, icon(probs.includes(t) ? 'x' : 'check', 12), t));
     if (probs.includes('Must not contain your username')) items.push(h('li', { class: 'bad' }, icon('x', 12), 'Must not contain your username'));
     if (conf.value) items.push(h('li', { class: conf.value === pw ? 'good' : 'bad' }, icon(conf.value === pw ? 'check' : 'x', 12), 'Passwords match'));
     hints.replaceChildren(...items);
   };
   nw.addEventListener('input', update); conf.addEventListener('input', update);
   update();
-  const form = h('form', { class: 'auth-form' }, field(forced ? 'Current (temporary) password' : 'Current password', cur), field('New password', nw), meter, hints, field('Confirm new password', conf), err, submit);
+  const form = h('form', { class: 'auth-form' }, field(forced ? 'Current (temporary) password' : 'Current password', withReveal(cur)), field('New password', withReveal(nw)), meter, hints, field('Confirm new password', withReveal(conf)), err, submit);
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     err.textContent = '';

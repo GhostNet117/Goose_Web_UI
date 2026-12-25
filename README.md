@@ -7,7 +7,7 @@
 **Highly secure, self-hosted, multi-user AI agent platform with built-in protections — one install, many teams, every action guarded and audited.**
 
 [![CI](https://github.com/GhostNet117/Goose_Web_UI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GhostNet117/Goose_Web_UI/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.31.0-7c5cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.32.0-7c5cff)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-22d3ee)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-2ea44f)](#windows-and-linux)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776ab)](https://www.python.org/)
@@ -102,7 +102,7 @@ scripts\start-gateway.cmd          # or sign out and in again: the logon task st
 Then open <http://127.0.0.1:8710> and sign in as **your Windows user name (`%USERNAME%`)** with the initial
 password the installer printed at the end. You must change it right away.
 
-**Linux** (Ubuntu 22.04+/26.04, Debian 12+, x86_64), as root:
+**Linux** (Ubuntu 26.04, Debian 12+ with its security updates, x86_64; bubblewrap 0.11 or later for sandboxed members), as root:
 
 ```bash
 sudo bash scripts/install.sh --admin NAME      # apt packages, goose user, venv, config, unit, AppArmor, update worker
@@ -118,7 +118,7 @@ Then open `https://<host>:8710` (built-in HTTPS, [ADMINISTRATION 6.3](docs/ADMIN
 | Capability | What you get | Detail |
 |---|---|---|
 | **Per-member sandbox** | MXC process container per non-admin agent: `wxc-exec` (Windows) / `lxc-exec` bubblewrap (Linux); only granted folders exist; fail closed | [ADMINISTRATION 11.6](docs/ADMINISTRATION.md), [SECURITY-ASSESSMENT 13, 29](docs/SECURITY-ASSESSMENT.md) |
-| **Teams and least-privilege policy** | One team per member: providers, models, approval modes, folders Write/Read/Denied, network mode, Shell off, run limits, team library | [ADMINISTRATION 9](docs/ADMINISTRATION.md) |
+| **Teams and least-privilege policy** | One team per member: providers, models, approval modes, team locations Read & write / Read only / Denied (also network shares), network mode, Shell off, run limits, team library | [ADMINISTRATION 9](docs/ADMINISTRATION.md) |
 | **Denied folders** | `deny_roots`: a folder hidden from the Files page, the file API, the chat firewall and the sandbox (`deniedPaths`) — **DENY WINS** over any grant, also for a sub-folder | [ADMINISTRATION 9.4](docs/ADMINISTRATION.md) |
 | **Per-team network** | `none` (only relayed services), `internet`, `internet+lan`, chosen per team; every destination through the member's egress proxy and audited | [ADMINISTRATION 9.4, 11.6](docs/ADMINISTRATION.md) |
 | **Model gateway** | Optional loopback OpenAI-compatible endpoint: per-member tokens, route-scoped, vendor credential never leaves the source profile; team providers become routes automatically | [CHANGELOG 1.30.0](CHANGELOG.md), [ADMINISTRATION 11.6](docs/ADMINISTRATION.md) |
@@ -215,7 +215,7 @@ limits.
 
 | | Windows | Linux |
 |---|---|---|
-| Versions | Windows 10/11, Windows Server 2019+ | Ubuntu 22.04+/26.04, Debian 12+, x86_64, systemd |
+| Versions | Windows 10/11, Windows Server 2019+ | Ubuntu 26.04, Debian 12+ with its security updates (bookworm-security brings bubblewrap 0.12.0; bookworm's own 0.8.0 is too old), x86_64, systemd; bubblewrap 0.11+ for sandboxed members (Ubuntu 24.04 ships 0.9.0: they do not start) |
 | Installer | `scripts\install.ps1` | `scripts/install.sh` |
 | Service | logon task (non-elevated) + firewall rule | `goose-web.service` as the unprivileged `goose` user |
 | Sandbox backend | **MXC** `wxc-exec.exe` 1.0.1 (Windows build 26100.9278+), or AppContainer (`sandbox.backend: appcontainer`) | **MXC** `lxc-exec` 1.0.1, **bubblewrap** backend (user namespaces; AppArmor profile on hosts with `apparmor_restrict_unprivileged_userns=1`) |
@@ -264,10 +264,15 @@ limits.
   from this repository's release `prompt-guard-2-22m-onnx-1`; offline: `goose-web guard install-model --file`). It
   scores what users type (also split over messages) and, optionally, what tools return; a block stops the turn;
   blocks are audited without content; the guard can fail closed.
-- **Prompt Guard for all of Goose** (one switch, Admin > Prompt guard): Goose's own prompt-injection detection and
-  **adversary review** on for every Goose profile — Goose Desktop, the CLI, scheduled recipes and every Goose Web
-  chat — pinned in the environment and re-checked every few minutes. The coverage card gives a verdict: `guarded`
-  only when there is no gap, `NOT guarded` otherwise, with the button or command that closes each gap.
+- **Prompt Guard and adversary review for all of Goose** (Admin > Security: two switches, and **Turn on both**):
+  Goose's own prompt-injection detection, scored by Prompt Guard 2 on this computer, and **adversary review** - a
+  model judges each reviewed tool call against the rules of Admin > Adversary rules and blocks what does not fit
+  — on for every Goose profile — Goose Desktop, the CLI, scheduled recipes and every Goose Web chat —
+  re-checked every few minutes (Prompt Guard's switch is also pinned in the environment,
+  `SECURITY_PROMPT_ENABLED_OVERRIDE=true`). A cheaper **reviewer model** (a model gateway route
+  and model) can answer the reviews of sandboxed members whose team may use that route and model, instead of each
+  chat's own model (the other members keep their chat's own model). The coverage card gives a verdict: `guarded`
+  only when there is no gap, `off` when both switches are off, `NOT guarded` otherwise, with the button or command that closes each gap.
 - Terms and wording: [UI-VOICE](docs/UI-VOICE.md); detail: [ADMINISTRATION 9.10, 9.11](docs/ADMINISTRATION.md).
 
 ### Identity and access
@@ -392,7 +397,7 @@ share the existing Goose Desktop profile (`%APPDATA%\Block\goose`), so Desktop a
 recipes and settings. The installers install the Python dependencies from the hash-locked `requirements.lock`
 (`pip install --require-hashes`), and then goose-web itself with `--no-deps`.
 
-On Linux (Ubuntu 22.04+/26.04, Debian 12+), as root:
+On Linux (Ubuntu 26.04, Debian 12+ with its security updates; bubblewrap 0.11 or later for sandboxed members), as root:
 
 ```bash
 sudo bash scripts/install.sh --admin NAME      # apt packages, goose user, venv, config, unit, AppArmor, update workers
@@ -477,8 +482,10 @@ Every key, the CLI, policies, profile layout, scheduler rules and scripts are de
 - **One scheduler per profile.** Goose Desktop and the gateway must not both run the scheduler for the native
   profile, or jobs fire twice. `native_scheduler: auto` (the default) runs it in the gateway only while Desktop is
   closed.
-- **A team folder or extra folder cannot be a network (UNC) path**: it is refused at save time, and a stored one is
-  left out for members (the sandbox only grants local folders).
+- **A team folder cannot be a network (UNC) path.** A network share can be a team location on Windows (the
+  AppContainer backend cannot grant it to agents; on Linux mount the share and add the mount point). Add only
+  shares on servers your organization runs: the share's server answers every request and could lead Goose Web
+  elsewhere ([ADMINISTRATION 9.9g](docs/ADMINISTRATION.md)).
 - **macOS and Docker are not supported**; Windows and Linux (x86_64, systemd) are.
 - **No external penetration test was done.** The security assessment is a code review that checks every claim
   against the source, with automated scanning, plus independent reviews (see

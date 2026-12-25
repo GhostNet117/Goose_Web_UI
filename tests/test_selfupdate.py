@@ -3,6 +3,7 @@ repository stands in for GitHub, so no network is used), the refusals, the exact
 progress shown afterwards, and the admin API with re-authentication."""
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from goose_web.__main__ import main as cli
 import test_team_profiles as _tp
 from test_team_profiles import PW, client_for, sign_in, user
 
-env = _tp.env   # Goose Web is Windows-only (spec 016), like its CI
+env = _tp.env   # the shared fixture; Goose Web runs on Windows and Linux (spec 048), and so do these tests
 
 
 def git(cwd, *args):
@@ -41,6 +42,7 @@ def clone(env, tmp_path, monkeypatch):
     git(work, "init", "-q")
     (work / "scripts").mkdir()
     (work / "scripts" / "upgrade.ps1").write_text("# stand-in\n", encoding="utf-8")
+    (work / "scripts" / "upgrade.sh").write_text("# stand-in\n", encoding="utf-8")   # Linux: describe() needs it (spec 048)
     git(work, "add", "-A")
     git(work, "commit", "-q", "-m", "one")
     git(work, "tag", "v0.0.1")
@@ -88,8 +90,12 @@ def test_command_line_is_the_installed_upgrade_script_with_the_commit(env, tmp_p
     s, db, pr, c = env
     monkeypatch.setattr(su, "install_dir", lambda: tmp_path)
     cmd = su.command_line(s, commit="d" * 40, log_path=tmp_path / "u.log")
-    assert Path(cmd[0]).name.lower() == "powershell.exe" and Path(cmd[0]).is_absolute()
-    assert cmd[cmd.index("-File") + 1] == str(tmp_path / "scripts" / "upgrade.ps1")
+    if su.IS_WINDOWS:
+        assert Path(cmd[0]).name.lower() == "powershell.exe" and Path(cmd[0]).is_absolute()
+        assert cmd[cmd.index("-File") + 1] == str(tmp_path / "scripts" / "upgrade.ps1")
+    else:                                     # spec 048: scripts/upgrade.sh under the system's own bash
+        assert Path(cmd[0]).name == "bash" and Path(cmd[0]).is_absolute()
+        assert cmd[1] == str(tmp_path / "scripts" / "upgrade.sh")
     assert cmd[cmd.index("-Ref") + 1] == "d" * 40 and "-Detached" in cmd and cmd[cmd.index("-WaitHours") + 1] == "12"
     assert "-Force" not in cmd                                       # never interrupts running chats
 
@@ -220,6 +226,8 @@ def test_git_is_never_taken_from_the_working_directory(tmp_path, monkeypatch):
     assert g and os.path.isabs(g) and Path(g).resolve() != (planted / "git.exe").resolve()
 
 
+@pytest.mark.skipif(not su.IS_WINDOWS, reason="Windows PATH spellings (rooted, drive-relative, git.exe) and the "
+                    "pre-3.13 Windows os.path.isabs; on POSIX isabs is exact and _git_exe looks for git")
 @pytest.mark.parametrize("kind", ["rooted", "rooted-slash", "dot", "relative", "drive-relative"])
 def test_git_path_entries_need_a_drive_or_unc_prefix(tmp_path, monkeypatch, kind):
     """Third review (F1, re-review R9): before Python 3.13 os.path.isabs says yes to a rooted `\\dir` - simulated here
@@ -241,6 +249,23 @@ def test_git_path_entries_need_a_drive_or_unc_prefix(tmp_path, monkeypatch, kind
     assert su._git_exe() == str(planted / "git.exe")           # the drive-qualified entry is used
 
 
+@pytest.mark.skipif(su.IS_WINDOWS, reason="POSIX only: the shutil.which fallback of _git_exe (on Windows it is '')")
+def test_git_fallback_never_takes_a_relative_path_entry_on_posix(tmp_path, monkeypatch):
+    """Review A12 on Linux: with no absolute PATH folder holding git, _git_exe falls back to shutil.which, which also
+    searches RELATIVE PATH entries - the working directory. A git found that way is never used."""
+    planted = tmp_path / "work"
+    planted.mkdir()
+    (planted / "git").write_text("#!/bin/sh\necho planted\n", encoding="utf-8")
+    (planted / "git").chmod(0o755)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "no-program-files"))
+    for entry, cwd in (("work", tmp_path), (".", planted), (os.pathsep, planted)):   # os.pathsep: two empty entries
+        monkeypatch.chdir(cwd)
+        monkeypatch.setenv("PATH", entry)
+        found = shutil.which("git")
+        assert found and Path(found).resolve() == (planted / "git").resolve(), entry   # the entry does reach it
+        assert su._git_exe() == "", entry                                               # and it is never used
+
+
 # ------------------------------------------------------------------ describe / check
 def test_describe_refuses_what_it_cannot_update(env, clone, tmp_path, monkeypatch):
     s, db, pr, c = env
@@ -260,7 +285,7 @@ def test_describe_refuses_what_it_cannot_update(env, clone, tmp_path, monkeypatc
     assert "not a git clone" in su.describe(s)["reason"]
     monkeypatch.setattr(su, "install_dir", lambda: clone.inst)
     monkeypatch.setattr(su, "elevated", lambda: True)
-    assert "elevated" in su.describe(s)["reason"]
+    assert ("elevated" if su.IS_WINDOWS else "runs as root") in su.describe(s)["reason"]   # Linux: root (spec 048)
 
 
 def test_check_finds_the_newest_release_and_whether_it_is_newer(env, clone, monkeypatch):
@@ -445,3 +470,18 @@ def test_cli_update_check_and_status(env, clone, capsys, monkeypatch):
     assert "newest release: 9.9.9" in out and "is available" in out
     assert cli(["--config", str(cfg), "update", "status"]) == 0
     assert "last update from the browser: idle" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(su.IS_WINDOWS, reason="POSIX: the Git for Windows fallback must not apply off Windows")
+def test_the_program_files_fallback_is_windows_only(tmp_path, monkeypatch):
+    """Off Windows, Path(os.environ.get("ProgramFiles", r"C:\\Program Files")) is a RELATIVE path, so the Git for
+    Windows fallback would take a git.exe from the working directory (A12): it applies on Windows only."""
+    planted = tmp_path / "C:\\Program Files" / "Git" / "cmd" / "git.exe"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("#!/bin/sh\n", encoding="utf-8")
+    planted.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
+    monkeypatch.delenv("ProgramFiles", raising=False)
+    assert (Path("C:\\Program Files") / "Git" / "cmd" / "git.exe").is_file()   # the relative path reaches it
+    assert su._git_exe() == ""

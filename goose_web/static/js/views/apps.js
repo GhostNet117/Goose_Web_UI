@@ -22,13 +22,13 @@ export function renderApps(ctx, name) {
   const draw = () => {
     const items = all.filter((a) => !q || ((a.name || '') + ' ' + (a.description || '')).toLowerCase().includes(q));
     if (!items.length) {
-      grid.replaceChildren(all.length ? empty('search', 'No matches') : empty('apps', 'No apps yet', 'Apps are small HTML tools (MCP Apps) that can call Goose tools. Ask Goose to build one, or import an HTML file.', canEdit ? btn('Import app', importDialog, { icon: 'upload', variant: 'primary' }) : null));
+      grid.replaceChildren(all.length ? empty('search', 'No apps match “' + search.value.trim() + '”', 'Try another search.') : empty('apps', 'No apps yet', 'Apps are small HTML tools (MCP Apps) that can call Goose tools. Ask Goose to build one, or import an HTML file.', canEdit ? btn('Import app', importDialog, { icon: 'upload', variant: 'primary' }) : null));
       return;
     }
     grid.replaceChildren(...items.map((a) => h('div', { class: 'ccard app-card' },
       h('div', { class: 'ccard-head' }, h('span', { class: 'ccard-icon' }, icon('apps', 18)),
-        h('div', { class: 'grow' }, h('div', { class: 'ccard-title' }, prettyName(a.name)), h('div', { class: 'muted small mono' }, a.uri || '')),
-        iconBtn('more', 'More', (ev) => menu(ev.currentTarget, [
+        h('div', { class: 'grow' }, h('div', { class: 'ccard-title', title: prettyName(a.name) }, prettyName(a.name)), h('div', { class: 'muted small mono', title: a.uri || null }, a.uri || '')),
+        iconBtn('more', 'More actions for ' + prettyName(a.name), (ev) => menu(ev.currentTarget, [
           { label: 'Open', icon: 'play', onClick: () => router.go('/apps/' + encodeURIComponent(a.name)) },
           { label: 'Open in new tab', icon: 'external', onClick: () => window.open('/#/apps/' + encodeURIComponent(a.name), '_blank', 'noopener') },
           { label: 'Export HTML', icon: 'download', onClick: () => exportApp(a.name) },
@@ -36,9 +36,9 @@ export function renderApps(ctx, name) {
           '-',
           { label: 'Delete', icon: 'trash', danger: true, hidden: !canEdit, onClick: () => deleteApp(a.name) },
         ].filter(Boolean)))),
-      h('div', { class: 'ccard-desc' }, a.description || 'No description'),
+      h('div', { class: 'ccard-desc', title: a.description || null }, a.description || 'No description'),
       h('div', { class: 'ccard-tags' }, ...(a.mcpServers || []).map((s) => h('span', { class: 'badge' }, s)), a.width && a.height ? h('span', { class: 'badge' }, a.width + '×' + a.height) : null),
-      h('div', { class: 'ccard-foot' }, btn('Open', () => router.go('/apps/' + encodeURIComponent(a.name)), { icon: 'play', size: 'sm', variant: 'primary' })))));
+      h('div', { class: 'ccard-foot' }, btn('Open', () => router.go('/apps/' + encodeURIComponent(a.name)), { icon: 'play', size: 'sm', aria: 'Open ' + prettyName(a.name) })))));
   };
 
   const exportApp = async (n) => {
@@ -53,7 +53,7 @@ export function renderApps(ctx, name) {
   };
   const importDialog = () => {
     let mode = 'file';
-    const ta = textarea({ rows: 14, class: 'inp mono', placeholder: '<!DOCTYPE html>…' });
+    const ta = textarea({ rows: 14, class: 'inp mono', 'aria-label': 'App HTML', placeholder: '<!DOCTYPE html>…' });
     const fileInfo = h('div', { class: 'muted small' }, 'No file selected');
     let fileHtml = '';
     const drop = h('div', { class: 'dropzone', tabindex: '0', role: 'button' }, icon('upload', 20), h('div', null, 'Choose an .html file'), fileInfo);
@@ -76,12 +76,12 @@ export function renderApps(ctx, name) {
       const r = await rpc.call(G('apps/list'), {});
       all = (r.apps || []).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
       draw();
-    } catch (e) { grid.replaceChildren(banner('error', errMsg(e))); }
+    } catch (e) { grid.replaceChildren(empty('alert', 'Could not load your apps', errMsg(e), btn('Try again', () => load(), { size: 'sm', icon: 'refresh' }))); }
   }
 
   const el = h('div', { class: 'view view-page' },
     pageHeader(h('span', { class: 'row' }, iconBtn('menu', 'Toggle sidebar', () => ctx.toggleSidebar(), { class: 'only-mobile' }), 'Apps'), 'Small interactive tools that run in a sandbox and can call Goose.',
-      [search, iconBtn('refresh', 'Refresh', () => load()), canEdit ? btn('Import', importDialog, { icon: 'upload' }) : null]),
+      [search, btn('Refresh', () => load(), { icon: 'refresh', size: 'sm' }), canEdit ? btn('Import', importDialog, { icon: 'upload' }) : null]),
     h('div', { class: 'page-body' }, !canEdit ? banner('info', 'Your policy does not allow importing or deleting apps.') : null, grid));
   load();
   return { el };
@@ -143,10 +143,10 @@ function renderAppRunner(ctx, name) {
     try {
       const r = await rpc.call(G('apps/list'), {});
       app = (r.apps || []).find((a) => a.name === name) || null;
-      if (!app) { frameWrap.replaceChildren(empty('apps', 'App not found', 'No app named “' + name + '” in your profile.', btn('All apps', () => router.go('/apps')))); status.textContent = ''; return; }
+      if (!app) { frameWrap.replaceChildren(empty('apps', 'App not found', 'No app named “' + name + '” is in your profile: choose one on the Apps page.', btn('Go to Apps', () => router.go('/apps')))); status.textContent = ''; return; }
       status.textContent = app.description || '';
       mountFrame();
-    } catch (e) { frameWrap.replaceChildren(banner('error', errMsg(e))); }
+    } catch (e) { frameWrap.replaceChildren(empty('alert', 'Could not open this app', errMsg(e), btn('Go to Apps', () => router.go('/apps')))); }
   })();
 
   return {

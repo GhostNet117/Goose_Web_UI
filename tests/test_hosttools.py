@@ -687,6 +687,9 @@ async def test_unknown_names_cost_nothing_and_stops_are_idempotent(env):
 def test_a_new_member_worker_gets_no_scheduler_unless_told(tmp_path, monkeypatch):
     """R2-15"""
     import goose_web.workers as wk
+    monkeypatch.setenv("GOOSE_WEB__PATHS__PROFILES_ROOT", str(tmp_path / "profiles"))   # never the real profiles root
+    (tmp_path / "none.yaml").write_text("", encoding="utf-8")
+    monkeypatch.setenv("GOOSE_WEB_CONFIG", str(tmp_path / "none.yaml"))
     s = load_settings()
     wm = wk.WorkerManager(s)
     assert wm.register("bob", "bob", str(tmp_path), False, []).scheduler_allowed is False

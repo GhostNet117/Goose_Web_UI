@@ -109,5 +109,22 @@ export function mdElement(text, cls = 'md') {
   const d = document.createElement('div');
   d.className = cls;
   setMarkdown(d, text);
+  // spec 051 (heading-hierarchy): a document shown inside a page (md-compact) adds no page-level heading - its
+  // headings move two levels down (h1 -> h3 ... h6) and keep their look (md-h1 ... md-h4 in app.css)
+  if (/\bmd-compact\b/.test(cls)) {
+    for (const hd of [...d.querySelectorAll('h1, h2, h3, h4, h5, h6')]) {
+      const lvl = Number(hd.tagName[1]);
+      const n = document.createElement('h' + Math.min(6, lvl + 2));
+      // security loop 4 round 2 (CWE-755): the attribute NODES move - setAttribute refuses some names the HTML
+      // parser and DOMPurify keep (a data-* name with a character outside the XML Name rules), and one such
+      // attribute would make the whole page fail; nothing is re-parsed or renamed
+      for (const a of [...hd.attributes]) n.setAttributeNode(hd.removeAttributeNode(a));
+      n.classList.add('md-h' + Math.min(lvl, 4));
+      // security loop 4 round 3 (CWE-755): one node at a time - a spread of a heading's children into one call
+      // throws (RangeError) for a heading with very many children, which the document's author decides
+      while (hd.firstChild) n.appendChild(hd.firstChild);
+      hd.replaceWith(n);
+    }
+  }
   return d;
 }

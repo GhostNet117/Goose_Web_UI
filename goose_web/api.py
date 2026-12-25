@@ -27,10 +27,11 @@ from . import guard as guardmod
 from . import guardmodel, hosttasks, logjanitor, prefsync, security, tls, useritems, winsec
 from . import retention, uploads   # specs 039 (chunked uploads) and 040 (chat retention)
 from . import files as files_api   # spec 041: the Files page
+from . import shareio              # spec 051 R6-3: changes on a share through verified handles
 from . import policy as acp_policy
 from . import transcript as transcript_mod
 from .auth import AuthError
-from .context import Ctx, HTTPError, body_json, read_body
+from .context import Ctx, HTTPError, body_json, read_body, share_thread
 from .hub import RpcError
 from .policy import ANY, BOOL_KEYS, CHAT_LISTS, DEFAULT_POLICY, LIST_KEYS
 from .profiles import HINT_FILE_NAMES
@@ -674,15 +675,27 @@ async def fs_roots(request: Request):
             roots += [{"path": f"{chr(65 + i)}:\\", "label": f"{chr(65 + i)}:"} for i in range(26) if mask >> i & 1]
         else:
             roots.append({"path": "/", "label": "/"})
+        # spec 051: the teams' network locations - the only way an administrator's browser reaches a share
+        labels = files_api._all_labels(c)
+        roots += [{"path": r, "label": acp_policy.root_label(labels, r) or files_api._share_label(r), "kind": "network",
+                   "noCwd": os.name == "nt"} for r in c.network_roots()]
     else:
         c.profiles.ensure_layout(u)
         p = c.policy_for(u)
         team_folder = p.get("team_folder")
         team_label = "Team: " + str((p.get("team") or {}).get("name") or "")
         ro = set(c.read_roots_for(u, p))
-        roots = [{"path": r, "label": "Workspace" if i == 0 else team_label if r == team_folder else
-                  os.path.basename(r.rstrip("\\/")) or r, "access": "read" if r in ro else "write"}
-                 for i, r in enumerate(c.roots_for(u, p))]
+        labels = p.get("root_labels") or {}
+        roots = []
+        for i, r in enumerate(c.roots_for(u, p)):
+            net = security.is_unc_path(r)
+            # spec 051 FR-010: the name the administrator gave the location; a share is never a working folder on
+            # Windows (noCwd: the folder picker offers it for browsing only)
+            label = "Workspace" if i == 0 else team_label if r == team_folder else \
+                acp_policy.root_label(labels, r) or (files_api._share_label(r) if net else
+                                                     os.path.basename(r.rstrip("\\/")) or r)
+            roots.append({"path": r, "label": label, "access": "read" if r in ro else "write",
+                          **({"kind": "network", "noCwd": os.name == "nt"} if net else {})})
     return ok({"roots": roots, "home": str(ws), "defaultCwd": str(ws)})
 
 
@@ -694,6 +707,45 @@ READ_ONLY_MESSAGE = "You do not have write access to this folder, so files canno
 MKDIR_MAX_NEW = 32         # folders one "New folder" may create at once (parents included)
 
 
+def _own_network_location(c: Ctx, u: dict, p: str) -> bool:
+    """Security round 1 (CWE-204): `p` lies (lexically, nothing is opened) inside a network location this person
+    holds - their team's or their own (an administrator: any team's)."""
+    canon = acp_policy.network_location(p)
+    if not canon or not acp_policy._known_location(canon):
+        return False
+    mine = c.network_roots() if u["role"] == "admin" else \
+        [r for r in c.roots_for(u) if security.is_unc_path(str(r))]
+    c0 = acp_policy._plain_path(canon)
+    return any(acp_policy._within(c0, acp_policy._plain_path(acp_policy.network_location(r) or r)) for r in mine)
+
+
+async def _acheck_path(c: Ctx, u: dict, p: str, write: bool = False) -> Path:
+    """_check_path for a request handler. Security round 1 (CWE-400): a network path is checked in a worker thread -
+    its checks may wait on SMB (reachability, link resolution), which must never stall the event loop that serves
+    every user. A local path is checked as before."""
+    if p and security.is_unc_path(str(p)):
+        return await share_thread(u, _check_path, c, u, p, write)     # rounds 2-5: a few per person at once (context.share_thread)
+    return _check_path(c, u, p, write)
+
+
+async def _apath_ok(c: Ctx, u: dict, p: str, write: bool = False) -> bool:
+    """c.path_ok for a request handler: in a worker thread for a network path (security round 1, CWE-400)."""
+    if p and security.is_unc_path(str(p)):
+        return await share_thread(u, c.path_ok, u, p, write)
+    return c.path_ok(u, p, write)
+
+
+async def _acp_check(method: str, params: dict, user: Any = None, **kw: Any) -> None:
+    """policy.check for a request handler: in a worker thread when a folder of the call is a network path (its
+    checks may wait on SMB - security round 1, CWE-400), as one of `user`'s share checks (round 4, CWE-770: the
+    per-person gate). policy.check rewrites `params` in place either way."""
+    if acp_policy.touches_network(params):
+        import functools
+        await share_thread(user, functools.partial(acp_policy.check, method, params, **kw))
+    else:
+        acp_policy.check(method, params, **kw)
+
+
 def _check_path(c: Ctx, u: dict, p: str, write: bool = False) -> Path:
     """The path as a Path when the user may be there; `write`: when the user may create or change things there
     (403 read_only_folder otherwise - a folder the team may only read, spec 031)."""
@@ -701,34 +753,64 @@ def _check_path(c: Ctx, u: dict, p: str, write: bool = False) -> Path:
         raise HTTPError(400, "bad_path", f"That path is longer than {acp_policy.MAX_PATH_CHARS} characters or has "
                                          f"more than {acp_policy.MAX_PATH_PARTS} levels")
     if not p or not c.path_ok(u, p):
+        if p and security.is_unc_path(p) and _own_network_location(c, u, p) and not acp_policy.unc_reachable(p):
+            # spec 051: a network location of this person whose server does not answer - said as such, not as "not
+            # allowed". Security round 1 (CWE-204): only for a location the caller holds - another team's location
+            # gets the same 403 as any other folder (and its server is not probed for them).
+            share = "\\".join(acp_policy.network_location(p).split("\\")[:4])
+            raise HTTPError(503, "share_unreachable", f"The network share {share} is not reachable right now (its "
+                                                      "server did not answer). Try again later, or ask an "
+                                                      "administrator to check the share.")
         raise HTTPError(403, "path_forbidden", "That folder is outside your allowed folders (or is a denied folder)")
     if write and not c.path_ok(u, p, write=True):
         raise HTTPError(403, "read_only_folder", "Your team may only read this folder; nothing can be created or "
                                                  "changed in it.")
     if files_api.has_recycle_component(p):    # spec 041: the recycle folder is reached by no route but restore
         raise HTTPError(404, "not_found", "Not found")
-    return Path(p)
+    # security round 2 (CWE-41): a network path goes on in its canonical form (\\server\share\...) - the form path_ok
+    # checked and the deny lists use - never as the caller spelled it (//?/UNC/..., forward slashes)
+    return Path(acp_policy.network_location(p) or p) if security.is_unc_path(p) else Path(p)
 
 
 async def fs_list(request: Request):
     c = ctx(request)
     u = c.require(request).user
     path = request.query_params.get("path") or str(c.profiles.workspace(u))
-    p = _check_path(c, u, os.path.abspath(path))
-    if not p.is_dir():
+    p = await _acheck_path(c, u, os.path.abspath(path))
+    net = security.is_unc_path(str(p))
+    share = files_api._share_here(p)         # Windows: the folder's verified handle says whether it is one (R6-3)
+    if not share and not (await asyncio.to_thread(p.is_dir) if net else p.is_dir()):
         raise HTTPError(404, "not_found", "Folder not found")
 
     deny = list(getattr(c.roots_for(u), "deny", None) or [])     # spec 048: denied sub-folders are hidden here too
 
     def scan():
         out = []
-        with os.scandir(p) as it:
+        # security rounds 1-2 (CWE-400, CWE-41): on a share the listed folder is resolved ONCE (long names, its
+        # canonical form) and each entry compared as that folder + the name the server listed - not resolved one by
+        # one over SMB, and never in the caller's spelling (//?/UNC/..., an 8.3 alias of a parent). Opening an entry
+        # is checked again in full. A share folder that cannot be resolved lists nothing (fail closed).
+        # Security finding R6-3 (CWE-367): on Windows the share folder is opened once, its handle verified to be on
+        # the checked server and share, and listed through that handle; the base is that very open's final path.
+        if share:
+            listing = files_api.scan_checked(p, 5001)
+            base = listing.base
+        else:
+            base = acp_policy.listing_base(str(p)) if (net and deny) else None
+            if net and deny and base is None:
+                return []
+            listing = os.scandir(p)
+        if share and deny and base is None:
+            return []
+        with listing as it:
             for i, e in enumerate(it):
                 if i >= 5000:
                     break
                 if files_api.is_recycle_name(e.name):    # spec 041: never listed
                     continue
-                if deny and acp_policy._hits_deny(e.path, deny):    # review round 1 finding 5: as files.list_route
+                # review round 1 finding 5: as files.list_route
+                if deny and acp_policy._hits_deny(os.path.join(base, e.name) if base else e.path, deny,
+                                                  lexical_unc=True):
                     continue
                 try:
                     st = e.stat()
@@ -740,20 +822,24 @@ async def fs_list(request: Request):
         return out[:2000]
     try:
         entries = await asyncio.to_thread(scan)
+    except files_api.winshare.SentElsewhere:
+        raise HTTPError(403, "denied", "The share sent this folder to another place; it is not listed.")
     except PermissionError:
         raise HTTPError(403, "denied", "Access denied by the file system")
-    parent = str(p.parent) if p.parent != p and c.path_ok(u, str(p.parent)) else None
+    except (FileNotFoundError, NotADirectoryError):
+        raise HTTPError(404, "not_found", "Folder not found")
+    parent = str(p.parent) if p.parent != p and await _apath_ok(c, u, str(p.parent)) else None
     return ok({"path": str(p), "parent": parent, "entries": entries,
-               "access": "write" if c.path_ok(u, str(p), write=True) else "read"})
+               "access": "write" if await _apath_ok(c, u, str(p), write=True) else "read"})
 
 
 async def fs_mkdir(request: Request):
     c = ctx(request)
     u = c.require(request).user
     b = await body_json(request)
-    p = _check_path(c, u, os.path.abspath(str(b.get("path") or "")), write=True)
+    p = await _acheck_path(c, u, os.path.abspath(str(b.get("path") or "")), write=True)
     _refuse_hint_name(u, p.name)
-    _refuse_agents_dir(u, p)
+    await acp_policy.off_loop_for_network(_refuse_agents_dir, u, p)     # security round 1: a share off the loop
     def make() -> None:
         # Files second review (F-15): the folders this makes may not carry format characters that reorder or hide
         # text (U+202E shows "case<RLO>txt.exe" reversed, U+200B is invisible). Refused, not cleaned: the path is the
@@ -767,12 +853,16 @@ async def fs_mkdir(request: Request):
         if any(has_unwanted_format_chars(n) for n in new):
             raise HTTPError(400, "bad_name", "A folder name cannot contain invisible or direction-changing "
                                              "characters.")
-        p.mkdir(parents=True, exist_ok=True)
+        shareio.makedirs(p, exist_ok=True)      # a share: each one inside the verified handle of the one above (R6-3)
 
     try:
         await asyncio.to_thread(make)
     except PermissionError:
         raise HTTPError(403, "denied", "Access denied by the file system")
+    except FileNotFoundError:      # spec 051: a share whose server is gone, or a drive that is not there
+        raise HTTPError(404, "not_found", "The folder could not be created: its location was not found")
+    except OSError as e:
+        raise HTTPError(409, "failed", f"The folder could not be created ({e.__class__.__name__})")
     return ok({"path": str(p)})
 
 
@@ -892,6 +982,12 @@ async def fs_upload(request: Request):
     c = ctx(request)
     u = c.require(request).user
     base = os.path.abspath(request.query_params.get("dir") or "")
+    if security.is_unc_path(base):
+        # security round 1 (CWE-400): attachments go to the chat's folder, which is never a network location (UNC
+        # working folders are refused); the writes below run on the event loop and must not wait on SMB. Files are
+        # uploaded to a share from the Files page (resumable uploads, in worker threads).
+        raise HTTPError(400, "bad_path", "Attachments are saved in the chat's folder, which cannot be a network "
+                                         "location. Upload to a share from the Files page.")
     try:
         _check_path(c, u, base, write=True)
         # the folder that is written to, as it resolves: the gateway is not in a sandbox, so this check is what
@@ -959,7 +1055,7 @@ async def fs_download(request: Request):
     c = ctx(request)
     u = c.require(request).user
     files_api.gate(c, u)     # spec 041: the Files switch, audited like /api/files/download
-    p = _check_path(c, u, os.path.abspath(request.query_params.get("path") or ""))
+    p = await _acheck_path(c, u, os.path.abspath(request.query_params.get("path") or ""))
     # Always a download: octet-stream (never a type a browser renders inline) + attachment + sandbox CSP; audited
     # files.download with the SHA-256 of the bytes sent, like /api/files/download.
     return await files_api.download_response(c, request, u, p, route="/api/fs/download")
@@ -969,10 +1065,22 @@ async def fs_read(request: Request):
     c = ctx(request)
     u = c.require(request).user
     files_api.gate(c, u)     # spec 041: the Files switch, audited
-    p = _check_path(c, u, os.path.abspath(request.query_params.get("path") or ""))
-    if not p.is_file():
+    p = await _acheck_path(c, u, os.path.abspath(request.query_params.get("path") or ""))
+    # loop 2 round 3 (CWE-367): on a share whether it is a file comes from its verified handle, never a lookup by name
+    if not await asyncio.to_thread(files_api.is_file_checked, p):
         raise HTTPError(404, "not_found", "File not found")
-    data = await asyncio.to_thread(lambda: p.open("rb").read(1024 * 1024 + 1))
+    def read() -> bytes:
+        with files_api.open_checked(p) as f:      # security round 6: on a share, the handle stays on the checked share
+            return f.read(1024 * 1024 + 1)
+    try:
+        data = await asyncio.to_thread(read)
+    except files_api.winshare.SentElsewhere:
+        raise HTTPError(403, "denied", "The share sent this file to another place; it is not read.")
+    except PermissionError:
+        # spec 051 release: a plain access denied (a local file too) is said as such, never as a share referral
+        raise HTTPError(403, "denied", "Access denied by the file system (or the file is in use)")
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        raise HTTPError(404, "not_found", "File not found")      # gone or replaced since the file check
     await files_api.audit_file(c, request, u, p, "files.read", route="/api/fs/read", sent=data[:1024 * 1024])
     return ok({"path": str(p), "content": data[:1024 * 1024].decode("utf-8", "replace"),
                "truncated": len(data) > 1024 * 1024})
@@ -1013,7 +1121,7 @@ async def _acp_request(c: Ctx, request: Request, user: dict, up, method: str, pa
     (policy.check) and audits a denial the same way the hub does ("acp.denied")."""
     policy = c.policy_for(user)
     try:
-        acp_policy.check(method, params, is_admin=user["role"] == "admin", policy=policy,
+        await _acp_check(method, params, user=user, is_admin=user["role"] == "admin", policy=policy,
                          roots=c.roots_for(user, policy))
     except acp_policy.Denied as e:
         c.audit(request, "acp.denied", user, target=method, detail={"reason": str(e), "via": "rest"}, ok=False)
@@ -1131,7 +1239,7 @@ async def session_transcript(request: Request):
             raise gone
         policy = c.policy_for(user)
         try:
-            acp_policy.check("session/load", {"sessionId": sid, "cwd": info["workingDir"]},
+            await _acp_check("session/load", {"sessionId": sid, "cwd": info["workingDir"]}, user=user,
                              is_admin=user["role"] == "admin", policy=policy, roots=c.roots_for(target, policy))
         except acp_policy.Denied as e:
             c.audit(request, "acp.denied", user, target="session/load",
@@ -1443,7 +1551,9 @@ async def admin_user(request: Request):
         # spec 048)
         folders = {k: ov[k] for k in ("allowed_roots", "read_roots", "deny_roots") if k in ov}
         if folders:
-            ov.update(_clean_policy({**folders}, c))
+            # security round 1 (CWE-400): the folder checks look a network location's server up afresh (a save) -
+            # in a worker thread, never on the event loop
+            ov.update(await asyncio.to_thread(_clean_policy, {**folders}, c))
             # ... and a read-only folder must not lie inside what this person may write through their team
             teams = c.db.user_teams(u["id"])
             eff = acp_policy.effective_policy({**u, "policy_overrides": ov}, teams)
@@ -1568,6 +1678,132 @@ async def admin_user_provision(request: Request):
 
 
 # ====================================================================== admin: teams
+# ---------------------------------------------------------------------- admin: team locations (spec 051)
+_NETWORK_FS = frozenset({"cifs", "smb3", "smbfs", "nfs", "nfs4", "9p", "fuse.sshfs", "ceph", "glusterfs",
+                         "fuse.glusterfs", "davfs", "fuse.rclone", "fuse.s3fs", "afs"})
+
+
+def _mount_type(path: str) -> str:
+    """Linux: the file system type of the mount `path` lies on (/proc/self/mountinfo, the longest mount point that
+    holds it); "" elsewhere or when unknown."""
+    if os.name == "nt":
+        return ""
+    best, kind = "", ""
+    try:
+        real = os.path.realpath(path)
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                left, _, right = line.partition(" - ")
+                mp = left.split(" ")[4].replace("\\040", " ") if len(left.split(" ")) > 4 else ""
+                fs = right.split(" ")[0] if right else ""
+                if mp and (real == mp or real.startswith(mp.rstrip("/") + "/")) and len(mp) >= len(best):
+                    best, kind = mp, fs
+    except (OSError, IndexError, ValueError):
+        return ""
+    return kind
+
+
+def _folder_rules(c: Ctx, team: dict) -> dict:
+    """The C-11 context of _clean_policy for one team (what folder_grant_problem / deny_grant_problem need)."""
+    from .config import default_native_goose_root
+    natives = [default_native_goose_root(), str(c.db.get_setting("native_root") or "")]
+    natives += [str(u.get("profile_path") or "") for u in c.db.users() if u.get("profile_mode") == "native"]
+    return {"profiles_root": str(c.settings.profiles_root), "system_dir": str(c.settings.system_dir),
+            "native_roots": [n for n in natives if n], "users_root": os.path.dirname(os.path.expanduser("~")),
+            "own_team_folder": str(c.profiles.team_folder(team))}
+
+
+def _location_check(c: Ctx, team: dict, path: str, access: str) -> dict:
+    """Spec 051 FR-012: may `path` be this team's location with `access`, and does it work from here? Runs as the
+    gateway's account - the account the file browser and (on both systems) the members' sandbox use the share as."""
+    import secrets as _secrets
+    t0 = time.perf_counter()
+    rules = _folder_rules(c, team)
+    out: dict[str, Any] = {"path": path, "access": access, "ok": False, "problem": "", "exists": None,
+                           "reachable": None, "readable": None, "writable": None, "network": False, "fsType": ""}
+    if access == "deny":
+        why = acp_policy.deny_grant_problem(path, profiles_root=rules["profiles_root"], system_dir=rules["system_dir"],
+                                            native_roots=rules["native_roots"], own_team_folder=rules["own_team_folder"])
+    else:
+        why = acp_policy.folder_grant_problem(path, profiles_root=rules["profiles_root"], system_dir=rules["system_dir"],
+                                              native_roots=rules["native_roots"], users_root=rules["users_root"])
+        if not why:          # loop 2 rounds 4-5: a network read-only folder (strict) or location as it really is
+            why = acp_policy.network_alias_problem(path, strict=access == "read")
+    if why:
+        out["problem"] = why
+        return out
+    canon = acp_policy.network_location(path) or path
+    out["path"] = canon
+    if security.is_unc_path(canon):
+        out["network"] = True
+        acp_policy.register_network_roots([canon])       # an administrator named it; it is checked now
+        server = canon[2:].split("\\")[0].lower()
+        acp_policy._UNC_REACH.pop(server, None)          # a check asks afresh
+        out["reachable"] = acp_policy.unc_reachable(canon)
+        if not out["reachable"]:
+            out["problem"] = "the server does not answer on SMB (TCP 445 or 139) from this computer"
+            return out
+    else:
+        out["reachable"] = True
+        out["fsType"] = _mount_type(canon)
+        out["network"] = out["fsType"] in _NETWORK_FS
+    out["exists"] = os.path.isdir(canon)
+    if not out["exists"]:
+        out["problem"] = "the folder does not exist, or the gateway's account cannot see it"
+        return out
+    try:
+        # R6-3 (CWE-367): a share folder is read through its verified handle, and the write probe is made inside
+        # it and deleted through its own handle - a referral elsewhere is refused, never written to
+        with files_api.scan_checked(canon, 1) as it:
+            next(it, None)
+        out["readable"] = True
+    except OSError as e:
+        out["readable"] = False
+        out["problem"] = f"the gateway's account cannot read it ({e.__class__.__name__})"
+        if isinstance(e, files_api.winshare.SentElsewhere):
+            out["problem"] = "the share sent the gateway to another place (a DFS referral or a redirect)"
+        return out
+    if access == "write":
+        try:
+            shareio.probe_write(canon, f".goose-web-check-{_secrets.token_hex(6)}")
+            out["writable"] = True
+        except OSError as e:
+            out["writable"] = False
+            out["problem"] = f"the gateway's account cannot write there ({e.__class__.__name__})"
+            return out
+    if out["network"] and os.name == "nt" and str(c.settings.get("sandbox", "backend") or "mxc").lower() == "appcontainer":
+        out["note"] = "the AppContainer sandbox backend cannot grant a share: members reach it in the file browser only"
+    out["ok"] = True
+    out["ms"] = round((time.perf_counter() - t0) * 1000)
+    return out
+
+
+async def admin_team_location_check(request: Request):
+    """POST {path, access: write | read | deny} -> what _location_check found (12 s at most)."""
+    c = ctx(request)
+    admin = c.require(request, admin=True).user
+    tid = int(request.path_params["tid"])
+    t = c.db.one("SELECT * FROM teams WHERE id=?", (tid,))
+    if not t:
+        raise HTTPError(404, "not_found", "No such team")
+    b = await body_json(request)
+    path = str(b.get("path") or "").strip()[:2000]
+    access = str(b.get("access") or "read").strip().lower()
+    if access not in ("write", "read", "deny") or not path:
+        raise HTTPError(400, "bad_request", "path and access (write, read or deny) are required")
+    if acp_policy.path_too_long(path):
+        raise HTTPError(400, "bad_path", "That path is too long")
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(_location_check, c, t, path, access), timeout=12)
+    except asyncio.TimeoutError:
+        res = {"path": path, "access": access, "ok": False, "problem": "the check took longer than 12 seconds "
+               "(the share or the disk did not answer in time)"}
+    c.audit(request, "team.location_check", admin, target=t["name"],
+            detail={"path": path[:300], "access": access, "ok": bool(res.get("ok")),
+                    "problem": str(res.get("problem") or "")[:200]}, ok=bool(res.get("ok")))
+    return ok(res)
+
+
 def _clean_policy(p: dict, c: Ctx | None = None, team: dict | None = None) -> dict:
     """A team policy as it is stored. `team`: the team it is for (its own folder counts as writable when a
     read-only folder is checked for lying inside one)."""
@@ -1628,8 +1864,9 @@ def _clean_policy_fields(p: dict) -> dict:
             if k in ("allowed_roots", "read_roots", "deny_roots"):
                 bad = [r for r in v if r == ANY or not os.path.isabs(r)]
                 if bad:
-                    raise HTTPError(400, "bad_folder", f"Extra folders must be absolute paths: {bad[0]}")
-                v = list(dict.fromkeys(v))
+                    raise HTTPError(400, "bad_folder", f"Locations must be absolute paths: {bad[0]}")
+                # spec 051: a network location is stored in its one canonical form (\\server\share\...)
+                v = list(dict.fromkeys(acp_policy.network_location(r) or r for r in v))
             out[k] = v
     if out.get("read_roots") and out.get("allowed_roots"):
         # spec 031: the same folder in both lists is read-only (the lesser access), whatever order they came in
@@ -1658,7 +1895,18 @@ def _clean_policy_fields(p: dict) -> dict:
         sf = str(p["share_folder"]).strip()[:500]
         if not os.path.isabs(sf):
             raise HTTPError(400, "bad_folder", "The team folder must be an absolute path")
+        if security.is_unc_path(sf):
+            # spec 047 / 051: the team's own folder stays on a local drive; a share is a team LOCATION
+            raise HTTPError(400, "bad_folder", "Not allowed as a team folder: the team folder must be on a local "
+                                               "drive (a network (UNC) path is not); add the share as a team location "
+                                               "instead")
         out["share_folder"] = sf
+    if isinstance(p.get("root_labels"), dict):
+        # spec 051 FR-010: the names members see; only for folders this policy holds
+        lists = [r for k in ("allowed_roots", "read_roots", "deny_roots") for r in (out.get(k) or [])]
+        out["root_labels"] = acp_policy.clean_root_labels(
+            p["root_labels"], folders=lists if any(k in out for k in ("allowed_roots", "read_roots", "deny_roots"))
+            else None)
     if isinstance(p.get("guard"), dict):
         out["guard"] = guardmod.clean_team_guard(p["guard"])   # spec 018
     # spec 029: this team's members must sign in with two-factor. Third review H-3: "true" from a script was dropped
@@ -1715,7 +1963,8 @@ def _team_view(c: Ctx, t: dict) -> dict:
                     if isinstance(e, dict) and e.get("type") in ("builtin", "platform") and e.get("name")},
                 command_items={r["name"] for r in ext_rows
                                if acp_policy.is_command_extension((r.get("payload") or {}).get("entry"))},
-                sandbox=_sandbox_on(c), sandbox_backend=_sandbox_backend_name(c), **_host_tool_view(c, t))}
+                sandbox=_sandbox_on(c), sandbox_backend=_sandbox_backend_name(c), protected=c.protected_folders(),
+                **_host_tool_view(c, t))}
 
 
 def _sandbox_backend_name(c: Ctx) -> str:
@@ -1760,7 +2009,8 @@ async def admin_teams(request: Request):
         raise HTTPError(409, "exists", "A team with that name exists")
     import json as _json
     # personal hints are on for a new team unless the request says otherwise (policy.NEW_TEAM_POLICY)
-    cleaned = {**acp_policy.NEW_TEAM_POLICY, **_clean_policy(b.get("policy") or {}, c)}
+    cleaned = {**acp_policy.NEW_TEAM_POLICY,
+               **(await asyncio.to_thread(_clean_policy, b.get("policy") or {}, c))}    # security round 1: off the loop
     tid = c.db.execute("INSERT INTO teams(name, description, policy, created_at) VALUES(?,?,?,?)",
                        (name, str(b.get("description") or "")[:500], _json.dumps(cleaned), time.time()))
     # the team's own folder is known only now (its id): a read-only folder must not lie inside it (R-4)
@@ -1797,7 +2047,7 @@ async def admin_team(request: Request):
         stored = t.get("policy") if isinstance(t.get("policy"), dict) else {}
         newp = stored
         if "policy" in b:
-            newp = _clean_policy(b["policy"], c, t)
+            newp = await asyncio.to_thread(_clean_policy, b["policy"], c, t)     # security round 1: off the loop
             # assessment 2026-11-25 F-8: a save that does not carry the Files switches (a script, a page from before
             # they existed) keeps what is stored instead of switching them off unasked
             for k in acp_policy.FILES_KEYS:
@@ -2116,13 +2366,71 @@ def _goosesec_view(c: Ctx) -> dict:
     except Exception as e:
         log.exception("goose security: coverage")
         cov = {"overall": "unknown", "rows": [], "gaps": 0, "error": f"{e.__class__.__name__}"}
-    return {"settings": goosesec.load(c.db), "chosen": goosesec.chosen(c.db), "defaults": goosesec.DEFAULTS,
+    cfg = goosesec.load(c.db)
+    from .config import sandbox_on
+    gw = c.modelgw
+    gw_on = bool(gw is not None and getattr(gw, "listening", False))
+    # the members whose models go through the model gateway: sandboxed members (an administrator, isolated or not,
+    # reaches models directly - Profiles._model_gateway_providers)
+    gw_members = [u for u in members if u.get("role") != "admin"] if (gw_on and sandbox_on(c.settings)) else []
+    try:   # security round 1: a reviewer model answers only members who may use its route and model
+        reach = gw.reviewer_reach(gw_members) if gw_members and hasattr(gw, "reviewer_reach") else {}
+    except Exception:
+        log.exception("goose security: reviewer reach")
+        reach = {}
+    return {"settings": cfg, "chosen": goosesec.chosen(c.db), "defaults": goosesec.DEFAULTS,
             "listener": c.classify.describe() if c.classify is not None else None,
             "native": goosesec.native_state(c.db), "hasNative": bool(c.profiles._native_admin()),
             "nativeManaged": goosesec.native_managed(c.settings),
             "members": len(members), "gooseVersion": c.goose_version, "coverage": cov,
             "checkMinutes": c.settings.get("guard", "native_check_minutes", 5),
-            "limits": {"rulesChars": goosesec.MAX_RULES_CHARS, "tools": goosesec.MAX_TOOLS}}
+            "limits": {"rulesChars": goosesec.MAX_RULES_CHARS, "tools": goosesec.MAX_TOOLS},
+            # spec 051: the reviewer model of adversary review and the adversary rules page
+            "reviewerOptions": _reviewer_options(gw) if gw_on else [],
+            "reviewerStats": gw.reviewer_stats() if gw_on and hasattr(gw, "reviewer_stats") else None,
+            "gatewayOn": gw_on, "sandboxOn": sandbox_on(c.settings),
+            "gatewayMembers": len(gw_members), "reviewerReach": reach,
+            "builtinRules": goosesec.GOOSE_BUILTIN_RULES, "adversaryFile": goosesec.adversary_text(cfg)}
+
+
+def _reviewer_options(gw) -> list[dict]:
+    """Spec 051: every model gateway route an administrator can pick as the reviewer model - id, models, where it
+    goes (the provider behind it, never a credential) and its last probe."""
+    from urllib.parse import urlsplit
+    probes = {}
+    try:
+        probes = gw.probe_cache() or {}
+    except Exception:
+        probes = {}
+    out = []
+    for r in list(getattr(gw, "routes", None) or []):
+        p = probes.get(r.id)
+        health = "unknown" if not isinstance(p, (list, tuple)) or len(p) < 3 else ("ok" if p[2] else "failed")
+        try:        # security round 2: the host and port only - never a user:password a base_url may carry
+            sp = urlsplit(r.base_url) if r.base_url else None
+            host = ((sp.hostname or "") + (f":{sp.port}" if sp.port else "")) if sp else ""
+        except ValueError:
+            host = ""
+        out.append({"id": r.id, "models": list(r.models), "engine": r.engine, "origin": r.origin,
+                    "provider": r.provider_id or host, "host": host, "health": health})
+    return out
+
+
+def _check_reviewer(c: Ctx, cfg: dict) -> None:
+    """Spec 051 FR-001: a chosen reviewer must be a route of the model gateway that serves the chosen model."""
+    from . import goosesec
+    route_id, model = goosesec.reviewer_of(cfg)
+    if not route_id:
+        return
+    gw = c.modelgw
+    if gw is None or not getattr(gw, "listening", False):
+        raise HTTPError(400, "bad_settings", "The model gateway is not running (config.yaml modelgw), so no reviewer "
+                                             "model can be used. Choose \"The chat's own model\".")
+    route = gw.route_by_id(route_id)
+    if route is None:
+        raise HTTPError(400, "bad_settings", f"{route_id} is not a route of the model gateway.")
+    if route.upstream_for(model) is None:
+        raise HTTPError(400, "bad_settings", f"Route {route_id} does not serve the model {model}.")
 
 
 async def _goosesec_apply(c: Ctx, adopt: bool = False) -> dict:
@@ -2131,6 +2439,8 @@ async def _goosesec_apply(c: Ctx, adopt: bool = False) -> dict:
     from . import goosesec
     if c.classify is not None:
         c.classify.invalidate()
+    if c.modelgw is not None and hasattr(c.modelgw, "invalidate"):
+        c.modelgw.invalidate()       # spec 051: the reviewer model takes effect at once
     members = [u for u in c.db.users() if not u["disabled"] and not c.profiles.is_native(u)]
     changed = await _reprovision(c, members)
     native = await goosesec.sync_native(c, adopt=adopt, force=True)
@@ -2144,10 +2454,15 @@ async def admin_goose_security(request: Request):
     if request.method == "PUT":
         b = await body_json(request)
         body = b.get("settings") if isinstance(b.get("settings"), dict) else b
+        before = goosesec.load(c.db)
         try:
-            cfg = goosesec.clean({k: v for k, v in body.items() if k != "adoptNative"}, goosesec.load(c.db))
+            cfg = goosesec.clean({k: v for k, v in body.items() if k != "adoptNative"}, before)
         except goosesec.SettingsError as e:
             raise HTTPError(400, "bad_settings", str(e))
+        # only a CHANGED reviewer is checked: a route that went away later must not block turning anything else
+        # on or off (the coverage row says the chat's own model answers until another is chosen)
+        if goosesec.reviewer_of(cfg) != goosesec.reviewer_of(before):
+            _check_reviewer(c, cfg)
         goosesec.save(c.db, cfg)
         c.audit(request, "goosesec.update", admin, detail=goosesec.summary(cfg))   # never the rules text
         applied = await _goosesec_apply(c, adopt=bool(b.get("adoptNative")))
@@ -2892,6 +3207,7 @@ routes = [
     Route("/api/admin/teams", admin_teams, methods=["GET", "POST"]),
     Route("/api/admin/teams/{tid:int}", admin_team, methods=["GET", "PATCH", "DELETE"]),
     Route("/api/admin/teams/{tid:int}/items", admin_team_items, methods=["GET", "POST"]),
+    Route("/api/admin/teams/{tid:int}/locations/check", admin_team_location_check, methods=["POST"]),
     Route("/api/admin/teams/{tid:int}/items/{iid:int}", admin_team_item_delete, methods=["DELETE"]),
     Route("/api/admin/library", admin_library),
     Route("/api/admin/library/refresh", admin_library_refresh, methods=["POST"]),

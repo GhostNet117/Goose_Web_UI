@@ -7,6 +7,17 @@ import { store, policy } from '../store.js';
 import { cronEditor, describeCron } from '../cron.js';
 import { setBaseTitle } from '../herd.js';
 
+// SC-1: why schedules are off here, in plain words, and where they are turned on - or that nothing on this page does.
+// The server's own reason (it can name a setting) stays under "Technical details".
+function schedOff(reason) {
+  const r = String(reason || '');
+  if (/team does not allow/i.test(r)) return { title: 'Your team does not allow schedules', text: 'An administrator can allow them in Admin > Teams (Recipes, skills & schedules > Manage schedules).' };
+  if (/desktop is running/i.test(r)) return { title: 'Goose Desktop runs the schedules of this profile', text: 'Goose Desktop is open on this profile and runs its schedules: manage them there, or close it and reload this page.' };
+  if (/native_scheduler/i.test(r)) return { title: 'The schedules of this profile run in Goose Desktop', text: 'Goose Web is set to leave them to Goose Desktop. Nothing on this page changes that; an administrator can change it in the configuration of Goose Web.' };
+  return { title: 'Schedules are off here', text: 'Goose Web does not run schedules for your profile, and nothing on this page turns them on: ask your administrator.' };
+}
+const technical = (reason) => (reason ? h('details', { class: 'tech-details' }, h('summary', null, 'Technical details'), h('code', { class: 'files-break' }, String(reason))) : null);
+
 export function renderSchedules(ctx) {
   setBaseTitle('Schedules · Goose');
   const me = store.get('me') || {};
@@ -14,11 +25,20 @@ export function renderSchedules(ctx) {
   const canMutate = policy('schedules') && sched.enabled !== false;
   let jobs = [];
   const listEl = h('div', { class: 'stack' }, skeleton(5));
+  const off = sched.enabled === false ? schedOff(sched.reason) : null;
+  const offNote = h('div');
+  const offState = () => { const st = empty('schedule', off.title, off.text); st.append(technical(sched.reason)); return st; };
 
   const draw = () => {
-    if (!jobs.length) { listEl.replaceChildren(empty('schedule', 'No schedules', 'Run a recipe automatically on a cron schedule.', canMutate ? btn('New schedule', () => createDialog(), { icon: 'plus', variant: 'primary' }) : null)); return; }
+    // SC-1: schedules that exist while the scheduler is off are listed read only, with the reason once above them
+    offNote.replaceChildren(off && jobs.length ? banner('warn', h('span', null, h('b', null, off.title + '. '), 'The schedules below are read only here. ' + off.text), technical(sched.reason)) : null);
+    if (!jobs.length) {
+      listEl.replaceChildren(off ? offState() : empty('schedule', 'No schedules yet', canMutate ? 'Use New schedule to run a recipe automatically, or schedule one from its menu on the Recipes page.' : 'None are set up for your profile.',
+        canMutate ? btn('New schedule', () => createDialog(), { icon: 'plus' }) : null));
+      return;
+    }
     listEl.replaceChildren(...jobs.map((j) => {
-      const more = iconBtn('more', 'More', () => menu(more, [
+      const more = iconBtn('more', 'More actions for ' + j.id, () => menu(more, [
         { label: 'Run now', icon: 'play', disabled: !canMutate || j.currentlyRunning, onClick: () => runNow(j) },
         { label: 'Edit schedule…', icon: 'edit', disabled: !canMutate, onClick: () => editDialog(j) },
         { label: j.paused ? 'Resume' : 'Pause', icon: j.paused ? 'play' : 'pause', disabled: !canMutate, onClick: () => pause(j) },
@@ -31,13 +51,13 @@ export function renderSchedules(ctx) {
       return h('article', { class: ['srow-card', j.paused ? 'paused' : '', j.currentlyRunning ? 'running' : ''] },
         h('div', { class: 'srow-card-icon' }, j.currentlyRunning ? h('span', { class: 'sdot s-working pulse' }) : icon(j.paused ? 'pause' : 'schedule', 16)),
         h('div', { class: 'srow-card-main' },
-          h('div', { class: 'srow-card-title' }, j.id, j.paused ? h('span', { class: 'badge badge-warn' }, 'paused') : null, j.currentlyRunning ? h('span', { class: 'badge badge-ok' }, 'running ' + (j.jobStartTime ? elapsed(j.jobStartTime) : '')) : null),
+          h('div', { class: 'srow-card-title', title: j.id }, j.id, j.paused ? h('span', { class: 'badge badge-warn' }, 'paused') : null, j.currentlyRunning ? h('span', { class: 'badge badge-ok' }, 'running ' + (j.jobStartTime ? elapsed(j.jobStartTime) : '')) : null),
           h('div', { class: 'muted small' }, describeCron(j.cron), ' · ', h('code', null, j.cron)),
           h('div', { class: 'muted small mono', title: j.source }, j.source)),
         h('div', { class: 'srow-card-side muted small' }, j.lastRun ? 'Last run ' + relTime(j.lastRun) : 'Never run'),
         h('div', { class: 'row' },
           j.currentlyRunning && j.currentSessionId ? btn('Open run', () => router.go('/chat/' + encodeURIComponent(j.currentSessionId)), { size: 'sm', icon: 'chat' }) : null,
-          btn('Run now', () => runNow(j), { size: 'sm', icon: 'play', disabled: !canMutate || j.currentlyRunning }),
+          btn('Run now', () => runNow(j), { size: 'sm', icon: 'play', aria: 'Run now: ' + j.id, disabled: !canMutate || j.currentlyRunning }),
           more));
     }));
   };
@@ -80,10 +100,10 @@ export function renderSchedules(ctx) {
       const r = await rpc.call(G('schedules/sessions/list'), { scheduleId: j.id, limit: 50 });
       body.replaceChildren(table([
         { label: 'Session', render: (s) => h('a', { href: '#/chat/' + encodeURIComponent(s.sessionId), onclick: () => m.close() }, s.title || s.sessionId) },
-        { label: 'When', render: (s) => relTime(s.updatedAt) },
+        { label: 'When', render: (s) => h('span', { title: fmtDateTime(s.updatedAt) }, relTime(s.updatedAt)) },
         { label: 'Messages', render: (s) => String((s._meta && s._meta.messageCount) ?? '') },
-      ], r.sessions || [], { empty: 'No runs yet' }));
-    } catch (e) { body.replaceChildren(banner('error', errMsg(e))); }
+      ], r.sessions || [], { empty: empty('schedule', 'No runs yet', 'Use Run now to start one, or wait for its next scheduled time.') }));
+    } catch (e) { body.replaceChildren(empty('alert', 'Could not load the runs', errMsg(e))); }
   };
   const editDialog = (j) => {
     const ed = cronEditor(j.cron);
@@ -117,7 +137,7 @@ export function renderSchedules(ctx) {
     try { jobs = ((await rpc.call(G('schedules/list'), {})).jobs || []).sort((a, b) => a.id.localeCompare(b.id)); draw(); }
     catch (e) {
       // the scheduler is not active here (the banner above says why): Goose answers "Method not found", which is not an error to show
-      listEl.replaceChildren(sched.enabled === false ? h('div', { class: 'muted' }, 'Schedules cannot be listed while the scheduler is not active here.') : banner('error', errMsg(e)));
+      listEl.replaceChildren(off ? offState() : empty('alert', 'Could not load your schedules', errMsg(e), btn('Try again', () => load(), { size: 'sm', icon: 'refresh' })));
     }
   }
 
@@ -125,7 +145,7 @@ export function renderSchedules(ctx) {
     pageHeader(h('span', { class: 'row' }, iconBtn('menu', 'Toggle sidebar', () => ctx.toggleSidebar(), { class: 'only-mobile' }), 'Schedules'), 'Run recipes automatically.',
       [btn('Refresh', () => load(), { icon: 'refresh', size: 'sm' }), btn('New schedule', () => createDialog(), { icon: 'plus', variant: 'primary', disabled: !canMutate })]),
     h('div', { class: 'page-body' },
-      sched.enabled === false ? banner('warn', 'The scheduler is not active in this Goose Web instance: ' + (sched.reason || 'disabled') + (sched.owner ? ' (owner: ' + sched.owner + ')' : '') + '. Schedules are read-only here.') : null,
+      offNote,
       !policy('schedules') ? banner('info', 'Your policy does not allow managing schedules.') : null,
       listEl));
   load();

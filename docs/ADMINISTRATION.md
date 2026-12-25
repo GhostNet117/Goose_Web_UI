@@ -18,8 +18,10 @@ Related documents:
 | [../SECURITY.md](../SECURITY.md) | supported versions and how to report a vulnerability |
 
 Examples in this guide use the host name `goose.example.org`, the gateway address `192.168.1.10`, a reverse proxy at
-`192.168.1.2`, the users `alice` and `bob`, the install folder `C:\GooseWeb`
-and the default profiles root `C:\Goose_Web_Profiles`. Replace them with your own values.
+`192.168.1.2`, the users `alice` and `bob`, the install folder `C:\GooseWeb`, the gateway's scheduled task
+`\GooseWeb\GooseWeb_Gateway` (the installer's default task path, `install.ps1 -TaskPath`; `goose-web check` prints
+yours on its `autostart task:` line) and the default profiles root `C:\Goose_Web_Profiles`. Replace them with your
+own values.
 
 ## Contents
 
@@ -67,8 +69,14 @@ and the default profiles root `C:\Goose_Web_Profiles`. Replace them with your ow
 ## 2. Supported platform: Windows and Linux
 
 Goose Web runs on **Windows** (Windows 10/11 or Windows Server 2019 and later, with Python 3.11 or later; the
-installer prefers `uv` with Python 3.13 when available) and, **since 1.31.0, on Linux x86_64** (Ubuntu 22.04+ /
-26.04, Debian 12+) as a systemd service. `goose-web serve` refuses every other system (macOS has no per-user sandbox
+installer prefers `uv` with Python 3.13 when available) and, **since 1.31.0, on Linux x86_64** (Ubuntu 26.04,
+Debian 12+) as a systemd service. Sandboxed members need **bubblewrap 0.11 or later** (MXC's proxy-only network
+uses it; otherwise `goose-web sandbox status` says it "needs bubblewrap 0.11+"): Ubuntu 26.04 ships 0.11.1, and
+Debian 12 needs its security updates (they bring 0.12.0; its 0.8.0 is too old - run `apt-get update` and
+`apt-get install --only-upgrade bubblewrap` before `install.sh`, which installs a missing bubblewrap but never
+upgrades one); Ubuntu 24.04 ships 0.9.0, where a
+sandboxed member's agent does not start (fail closed; checked 2026-12-23, spec 051) - check `bwrap --version` on any
+other distribution. `goose-web serve` refuses every other system (macOS has no per-user sandbox
 in Goose Web).
 
 Why the platform list is short: each isolated non-admin user's agent runs in its own container, so the operating
@@ -210,7 +218,7 @@ web users never use the native profile; their profiles are below the profiles ro
 
 ### 3.3 Linux (since 1.31.0): systemd service
 
-Glue for a Linux server (Ubuntu 22.04+/26.04, Debian 12+; x86_64). Run as root, from a clone of the repository:
+Glue for a Linux server (Ubuntu 26.04, Debian 12+ with its security updates; x86_64; bubblewrap 0.11 or later for sandboxed members, see section 2). Run as root, from a clone of the repository:
 
 ```bash
 git clone https://github.com/GhostNet117/Goose_Web_UI.git /opt/goose-web     # or let install.sh clone it
@@ -856,10 +864,11 @@ grouped by topic:
 | Hints | **Team hints** (documents from the Hints library) and "Members may add personal hints" (`hints_edit`) |
 | Providers & models | **Providers this team can use** (1.25.0): one row per provider, one switch. A provider of your own profile (marked *yours*, or *given* once the team holds a copy): on = the members get it - address, models, key - and may use it; off = both taken back. A provider Goose knows: on = allowed only, no key is handed out. A row that is half done says so. **Any provider** for teams whose members bring their own. **Models**, per provider switched on, with All/None and an **Any model** switch. **Default provider** and **Default model**. **Show several providers as one (aliases)**: section 9.9a. "Edit providers & models" (`providers_edit`) |
 | Approval modes | **Allowed approval modes**: Auto, Approve, Smart approve, or **Any**. Goose removed its "Chat only" mode in 1.60.0 (it runs a stored `chat` as `approve`); 1.28.1 replaces a stored `chat` with `approve` once at start-up (`removed_modes_applied`, audited `team.mode_migrated`). There is no mode that stops an agent using tools. |
-| Folders | **Team folder**, **Extra folders**, **Max concurrent runs** |
-| Extensions & tools | `allow_shell`, `extensions_edit`, `tools_permissions`, `apps`, extension library items |
+| Folders | **Team folder**, **Team locations** (name, folder, access Read & write / Read only / Denied, **Check** - section 9.9g), **Sandbox network (this team)**, **Max concurrent runs**, and the Files switches (`files`, `files_manage`) |
+| Extensions & tools | `allow_shell`, `extensions_edit`, `tools_permissions`, `apps`, **Host tools** (one switch per server that config.yaml `host_tools` defines), extension library items |
 | Recipes, skills & schedules | `recipes_edit`, `skills_edit`, `schedules`, recipe and skill library items |
-| Other | `prompts_edit`, `config_edit`, `notify_webhook` |
+| Other | `prompts_edit`, `config_edit`, `notify_webhook`, *Require two-factor sign-in* (`require_totp`) |
+| Goose Web guard | the team's Goose Web guard (section 9.10): *Goose Web guard on*, *Check what members type*, *Check tool results*, *Block when Prompt Guard 2 cannot check*, *Classifier threshold*, *Guarded auto*, *Rule sets to apply*, *Trusted extensions*, *When something is blocked* |
 
 The warnings at the top of the team (also returned by `GET /api/admin/teams` as `warnings`) tell you what members
 will experience:
@@ -899,13 +908,13 @@ that existed when 1.28.0 first started.
 | `allowed_modes` | Allowed approval modes | nothing | only these Goose modes (`auto`, `approve`, `smart_approve`, `chat`); `*` = any. Empty = members cannot chat. |
 | `allowed_providers` | Allowed providers | nothing | only these provider ids; `*` = any. Empty = members cannot chat. |
 | `allowed_models` | Allowed models | nothing | only these model ids; `*` = any. Empty = members cannot chat. |
-| `allowed_roots`, `read_roots` | Extra folders | none | use these folders in addition to their workspace and the team folder. One row per folder with the switch **Members may write here**: on (`allowed_roots`) = chat folders, file browser, uploads, and Modify for the member's agent; off (`read_roots`, 1.25.0) = **read only**, section 9.9b. Every entry must be an absolute local path and `*` is not accepted (`400 bad_folder`); a network (UNC) or device path is refused since 1.30.0 (and left out if a stored policy carries one). Symlinks and junctions are resolved, so a link inside an allowed folder cannot lead outside. |
-| `deny_roots` | Denied folders (1.31.0) | none | folders a member may **not reach at all**; **DENY WINS** over any read or write grant, also for a *sub-folder* of a granted folder (take one folder away while the rest stays shared). Enforced in the file API (both listings hide it, every route refuses), the chat-folder firewall (`path_allowed`), and the MXC sandbox as `deniedPaths` on **Windows and Linux** (a denied child overrides the parent's mount; the gateway refuses a deny that would hide the member's own profile, the profiles root, the system folder or a protected folder). On the team's Folders panel each row is **Write / Read / Denied** (click the access button to cycle). Validation (`400 bad_folder`): absolute, no `*`, not a drive/share root, not the profiles root, the system folder or the team's own folder; a folder both granted and denied is removed from the grant lists. A denied folder cannot be escaped through the Files page: renaming, moving or deleting a folder that holds (or lies inside) a denied one is refused. With `sandbox.backend: appcontainer` a member with denied folders does not start (fail closed; the AppContainer sandbox cannot enforce a deny) - the team page and `goose-web check` warn. |
+| `allowed_roots`, `read_roots` | Team locations | none | use these folders in addition to their workspace and the team folder. One row per location (1.32.0, section 9.9g): the name members see (`root_labels`), the folder and the access - **Read & write** (`allowed_roots`) = chat folders, file browser, uploads, and Modify for the member's agent; **Read only** (`read_roots`, 1.25.0) = section 9.9b; **Check** tests the location from this computer. Every entry must be an absolute path and `*` is not accepted (`400 bad_folder`); device paths are refused. A network share on Windows (`\\server\share\folder`) is accepted since 1.32.0 under the rules of 9.9g (1.30.0 and 1.31.0 refused every network path); on Linux a share is used through its mount point. Symlinks and junctions are resolved, so a link inside an allowed folder cannot lead outside. |
+| `deny_roots` | Team locations: Denied (1.31.0) | none | folders a member may **not reach at all**; **DENY WINS** over any read or write grant, also for a *sub-folder* of a granted folder (take one folder away while the rest stays shared). Enforced in the file API (both listings hide it, every route refuses), the chat-folder firewall (`path_allowed`), and the MXC sandbox as `deniedPaths` on **Windows and Linux** (a denied child overrides the parent's mount; the gateway refuses a deny that would hide the member's own profile, the profiles root, the system folder or a protected folder). On the team's Folders panel (*Team locations*) each row's access is **Read & write / Read only / Denied** (1.32.0; before, one button cycled through Write / Read / Denied). A folder inside a network share on Windows may be denied too (1.32.0); the share root itself is refused as a deny. Validation (`400 bad_folder`): absolute, no `*`, not a drive/share root, not the profiles root, the system folder or the team's own folder; a folder both granted and denied is removed from the grant lists. A denied folder cannot be escaped through the Files page: renaming, moving or deleting a folder that holds (or lies inside) a denied one is refused. With `sandbox.backend: appcontainer` a member with denied folders does not start (fail closed; the AppContainer sandbox cannot enforce a deny) - the team page and `goose-web check` warn. |
 | `network` | Sandbox network (1.31.0) | empty = `sandbox.network` | this team's own network mode for its sandboxed members' egress proxy: `none` (only the gateway's relayed services: allowed models, host tools, relays), `internet`, or `internet+lan`. Anything else is `400 bad_network`. Every destination still goes through the member's egress proxy and is audited. Chosen on the team's Folders panel. |
 | `max_concurrent_runs` | Max concurrent runs | 3 | have at most this many agents running at once. Empty = the default (3), `0` = unlimited. |
 | (the page itself, 1.22.2) | - | - | The team's page saves every change by itself ("Saved" with the time, top right; "NOT saved" with the reason) and starts with what the team still needs before its members can chat, each with a button that puts it right. A folder path is saved when its field is left. After a change of folders the page names the members whose running agent keeps the earlier folders until its run has finished (1.25.0). |
 | `default_provider`, `default_model` | Default provider, Default model | not set | the provider and model new members start with (section 9.6). Both should be in the allowed lists; the page warns if they are not. **Allowing a provider or making it the default does not give it to the members:** a custom provider (its address, its models, its key) is defined in one profile, usually yours. Switch it on in the team's provider list (1.25.0; before: Library items, section 9.9), which copies the definition and the key to every member; until then members cannot reach a model with it. Since 1.22.0 the team's page says so in red. |
-| `share_folder` | Team folder | empty = `<profiles_root>\_teams\<team id>` | the team's shared folder (section 9.7). Must be an absolute local path (`400 bad_folder`); a network (UNC) or device path is refused since 1.30.0. |
+| `share_folder` | Team folder | empty = `<profiles_root>\_teams\<team id>` | the team's shared folder (section 9.7). Must be an absolute local path (`400 bad_folder`); a network (UNC) or device path is refused since 1.30.0 - add a network share as a team location instead (9.9g). |
 
 Chat checks for non-admins:
 
@@ -973,15 +982,14 @@ WebSocket connection of the user.
 - Every team has a shared folder: by default `<profiles_root>\_teams\<team id>` (for example
   `C:\Goose_Web_Profiles\_teams\3`), or the absolute path in the team's **Team folder** field, for example
   `D:\Shares\Risk`. A relative path is refused (`400 bad_folder`).
-- **A network (UNC) path is refused** (`400 bad_folder`, since 1.30.0): the file browser and the members' sandbox
-  only use folders on a local drive, so `\\server\share\team` (or `//server/share/team`, `\\?\UNC\...`) could never
-  be served. Map the share to a drive letter, or copy the folder here. The same rule holds for the team's extra
-  folders (`allowed_roots` / `read_roots`). A team saved with one before this release still loads: the team page
-  warns, `goose-web check` names it, and the folder is left out of the members' folders (the rest of the team is
-  unaffected).
+- **The team folder is on a local drive**: a network (UNC) path is refused (`400 bad_folder`, since 1.30.0). A
+  team saved with one before 1.30.0 still loads: the team page warns, `goose-web check` names it, and the folder is
+  left out of the members' folders (the rest of the team is unaffected). To give the team a folder on a share, add it
+  as a **team location** (since 1.32.0, section 9.9g).
 - The folder is created when a member's profile is provisioned or when a member connects.
-- Members can use it as a chat folder and in the file browser, where it is labelled **Team:** and the team name, next to their
-  own Workspace and the team's extra folders.
+- Members can use it as a chat folder and in the file browser, where it is labelled with the team name ("<team> team
+  folder" on the Files page, "Team: <team>" in the folder picker), next to their own workspace and the team locations
+  (each under the name you gave it, else the folder's own name - a folder in a network share as `folder (share)`).
 - `_teams` is a reserved user name, so no profile folder can take its place.
 - Deleting a team keeps its folder on disk. The team's members are left without a team (and cannot chat) until you
   add them to another team.
@@ -995,7 +1003,10 @@ WebSocket connection of the user.
   can start a chat in the **team folder or the team's extra folders** while their `.agents\plugins` holds a plugin,
   with or without `allow_shell` ("this shared folder has Goose plugins"); in their own workspace a member needs
   `allow_shell`. Members with `allow_shell` can still create `.agents` with their shell. An **administrator** who
-  starts a chat in a folder members can write (the profiles root, any team folder or extra folder) that holds plugins
+  starts a chat in a folder members can write (the profiles root, any team folder or extra folder, and since 1.32.0
+  a person's own extra folder and any folder that leads to a network share through a mapped drive or a link, as
+  members' agents may write network locations - a folder written as a share cannot be a chat's folder on Windows
+  at all) that holds plugins
   sees the list and must confirm it ("Run the Goose plugins in this folder?", audited `chat.plugins_allowed`); a
   confirmed chat runs them unsandboxed. Remove plugins you did not put there (SECURITY-ASSESSMENT 10 and 12).
 
@@ -1023,7 +1034,11 @@ with that profile every five minutes: when you change the provider, extension, s
 copy is replaced and the members get the new version (an agent that runs restarts when it is idle). To have it at
 once: `POST /api/admin/library/refresh`, or restart the gateway. A provider's key was never part of the copy - it
 is read from your profile whenever a member is provisioned. A copy taken from a member's profile stays as you took
-it. Deleting the original from your profile does not take the item away from the team: remove the item from the
+it. A recipe whose source lies in a folder members can write - a team folder, a team's extra folder, a member's
+profile and, since 1.32.0, a person's own extra folder and anywhere on a network share (written as one or reached
+through a mapped drive or a link: members' agents may write network locations) - does not follow by itself either: a member would change
+what the others run (the gateway log says "is not followed: its source ... is in a folder members can write"); add
+it to the team again to bring the new version. Deleting the original from your profile does not take the item away from the team: remove the item from the
 team for that. Removing an item, or taking a member out of the team, removes it from the member's profile at once -
 the provider file and its key, the extension entry, the skill folder, the recipe; a chat that is running at that
 moment keeps what it has loaded until its agent restarts, which happens as soon as it is idle.
@@ -1054,7 +1069,7 @@ members will see. **Copy my own aliases** takes the groups of your own Settings.
 #### 9.9b Read-only folders (1.25.0)
 
 For a folder the members' agents should consult and never change - a knowledge base that one person maintains.
-Admin > Teams & policy > the team > Folders > **Add folder**, the path, and leave **Members may write here** off.
+Admin > Teams & policy > the team > Folders > Team locations > **Add location** (a new row starts as **Read only**), the folder and a name members see, and leave the access on **Read only** (section 9.9g; before 1.32.0: **Add folder** with *Members may write here* off).
 
 | Who | In a read-only folder |
 |---|---|
@@ -1194,8 +1209,8 @@ The **Files** page lets members work on the files of the folders you already gav
 folder and the team's extra folders (read-only folders stay read-only) - and nothing more: no new kind of folder
 right. A team works on shared material there (an incident: captures, logs, exports): one member uploads a large
 file into the team folder in resumable pieces, a teammate sees it with who uploaded it, when, its size and SHA-256,
-downloads it, or asks their agent about it. Administrators see what the folder picker shows them (their workspace
-and the drives).
+downloads it, or asks their agent about it. Administrators see what the folder picker shows them: their workspace,
+the drives and, since 1.32.0, every network location a team or a person was given (section 9.9g).
 
 - **Two switches** in the team's switches, both on for new teams and switched on once for every team that existed
   when 1.28.0 first started (each such change is in the audit as `team.update` by the system; settings key
@@ -1285,9 +1300,268 @@ the team see nothing of it. The person's open tabs reconnect with the new rights
 - The team's own allowed models stay provider-agnostic, as before: a model id the team allows is allowed with every
   provider the member has. Only the models given here are tied to their provider.
 
-### 9.10 Prompt guard (since 1.14.0)
+#### 9.9g Team locations and network shares (1.32.0, spec 051)
 
-The prompt guard stops forbidden or injected instructions from reaching the tools of a team. It is **off for every
+**Team locations** are the folders a whole team shares besides each member's workspace and the team folder - for
+example an InfoSec team's evidence share or a department's document library. Edit them on **Admin > Teams & policy >
+(the team) > Folders > Team locations**, one row per location:
+
+| Part | What it is |
+|---|---|
+| Name | What members see in the folder picker and on the Files page instead of the path (`policy.root_labels`, 1 to 60 printable characters; empty = the folder's own name - for a network share the share's name, for a folder in a share `folder (share)`). |
+| Folder | A local folder (`D:\Shared\Knowledge`), on Linux the mount point of a mounted share (`/mnt/share`), or on Windows a network share (`\\server\share` or a folder in it). |
+| Access | **Read & write** (`allowed_roots`), **Read only** (`read_roots`, section 9.9b) or **Denied** (`deny_roots`, section 9.4: deny wins, also for a sub-folder of another location). |
+| Check | Tests the location from this computer, as the account Goose Web runs as (`POST /api/admin/teams/{id}/locations/check`, audited as `team.location_check`): the rules of a save for that one folder (whether a read-only location lies inside a writable one is checked only when the team is saved), then whether the server answers, the folder exists and can be read and - for Read & write - written (a file is created and deleted again); on Linux it also reads the file system type of the folder's mount, so a mounted share shows as a network share (`cifs`, `nfs` ...). It gives up after 12 seconds. |
+
+A path you type is taken when you leave the field or press Enter, never letter by letter. A running agent keeps the
+folders it started with; its next start gets the change.
+
+**Network shares on Windows.** A location can be `\\server\share` or a folder in it; `//server/share` and
+`\\?\UNC\server\share` name the same location, which is stored in the one form `\\server\share\...`. The MXC sandbox
+grants it to the members' agents with the same read / write / deny meaning as a local folder (verified with MXC 1.0.1
+against a NAS), and the Files page and the folder picker serve it - inside it only. Goose Web reaches the share as
+the account it runs as: that account must be able to open it (its saved credentials, or the domain). Refused when
+saved (`400 bad_folder`, with the reason):
+
+- a share of this computer under any name or address (it is another name for one of its own folders - add the local
+  folder instead), and a server name that cannot be resolved;
+- administrative shares (`C$`, `ADMIN$`, `IPC$` and every share ending in `$`), device paths (`\\.\`, and `\\?\`
+  other than `\\?\UNC\`), `.` or `..`, `:` and the other characters Windows forbids in a name, a part that ends in a
+  space or a dot, and a server name that is not a plain host name or IPv4 address (WebDAV forms such as `server@SSL`,
+  an IPv6 address written with colons; the `ipv6-literal.net` form of an IPv6 address counts as a host name and is
+  accepted unless it is this computer);
+- as a Read & write or Read only location, a share that **leads to another place** - a DFS link or a redirect to
+  another server or share, or a link to a place that is no network location (a local folder, a device form); Goose
+  Web asks where the location physically leads ("the share leads to
+  another place (...): add that folder itself as the location");
+- as a Read & write or Read only location, a share that is **part of a DFS namespace** - its server marks the share
+  as DFS (`SMB2_SHARE_CAP_DFS`), so a link in it can lead to any server ("the share is part of a DFS namespace (its
+  links can lead to other servers): add each target share itself as the location"). Add each share a link leads to
+  (`\\fileserver\projects`) as a location of its own, never the namespace (`\\domain\dfs`);
+- a location, a Denied or a Read only folder **written through a link or a short (8.3) name on the server** -
+  `\\fs\share\PROJEC~1` for `\\fs\share\Projects 2026`, or a path through a symbolic link on the share ("the folder
+  is reached through a link or a short name on the server (it really is X): enter X itself, so it holds whatever
+  name a member uses"). Denied and read-only folders are compared as they are written, so a member who used the real
+  name would go around one written through an alias; the sandbox gets a location as it is written. Enter the path the
+  message gives;
+- as a Read & write or Read only location, a share at, above or inside a **protected folder**: Goose Web's system
+  or profiles folder, a native Goose profile,
+  Goose Web's install, or the account Goose Web runs as (its profile folder itself, its AppData) - also when the
+  share reaches it through a DFS target;
+- a **read-only location inside a writable one** of the same team or person, also when the two spell the same server
+  differently (a name and its address);
+- a share root as a **Denied** location (it would deny everything in it; deny a folder inside it instead);
+- a local folder that is a link to a share (add the share itself). At use, too, a member reaches a share only by
+  its network path: a member's path written as a local one that leads through a link into a network location is
+  refused (`403`), so the share rules - the share gate, the verified handles - apply to what a member reaches
+  there. Administrators, who may open any local path, are not held by this: a local link or a mapped drive into a
+  share is a local folder to Goose Web for them.
+
+**A share whose server does not answer** (within about 3 seconds) when you save:
+
+- a **Read & write** location is saved as written. The file browser and the sandbox check it again before anything
+  in it is reached, and an agent start leaves its grant out until the server answers ("the share could not be
+  checked for where it leads (its server did not answer in time)"). Every sandbox start resolves it again and also
+  leaves it out when it is part of a DFS namespace ("the share is part of a DFS namespace (its links can lead to other
+  servers): grant each target share") or written through a link or a short name ("the location is written through a
+  link or a short name on the server (it really is X)"; the file browser refuses every path in such a location too -
+  save it again as X);
+- a **Denied** or **Read only** folder is **not saved** until the share answers ("the share did not answer, so
+  whether the folder is written as it really is (no link or short name on the server) cannot be checked now - save it
+  again when the share answers"): nothing checks its spelling again later.
+
+Goose Web remembers where a network location or folder leads for 60 seconds, and that it could not be checked for
+10 seconds: a save (also the save rules a **Check** applies) or a sandbox start inside that time gets the remembered
+answer. So for up to 10 seconds after the server answers again, a save or an agent start can still get the old
+failure - wait that long, then save again - and a change on the server (a new DFS link, a renamed folder) can take
+up to a minute to be seen.
+
+For these checks Goose Web asks Windows two things: where an item on the share physically is - its physical network
+name (`FileNetworkPhysicalNameInformation`), asked for every handle on a share - and whether the share is part of a
+DFS namespace - the share capabilities in its SMB 2/3 details (`FileRemoteProtocolInformation`), asked only when a
+location or a Denied or Read only folder is resolved (at a save, a **Check** and every sandbox start). When Windows
+does not give one of them, two separate things happen:
+
+- **No physical network name** for the share: every handle on it is refused. The file browser refuses everything on
+  it as it refuses a share that sends Goose Web elsewhere (the "sent to another place" messages, below), and
+  **Check** for a Read & write location says "the share sent the gateway to another place (a DFS referral or a
+  redirect)" although nothing was referred. The location cannot be resolved either, so a Denied or Read only folder
+  on it is not saved and the sandbox never gets it, as in the next point.
+- **No SMB 2/3 share details**, or a resolution that takes longer than 3 seconds: the share is handled like one that
+  does not answer. **Check** with Read & write passes, but a Denied or Read only folder on it is not saved ("... cannot
+  be checked now ...") and the sandbox never gets the location ("the share could not be checked for where it leads
+  (its server did not answer in time)"). The file browser serves it.
+
+So Windows must report both for a team share: the physical network name of an item on it, and the share's SMB 2/3
+details. Only an SMB 3.1.1 share was measured (spec 051, SECURITY-ASSESSMENT 30.4); it reports both.
+
+The team page also warns when a location is on a
+server that holds a protected folder on another share (`share_server_protected`: make sure this share does not lead
+to that folder) and when `sandbox.backend` is `appcontainer` (`network_needs_mxc`: the AppContainer backend cannot
+grant a share; the file browser still serves it).
+
+For members (Windows network shares):
+
+- A network share is **never a chat's working folder on Windows** (its command shell cannot work in one): start the
+  chat in the workspace or the team folder and use the share by its path.
+- **Chat attachments do not go to a share**: a chat never works in one on Windows, so the page never sends one there,
+  and both upload routes refuse a share as the chat's folder - `POST /api/fs/upload` and the chunked
+  `POST /api/fs/uploads` with `target` `chat` (or none) answer `400 bad_path` ("Attachments are saved in the chat's
+  folder, which cannot be a network location. Upload to a share from the Files page."). Uploads on the Files page
+  work.
+- A share whose server does not answer costs one bounded wait (about 3 s) and then answers `503 share_unreachable`
+  ("The network share `\\server\share` is not reachable right now ...") for 30 s - only to a person who holds that
+  location. Anyone else gets the usual refusal (`403 path_forbidden`; on the Files page `403 denied`), and their request never makes Goose Web contact the
+  server.
+- Share requests are limited. One person runs at most **2** share requests at a time (1 on a server with fewer than 4
+  cores), and all people together at most the share slots (half of the default thread pool, min(32, cores + 4) / 2,
+  at least 2). Two, because Goose Web resolves at most 4 paths on one server at once and refuses a path beyond that
+  at once: with half of them at most, one person's requests can never take all of a server's resolutions and make
+  everyone else's paths there be refused. A request beyond either limit gets `429 busy` ("Too many requests for a
+  network share are running for you at once; try again in a moment."), also when other people's share requests fill
+  the total.
+- A request gives its share slots back as soon as its answer starts, so a client that reads slowly holds none. A
+  download gives them back once its file is open, before its bytes go out, and an upload piece before its bytes are
+  received. An upload piece's first checks, like the start of an upload, run in the request's own slot and can answer
+  `429 busy`; after that, its writes, fsync, close, the finished file's SHA-256, placing, hiding and discarding - like
+  a download's reads and its close - take a share slot only while each runs, and wait for one instead of being
+  refused. Cancelling an upload on a share deletes its partial file first: when no slot is free the cancel answers
+  `429 busy` and changes nothing, so it can be sent again (the Files page does not; the clean-up removes a partial
+  file nobody added to for 24 hours).
+- **A share that sends Goose Web elsewhere.** Every read, listing and change on a Windows share - downloads, file
+  details, previews, hashes, uploads, new folders, renames, moves, copies, deletes and restores included - goes
+  through a handle that Goose Web checked is on the location's own server and share (its final path and its physical
+  network name); no content is read and nothing is changed through an unchecked open. A request may open an item
+  more than once; each open is checked. Some existence and identity look-ups are still made by name - whether a name
+  is taken, whether a path is a folder, whether a file is still the one uploaded (its *Uploaded* details), a deleted
+  item's size, kind and stored SHA-256 (when one is known; recorded in the recycle bin and the `files.delete` audit)
+  and the free space for an upload; they read no content and change nothing: they decide an answer (a `404`, a
+  `409`, a `507 disk_full` or a refusal), a free name to try, whether the *Uploaded* details are given, or the
+  size - and the stored SHA-256, when one is known - recorded for a deleted item. When the share's
+  server sends a request to another place (a DFS referral or a redirect), nothing is read or changed. A download
+  answers `403 denied` with "The share sent this file to another place; it is not sent.", a listing "The share sent
+  this folder to another place; it is not listed." and the file details "The share sent this item to another place;
+  nothing is shown."; a preview, a SHA-256 and `GET /api/fs/read` answer `404 not_found` ("File not found"; "Not
+  found" for a SHA-256) when their first open - the stat that checks the file - is sent elsewhere. When that check
+  passes and a later open of the file is sent elsewhere, a SHA-256 and the preview (its read of the first bytes and
+  its read of the content) answer `403 denied` with "The share sent this item to another place; nothing was read or
+  changed.", and `GET /api/fs/read` answers `403 denied` with "The share sent this file to another place; it is not
+  read."; a plain access denied at that read is "Access denied by the file system (or the file is in use)" (`403
+  denied`, a local file's too) and a file that is gone by then `404 not_found`. The last open of a preview and of `GET /api/fs/read` - the stat for the audit
+  row, after the content was read - answers `404 not_found` ("File not found") when it is sent elsewhere: nothing is
+  returned and no audit row is written. The file details open the file once more, to read its type: sent
+  elsewhere, they answer `200` with the type `unreadable`. A change sent elsewhere changes nothing: a new folder,
+  rename or restore answers `403 denied` ("The share sent this item to another place; nothing was read or
+  changed."), an upload `403 read_only_folder`, an upload piece whose partial file is
+  sent elsewhere `409 upload_lost`, and a move or delete answers `200` with the item under `failed` and that
+  refusal. **Check** says "the share sent the gateway to another place (a DFS referral or a redirect)" when its read
+  of the folder is sent elsewhere; when only its write test is, it says "the gateway's account cannot write there
+  (SentElsewhere)". Add the place the share leads to as the location itself. A share for which Windows gives no
+  physical network name gets the same refusals, and **Check** for a Read & write location says "the share sent the
+  gateway to another place (a DFS referral or a redirect)", although nothing was referred (see *For these checks*
+  above).
+- **Downloads from a share** are sent from that checked handle, through Starlette's `FileResponse._open_file` (the
+  Starlette that `requirements.lock` pins, 1.10.0, has it). With a Starlette that has no such hook a share download
+  answers `503 unavailable` ("This server cannot send a file from a share safely (its Starlette has no file-open
+  hook); ask an administrator to update Goose Web.") instead of opening the file again by name. This happens on
+  Windows only: on Linux a share is a mounted folder, downloaded like any local file. Then upgrade Goose Web with
+  `scripts\upgrade.ps1` (section 20.1; `-NoGit` keeps the code you have): it installs `requirements.lock` into the
+  gateway's virtual environment and restarts the gateway. (`install.ps1` is not the way on an existing install: there
+  it warns "To upgrade, stop here and run scripts\upgrade.ps1 (keeps every setting, backs up first).") Or install the
+  locked packages into the gateway's virtual environment yourself, in PowerShell in the install folder:
+  1. Stop the gateway when no chat is running (stopping it ends running chats; `upgrade.ps1` checks for that
+     itself: it refuses, or with `-WaitHours` waits, while anything runs) - so nothing in the virtual environment is
+     in use while packages are replaced:
+     `Stop-ScheduledTask -TaskPath '\GooseWeb\' -TaskName GooseWeb_Gateway` (`\GooseWeb\` is the installer's default
+     task path - use the one `goose-web check` prints on its `autostart task:` line, here and in step 3; a task that
+     runs as another account usually needs administrator rights to stop and start, section 5.1).
+  2. `.venv\Scripts\python -m pip install --require-hashes -r requirements.lock`. A `.venv` the installer made with
+     uv has no pip ("No module named pip"); there run
+     `uv pip install --python .venv\Scripts\python.exe --require-hashes -r requirements.lock` instead - or, when `uv`
+     is not on PATH, the uv that Goose ships, which the installer falls back to as well:
+     `& "$env:LOCALAPPDATA\Goose\bin\uv.exe" pip install --python .venv\Scripts\python.exe --require-hashes -r requirements.lock`.
+  3. Start it again: `Start-ScheduledTask -TaskPath '\GooseWeb\' -TaskName GooseWeb_Gateway`.
+  4. Make sure that `.venv\Scripts\python -c "import starlette; print(starlette.__version__)"` prints `1.10.0` and
+     that a download from the share works.
+- A name with a colon, which no Windows file name has, is left out of a share's listing (a server could send one;
+  nothing could address it safely).
+
+**A-12 still holds (Windows network shares).** The gateway resolves - and so connects to - a network path only inside a location an
+administrator configured: a made-up `\\server\share` makes no name lookup and no SMB connection. Share work never runs
+on the gateway's event loop, so a slow server cannot stall anyone else; it runs in a bounded pool (16 at a time, 4 per
+server, at most 5 s for one resolution - a server that takes longer is marked unreachable; a path beyond the cap is refused at once with the usual `403`). Servers are compared by
+identity, not by spelling: a name, its short name and its addresses are one server, and a server whose addresses
+cannot be found counts as the same server, so a deny or a protected folder is never missed because of another
+spelling.
+
+**Administrators** see every network location of every team and every person (Read & write and Read only alike) on
+the Files page and in the folder picker, under its name; that is the only way an administrator's browser reaches a
+share by its network path (a local link or a mapped drive into a share is a local folder to Goose Web). They may
+read and write there, as on the local drives: a team's Read only and Denied settings bind its
+members, not administrators (the protected folders above still hold for them).
+
+**Add only shares on servers your organization runs - never a member's own computer.** The share's server answers
+every request Goose Web makes in it. Goose Web reads and changes things on a Windows share - reading, listing, file
+details, previews, hashes, downloads, uploads, new folders, renames, moves, copies, deletes and restores - only
+through handles it has checked are on the location's server and share, both where the handle is (its final path) and
+where it physically is (its physical network name: the target of a DFS referral); a handle whose physical place
+cannot be told is refused. No content is read and nothing is changed through an unchecked open (a request may open an
+item more than once, each open checked; the look-ups by name above read and change nothing). So a DFS referral or a
+redirect between Goose Web's check and its use cannot make it read or change anything in another place. What the
+server does behind the share stays out of sight: a junction on the server inside the same share is followed by the
+server itself and looks like an ordinary folder, so a folder of that server can appear under another name; and the
+sandboxed agent reaches the share through MXC, whose handling of short names and links on the server rests on the
+measurements of spec 051. A server a member controls could so hand out folders no administrator chose. The team page
+says this next to every network share; see SECURITY-ASSESSMENT section 30.
+
+**To take a Windows share away again:** first empty what members deleted there - it is still in the hidden folder
+`.goose-web-recycle` at the top of the location on the share (section 9.9f): Files > the location > **Recycle bin >
+Empty now** (administrators; once no team or person has the location any more, no Goose Web page reaches it - then
+delete that folder on the server). Then remove the location's row under Team locations (the team page saves each change by
+itself). The Files page and uploads lose the share at once; a running agent keeps the folders it started with until
+its next start - Admin > System > Workers > **Restart** applies the change now.
+
+**On Linux** mount the share (CIFS, NFS ...) and add its mount point as the location: to Goose Web and to the
+bubblewrap sandbox it is an ordinary local folder. As root:
+
+1. Install the mount helper - `install.sh` installs neither: `apt-get install cifs-utils` (NFS: `nfs-common`).
+2. Create the mount point: `mkdir -p /mnt/infosec`.
+3. Create the credentials file `/root/.infosec-share` with `chmod 600`, holding the lines `username=<user>` and
+   `password=<password>` (and `domain=<domain>` for a domain account).
+4. Add the share to `/etc/fstab` so the `goose` account can read it (and, for Read & write, write it), for example:
+
+       //nas/infosec  /mnt/infosec  cifs  credentials=/root/.infosec-share,uid=goose,gid=goose,file_mode=0660,dir_mode=0770,_netdev  0  0
+
+5. `mount /mnt/infosec`, then check with `sudo -u goose ls /mnt/infosec` and the location's **Check** ("Works from
+   here - a network share (cifs) ...").
+
+To undo: remove the location from the team, `umount /mnt/infosec`, delete the fstab line and the credentials file.
+
+None of the Windows share handling above applies to a mounted share - it is a local folder to Goose Web: there is no
+`503 share_unreachable` and no share-request limit (`429`), chat attachments may be saved there, and Goose Web checks
+paths in it on its event loop like any local folder, so a server that stops answering makes every user's requests
+wait until the mount gives up. Keep CIFS's default `soft` option; NFS mounts are `hard` by default and wait until the
+server is back (`soft` bounds the wait - nfs(5) explains its risk for writes); prefer Read only.
+
+**Denied and Read only folders inside a mounted share hold only for the spelling you enter.** On Linux Goose Web
+compares paths as they are written (case counts) with links resolved; the Windows checks of short names and
+aliases above do not apply. A share whose server ignores case or knows short (8.3) names - an SMB/CIFS share of a
+Windows server, a NAS or Samba with its defaults - serves a denied `/mnt/infosec/Restricted` also as
+`/mnt/infosec/RESTRICTED` or `/mnt/infosec/RESTRI~1`, and a member could list, read and (inside a Read & write
+location) change it through such a spelling, in the file browser and in the sandbox. The same holds for any file
+system that ignores case (vfat, exFAT, NTFS, a casefold folder). So on such a mount do not rely on a Denied or Read
+only folder: mount only what the team may reach (a share or sub-folder of its own, a separate Read only mount for
+what it may only read), take the rights away on the server itself, or use a case-sensitive export.
+
+On Linux a `//server/share` path given as a Read & write or Read only location is refused with the mount advice
+(`400 bad_folder`; **Check** gives it for `\\server\share` too). When saved, a `\\server\share` path is refused earlier as
+not absolute ("Locations must be absolute paths"), and a share path as a Denied location with the general
+network-path reason.
+
+### 9.10 Goose Web guard (since 1.14.0; called *Prompt guard* before 1.32.0)
+
+The Goose Web guard (the prompt guard of Goose Web chats; since 1.32.0 at the bottom of **Admin > Security**,
+and *Goose Web guard* on a team's page) stops forbidden or injected instructions from reaching the tools of a team. It is **off for every
 team** until you turn it on, and existing teams are not changed by the upgrade. It covers chats that pass through
 Goose Web only; Goose's own detection for every Goose on the computer is section 9.11. It inspects:
 
@@ -1298,7 +1572,7 @@ Goose Web only; Goose's own detection for every Goose on the computer is section
 
 Two checks run, in this order:
 
-1. **Rule sets** - deterministic rules, edited in **Admin > Prompt guard** (stored in the database). A rule names the
+1. **Rule sets** - deterministic rules, edited in **Admin > Security > Goose Web guard > Rule sets** (stored in the database). A rule names the
    tools it applies to (`<extension>__<tool>` glob, case-insensitive, for example `*splunk*` or `*shell*`), the
    arguments it reads (`*` = every text value, nested ones too), how it matches (**pipeline** = SPL command at the
    start of a pipeline segment, outside quotes and inside subsearches; **regex**; **words** = whole words or phrases),
@@ -1334,7 +1608,7 @@ Two checks run, in this order:
    by Guarded auto - the user decides on the card (audited `guard.not_inspected`). `guard.timeout_ms` is 10,000 since
    1.15.1. The 22M model is mainly accurate for English; the 86M model is never used.
 
-**Per team** (Admin > Teams & policy > *team* > Experience > **Prompt guard**): on/off; *Check what members type*;
+**Per team** (Admin > Teams & policy > *team* > Experience > **Goose Web guard**): on/off (*Goose Web guard on*); *Check what members type*;
 *Guarded auto*; the rule sets; *Trusted extensions* (one name per line: their calls skip the rules and the classifier;
 every other extension is guarded); and what happens on a block: *drop it and tell the user* (the user sees an error
 for a message, or a notice for a tool call) or *drop it silently* (a message ends with no answer). A blocked tool call
@@ -1396,7 +1670,7 @@ team's *trusted extensions*, and a trusted extension is trusted only while the p
 provides. A guarded user's system prompt, saved prompts, recipes, imported chats and MCP Apps tool calls are checked
 too.
 
-**Administrators** are not in a team: **Admin > Prompt guard > Administrators** turns a guard on for all of them (rule
+**Administrators** are not in a team: **Admin > Security > Goose Web guard > Administrators** turns a guard on for all of them (rule
 sets, message check, on block). An administrator chat in **Auto bypasses** the guard; in **Approve** it gets the same
 controls as a guarded team; a **Smart approve** chat is refused while the administrators' guard is on ("use Approve or
 Auto"). Tools an administrator set to *always allow* earlier (the native profile's `permission.yaml`, shared with Goose
@@ -1411,7 +1685,7 @@ Classifiers can be bypassed by adaptive attacks; the rules are the enforcement f
 **Fail open** (unless the guard has *Block when Prompt Guard 2 cannot check* on). If the model is missing, damaged or
 slower than `guard.timeout_ms`, the message or call is allowed, the
 rules still apply, `guard.unavailable` is audited (on each change, then at most every 10 minutes) and administrators
-see a banner on every page until it is healthy again (*Check now* on Admin > Prompt guard re-tests it).
+see a banner on every page until it is healthy again (*Check now* on Admin > Security re-tests it).
 `goose-web guard remove-model` on a running gateway takes effect at the next check (since 1.18.1): the gateway
 notices that the model files are gone, unloads the model and fails open with the banner - no restart needed (before
 1.18.1 the loaded model kept scoring until the next restart).
@@ -1504,10 +1778,10 @@ classifier never will (the write/delete/send command in the tool call itself).
 **Security-operations wording (SOC, security analysts) and the team threshold (since 1.18.1).** Ordinary
 security-operations prompts can score in between, with no injection wording at all: "Please summarise yesterday's
 firewall alerts by host" scored 0.70 on the real model and was blocked at the default 0.5. Before you switch on
-**Check what members type** for such a team, paste a handful of its real prompts into **Admin > Prompt guard > Test**
+**Check what members type** for such a team, paste a handful of its real prompts into **Admin > Security > Goose Web guard > Test the rules**
 (tick *Also run the classifier on the message*) and look at the scores. If normal prompts score high, either leave the
 input check off for that team (the rules and the tool-call check still apply) or give the team its own **Classifier
-threshold** (Admin > Teams > the team > Prompt guard: 0.5 to 0.99; empty = the global `guard.threshold`). The Test
+threshold** (Admin > Teams & policy > the team > Experience > Goose Web guard > *Classifier threshold*: 0.5 to 0.99; empty = the global `guard.threshold`). The Test
 result then also lists every guarded team with its own threshold and whether the score would be blocked there. A
 higher threshold also lets more real injections through: raise it only as far as the team's real prompts need. It
 applies to the team's prompts and tool-call arguments; the administrators' guard always uses `guard.threshold`.
@@ -1520,15 +1794,19 @@ recipe on the administrator's Windows account. Goose has two security features o
 in every front end. Goose Web configures them where Goose reads them, for every profile it knows: each member's
 isolated profile and the administrator's native profile. The two layers are independent; you can use either or both.
 
-**Admin > Prompt guard > Prompt Guard for ALL of Goose** (the first card on the page) shows and changes all of it.
+**Admin > Security** (called *Prompt guard* before 1.32.0) shows and changes all of it, from the top:
+*Protection for all of Goose* (the verdict, **Turn on both** / **Turn off both**, *Apply now* and *What is covered
+right now*), the **Prompt Guard** card and the **Adversary review** card, each with its own switch, *What each one
+catches* side by side, the detailed settings (threshold, classifier, the environment pin, Code Mode), and at the
+bottom the Goose Web guard of 9.10. The rules of adversary review have their own page, **Admin > Adversary rules**.
 
 #### Prompt Guard for ALL of Goose: the switch and what it really covers (since 1.29.0, spec 043)
 
-The card's one primary button, **Turn ON / Turn OFF Prompt Guard for all of Goose**, is the switch for Goose itself:
+The **Prompt Guard** card's switch (before 1.32.0 the button *Turn ON / Turn OFF Prompt Guard for all of Goose*) is the switch for Goose itself:
 with it on, every Goose on this computer that uses a profile Goose Web knows - Goose Desktop, the goose CLI, scheduled
 recipes and every Goose Web chat - runs Goose's own prompt-injection detection, scored by the Prompt Guard 2 model this
-gateway serves, also for prompts that never pass through Goose Web. Below the button the card lists, row by row, what
-is covered right now and what is not (`goose-web security status` prints the same settings):
+gateway serves, also for prompts that never pass through Goose Web. *What is covered right now* lists, row by row, what
+is covered and what is not (`goose-web security status` prints the same settings):
 
 | Row | Covered when | Why it matters |
 |---|---|---|
@@ -1539,6 +1817,7 @@ is covered right now and what is not (`goose-web security status` prints the sam
 | Code Mode (`execute_javascript`) | switched off, or not on - and the administrator's Extension Manager off | Goose's Code Mode lets the model call any tool - `shell` included - from JavaScript, and NONE of Goose's checks sees those inner calls: not the detection, not the adversary reviewer, not the approval prompts (read in the source of 1.61.1 and 1.62.0, measured with both). **Switch Code Mode off for all of Goose** closes it: off in the administrator's Goose through Goose's extensions API, pinned off for every member - and every administrator with an isolated profile - together with their Extension Manager (it can switch a disabled extension on for a running session without touching `config.yaml`; a member's request to switch either on is refused with the reason), and a Goose Web chat whose agent uses Code Mode anyway is stopped (`goosesec.code_mode_used`; only Goose's own Code Mode, not another extension's tool of the same name). The administrator's own Extension Manager is left as it is: while it is on - also when `config.yaml` has no entry for it, because Goose then turns it on - the row stays a gap, because an agent of Goose Desktop, the CLI or a scheduled recipe could switch Code Mode on again for its session. Switching Code Mode back restores what was there. |
 | Scheduled recipes and other unattended runs | adversary review on for the administrator's profile, with `execute_javascript` on its list while Code Mode is on | In a headless `goose run` in Auto mode (every scheduled recipe) Goose only LOGS a finding and runs the command. Only an adversary BLOCK stops it there - for the tools on the reviewer's list, and the call is allowed when the reviewer itself fails - at the cost of one more model call per reviewed tool call. |
 | Members' Goose Web chats | detection on | Written before every start of their agent and pinned in its environment; a member or an agent cannot switch it off. |
+| Adversary review model (1.32.0) | (note; `off` while adversary review is off) | Who answers the adversary reviews (*The reviewer model* below): in members' sandboxed chats the chosen reviewer route and model through the model gateway, for those members whose team may use that route and model (the row counts them and, since the last start, the reviews answered there, those answered by the chat's own model because the reviewer could not answer and those kept on the chat's own model because the member may not use it, and when the last was); each chat's own model when no reviewer model is chosen, when the chosen one is no longer a route and model of the gateway, or when the sandbox or the model gateway is off; the administrator's Goose always uses each chat's own model. |
 | Tools Goose itself does not check | (note) | Goose's detection looks at its `shell` tool only; other command tools are covered by the adversary reviewer (the tools on its list) and, in Goose Web chats, by the gateway guard (9.10). |
 
 **Re-checked every few minutes.** The administrator's profile, the pin and Code Mode are compared with the settings at
@@ -1550,6 +1829,31 @@ the pin at once (the rest at the next gateway start). `guard.native_env: false` 
 environment entirely - use it for a gateway whose native profile is not the account's own Goose profile (a custom
 native root, a throwaway or test gateway): the pin always goes to the gateway account's user environment and would
 force detection on for every Goose that account starts.
+
+#### Two switches, and one button for both (1.32.0, spec 051)
+
+Prompt Guard and adversary review are separate protections with separate switches: turning Prompt Guard off no
+longer turns adversary review off. **Turn on both** switches Prompt Guard (with the classifier) and adversary review
+on - for members and, where an administrator uses the native profile, for the administrator's Goose. **Turn off
+both** switches both off: Goose Web removes what it wrote from every profile and the switch it pinned in the user
+environment. Both ask first, and a cancelled question changes nothing. A switch whose save failed goes back and says
+*Not saved*.
+
+The verdict at the top is `guarded` only when nothing is a gap, `NOT guarded` when something is (adversary review
+alone is `NOT guarded`: Prompt Guard off is a gap that *Turn on both* closes), and `off` only when both are off. Code
+Mode's block (*Switch Code Mode off for all of Goose*) holds while either protection is on.
+
+**What each one catches** (the page shows the same rows side by side):
+
+| | Prompt Guard | Adversary review |
+|---|---|---|
+| Looks at | The chat's recent messages, scored by Prompt Guard 2 (a small model on this computer), and the shell command itself, checked against Goose's threat patterns. | The tool call itself, with the person's original task and recent messages in view, judged by a model against the adversary rules. |
+| Catches | Text written to take over the agent - "ignore your instructions" injections in what the chat reads - and known-dangerous commands, such as piping a download into a shell or sending secrets out. | Tool calls that do not fit what was asked or break the rules - sending data out, destructive commands outside the task, privilege escalation, running downloaded code - also when no injected text is visible. |
+| When it catches something | Asks for approval before the shell command runs, also in Auto mode. In an unattended run (a scheduled recipe in Auto mode) Goose only logs it. | BLOCKS the call. Nobody can override a block, and it also stops unattended runs. If the reviewer itself fails, the call is allowed. |
+| Checks | The shell tool. | The tools listed on the Adversary rules page (by default: shell). |
+| Cost | Nothing per call: the model runs on this computer and no chat text leaves it. | One more model call per reviewed tool call - on the reviewer model for members' sandboxed chats (whose team may use it), on each chat's own model for the administrator's Goose. |
+
+They complement each other: Prompt Guard spots the attack in the text, adversary review judges the action.
 
 #### Prompt injection detection (on by default)
 
@@ -1641,8 +1945,10 @@ Limits: `guard.classifier_*` in CONFIGURATION.md. Set `guard.classifier_port: 0`
 
 #### Adversary mode (off until you turn it on)
 
-Before a reviewed tool call runs, Goose asks the chat's own model, in a separate call, whether the call fits what
-the user asked for and the rules you wrote. The reviewer answers ALLOW or BLOCK.
+Before a reviewed tool call runs, Goose asks a model, in a separate call, whether the call fits what the user asked
+for and the rules you wrote: the chat's own model, or for sandboxed members the reviewer model (below). The reviewer
+answers ALLOW or BLOCK. The two switches are on the **Adversary review** card of Admin > Security; the reviewed tools
+and the rules are on **Admin > Adversary rules** (1.32.0).
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -1650,6 +1956,7 @@ the user asked for and the rules you wrote. The reviewer answers ALLOW or BLOCK.
 | Review the administrator's tool calls | off | Writes it into the administrator's Goose profile: Goose Web, Goose Desktop, the CLI and scheduled recipes on that account. |
 | Reviewed tools | `shell` | Exact tool names. An extension's tool is named `<extension>__<tool>`. |
 | Rules | empty | Plain language. Empty = Goose's built-in rules (block data exfiltration, destruction beyond the project, malware, needless privilege escalation, downloading and running remote scripts; allow normal development work). |
+| Reviewer model (1.32.0) | each chat's own model | A model gateway route and one of its models that answers the reviews of sandboxed members whose team may use that route and model (*The reviewer model* below). |
 
 Read this before turning it on:
 
@@ -1657,7 +1964,8 @@ Read this before turning it on:
   declined; the reviewer's reason is written to Goose's log (`adversary review: BLOCK`). Vague rules block normal work.
 - **It also stops unattended runs.** With it on for the administrator's profile, a scheduled recipe whose shell
   command is blocked does not get that command run. Try your rules in a chat first.
-- **Every reviewed call costs one more model call** on the chat's provider and model, and waits for it.
+- **Every reviewed call costs one more model call**, and waits for it: on the reviewer model where it applies,
+  otherwise on the chat's provider and model.
 - If the reviewer fails (provider error, timeout), the call is allowed.
 - Goose reads `adversary.md` when it starts (see above), so a change reaches a running Goose Desktop or CLI session
   at its next start.
@@ -1672,10 +1980,82 @@ is; the page says so and offers to replace it, after copying it to `<system_dir>
 Web's own file is backed up there too before it is replaced or removed. In a member's profile the file is Goose Web's:
 it is written again at every start of the member's agent, and members cannot create a file of that name.
 
+#### The reviewer model (1.32.0, spec 051)
+
+Goose always asks the chat's own provider and model for a review and has no setting for another one, so with an
+expensive chat model every reviewed tool call costs a call of that model. The **Reviewer model** on the Adversary
+review card picks a cheaper, faster model instead: a **Route** of the model gateway and one of its models (**Model**), saved
+with **Use this reviewer model** (no route = each chat's own model again). A review is one word and a reason, so a
+small model is usually enough.
+
+**Where it applies.** Members' sandboxed chats reach their models only through the model gateway. It recognises
+Goose's review request by its exact shape (a system and a user message in Goose's fixed wording, as Goose 1.61.1 and
+1.64.0 send it) and answers it on the reviewer route instead of the chat's route - **only for a member whose team may
+use that route and model anyway**. Every other member's reviews keep using their chat's own model, so a review is
+never a way to reach a model the team was not given. The card says how many it answers (*Answers the reviews of N of
+M sandboxed members*) and how to include the others: give their team the route in Admin > Teams & policy. The
+administrator's Goose (Goose Desktop, the CLI, scheduled recipes and administrators' Goose Web chats) and members
+without the sandbox reach their models directly and always review on each chat's own model; `goose-web security
+status` says the same.
+
+**What is sent, and what counts as an answer.** The reviewer gets what Goose would have sent the chat's model - the
+person's task, their recent messages and the tool call - so choose a route you trust with that. The request keeps
+Goose's own output limit and loses what is not part of a review (tools, and streaming to the provider - a streamed
+request from Goose still gets a streamed answer). A limit the reviewer route **declares** for the model -
+`max_tokens` or `max_completion_tokens` in that model's `request_params` in the route's provider definition (a
+Provider library item of a team, or a provider given to one person: CONFIGURATION.md, "Team providers are gateway
+routes automatically"; a hand-written `modelgw.routes` entry declares none) - caps a review: Goose Web sends the
+smaller of Goose's limit and the declared one, in every limit key it sends. With nothing declared, Goose's own limit
+stands. A declared `null` is no cap: it does not remove Goose's limit from a review - the review carries Goose's
+limit (or a smaller declared one) in every limit key the route declares, also one declared `null`. The answer must
+start with ALLOW or BLOCK on its first line, a reason may follow:
+
+- **An ALLOW counts only from an answer that ended normally** - `finish_reason` `stop`. An ALLOW from an answer that
+  was cut off (`length`), ended for another reason or has no `finish_reason` at all (some OpenAI-compatible
+  providers leave it out) is not trusted. A reviewer route on the Anthropic engine ends normally only with
+  `stop_reason` `end_turn` or `stop_sequence`; `refusal`, `pause_turn`, `model_context_window_exceeded` or no reason
+  hold no ALLOW.
+- **A BLOCK counts however the answer ended**, also when it was cut off, and a first word that starts with BLOCK -
+  BLOCKED, Blocking, BLOCKS - counts as BLOCK. A longer word that starts with ALLOW (ALLOWED) is no verdict.
+- Only the two words in ASCII letters, in any case, are a verdict: a Unicode look-alike (the KELVIN SIGN for the K of
+  BLOCK) is none, and so is an answer whose message is not an object.
+- No verdict, an ALLOW that is not trusted, or a reviewer route that fails: the review is asked again of the chat's
+  own model, so it is never lost (it counts as answered by the chat's own model because the reviewer could not). A
+  review a declared limit cuts short is therefore no ALLOW: unless its first line already says BLOCK (which counts),
+  the chat's own model reviews that tool call instead - leave the limit room for the one word and a reason.
+
+**Counters** under the choice, since the gateway started: the reviews the reviewer model answered, the ones the chat's
+own model answered because the reviewer could not, and the ones kept on the chat's own model because the member's
+team may not use the reviewer route and model.
+
+**After a Goose upgrade** check that the count of reviews the reviewer model answered still grows while members'
+reviewed tool calls run: if a later Goose words or shapes its review differently, the gateway no longer recognises it
+and every review quietly goes back to the chat's own model (nothing is lost or blocked, but the cost returns).
+
+The model gateway must run (config.yaml section `modelgw`): while it is off, every review uses the chat's own model
+and a reviewer model cannot be saved (`400 bad_settings`). A chosen route must be a route of the model gateway that
+serves the chosen model (`400 bad_settings` otherwise).
+
+#### Admin > Adversary rules (1.32.0, spec 051)
+
+One `adversary.md` is written into every Goose profile where adversary review is on - every member's and the
+administrator's; it is not per team. The page edits it:
+
+- **Reviewed tools**: exact tool names separated by commas (default `shell`; an extension's tool is named
+  `<extension>__<tool>`); the *Add:* buttons add common ones.
+- **Rules**: plain language, at most 8,000 characters (the count is shown); empty = Goose's built-in rules. *Start
+  from Goose's built-in rules* copies them in to edit; *Clear (use the built-in rules)* empties the field.
+- **The file Goose reads** shows exactly what is written (the `tools:` line, the `---` separator, then the rules),
+  next to **Goose's built-in rules** and *Writing good rules*.
+- **Save and apply** stores both and applies them as the switches do (members' profiles are written again; Goose reads
+  the file at its next start). *Unsaved changes* / *Saved* says whether the page differs from what is stored.
+
+The rules text is never written to the audit log: `goosesec.update` records the switches and sizes.
+
 #### Turning it off
 
-Admin > Prompt guard, or `goose-web security off` (which also turns adversary mode off). Everything Goose Web wrote
-is then removed: the four settings and the token in every profile, and the `adversary.md` files it wrote. The rest
+Admin > Security (**Turn off both**; each card's own switch turns off only that protection), or `goose-web security off` (which also turns adversary mode off). Once both are off, everything Goose Web wrote
+is removed: the four settings and the token in every profile, and the `adversary.md` files it wrote. The rest
 of each profile is not touched. `scripts\install.ps1 -GooseSecurity off` installs with it off. The choice is kept by
 upgrades; an installation that never chose gets prompt injection detection on at the first start of 1.20.0.
 
@@ -1685,7 +2065,9 @@ upgrades; an installation that never chose gets prompt injection detection on at
 
 Run `set GOOSE_WEB_TEST_GOOSE=<path to goose.exe>` and `python -m pytest tests\test_goosesec_e2e.py` in the install
 folder. With a local fake model and no credentials it checks that the new Goose still asks the endpoint with the
-profile's token, still honours `adversary.md`, and still accepts Goose Web's changes through its configuration API.
+profile's token, still honours `adversary.md`, and still accepts Goose Web's changes through its configuration API. It does not cover
+the reviewer model: with one chosen, check on the Adversary review card that the count of reviews it answered still
+grows (*The reviewer model* above).
 
 ## 10. Shared goose hints
 
@@ -1983,14 +2365,17 @@ Every **isolated, non-admin** user's worker - `goose acp` and everything it star
 runs in a **Microsoft Execution Containers (MXC)** process container, started by Microsoft's executor `wxc-exec.exe`
 from a policy Goose Web builds at every start:
 
-- **Files:** read/write on the user's profile folder (workspace included), the team folder and the team's extra
-  folders; read and run on the goose CLI's folder and `sandbox.read_dirs`; nothing else. Refused even when a setting
+- **Files:** read/write on the user's profile folder (workspace included), the team folder and the team's Read &
+  write locations; read only on its Read only locations (`readonlyPaths`, section 9.9b), and its Denied locations as
+  `deniedPaths`; read and run on the goose CLI's folder and `sandbox.read_dirs`; nothing else. Refused even when a setting
   names them (logged as `sandbox mxc: <user>: grant <path> refused: <why>`): the gateway's system folder, the profiles
-  root or a folder above it, other users' profiles, the native Goose profile, a drive or share root, and - for
+  root or a folder above it, other users' profiles, the native Goose profile, a drive root (a share root is granted
+  only as a team's Read & write or Read only network location, section 9.9g - never as a denied folder), and - for
   writing - Goose Web's own code (`goose_web`, `.venv`, `.git`, `scripts`), the Python installation the gateway runs
   on (venv and base Python), the goose CLI's folder and the MXC folder. Paths are compared in canonical form
   (`\\?\` prefixes, `/`, case, trailing dots and spaces do not matter) and after resolving junctions, links and 8.3
-  names; network (UNC, `\\server\share`, also `\\localhost\C$`) and device paths are never granted. A
+  names; a network (UNC) path is granted only as a team's network location (1.32.0, section 9.9g - never a share
+  of this computer such as `\\localhost\C$`, never an administrative share), and device paths never. A
   `sandbox.read_dirs` entry naming a refused folder is left out for both backends and listed by `goose-web sandbox
   status` / `check`. The *names* of files and folders (not their contents) on the drives of the granted folders
   can be listed (`enumeratePaths`; node and cmd need it): a member's agent that can run commands can see, for
@@ -3083,7 +3468,7 @@ Linux while the page polls for a worker install, or at the next gateway start), 
 
 Update the goose CLI or Goose Desktop as usual. Workers use the new binary the next time they start: restart them in
 Admin > System, or restart the gateway (the goose version shown in Admin > System is read at gateway start).
-After a Goose upgrade run the real-Goose checks of 9.11 ("After a Goose upgrade") and look at Admin > Prompt guard:
+After a Goose upgrade run the real-Goose checks of 9.11 ("After a Goose upgrade") and look at Admin > Security:
 the coverage list says whether the new Goose still uses the endpoint.
 `goose.binary` pins a specific binary; when it is empty the gateway uses `goose` on `PATH`, then the usual install
 locations.
@@ -3143,6 +3528,7 @@ This list follows the code's behaviour; the full reasoning is in
 | Failed sign-ins | Keep the address block on (`auth.ip_block_threshold` 10). Check Admin > Blocked addresses now and then; exempt only networks you control. |
 | Directory sign-in | LDAP over `ldaps://` or StartTLS with `caFile` for a private CA, least-privilege bind account, `allowInsecure` off. OIDC with an `https://` issuer, exact redirect URI, and `stripDomain: false` if the identity provider has more than one domain. |
 | Policies | Leave `allow_shell`, `config_edit`, `extensions_edit`, `providers_edit` and `notify_webhook` off for ordinary teams. Set `allowed_modes`, `allowed_providers`, `allowed_models`, `allowed_roots` and `max_concurrent_runs`, with explicit values rather than Any where you can. New teams start with personal hints on (1.27.0): switch them off where the team's hints must be the only ones (team hints always come last and take precedence). Remember that all teams share one Windows account (section 11.3). |
+| Network shares | Add a network share as a team location only when it is on a server your organization runs - never a member's own computer (section 9.9g). Prefer Read only where the team only needs to read. |
 | Shared items | Share extensions and providers only when every member may hold the copied credentials. Import MCP Apps and extensions only from trusted sources. |
 | Webhooks | Keep `notify.allow_private_targets: false`. |
 | Native profile | Bind at most one admin to it. Restrict its folder's permissions to the gateway user (plus SYSTEM and Administrators). |

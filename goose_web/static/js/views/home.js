@@ -114,10 +114,12 @@ export function renderHome(ctx, query = {}) {
       const efforts = knownEfforts(effProvider, effModel);
       if (choice.effort && !efforts.some((x) => x.value === choice.effort)) choice.effort = '';
       // spec 021: the default is the highest level the model offers (applied after session/new, applyNewChatOptions)
-      const top = effortsKnown(effProvider, effModel) ? topEffort(efforts) : 'highest offered';
-      nodes.push(pillSelect('brain', 'Thinking effort', [{ value: '', label: 'Default effort (' + (top || 'highest offered') + ')' }, ...efforts], choice.effort, (v) => { choice.effort = v; saveChoice(); }));
+      const top = effortsKnown(effProvider, effModel) ? topEffort(efforts) : 'highest';
+      // HM-3: a short default label; the tooltip says what it means
+      nodes.push(pillSelect('brain', 'Thinking effort', [{ value: '', label: 'Default effort (' + (top || 'highest') + ')' }, ...efforts], choice.effort, (v) => { choice.effort = v; saveChoice(); },
+        { title: 'Thinking effort: by default the highest level this model offers' }));
       const note = effortNote(effProvider, effModel, real ? real.engine : '');
-      if (note) nodes.push(h('span', { class: 'home-opts-note muted small', role: 'note', title: note }, icon('info', 12), ' Effort set by the provider configuration, not per chat'));
+      if (note) nodes.push(h('span', { class: 'home-opts-note muted small', role: 'note', title: note }, icon('info', 12), ' Effort set by the provider'));
     }
     const modes = MODES.filter((m) => allowedValue('allowed_modes', m.value));
     if (choice.mode && !modes.some((m) => m.value === choice.mode)) choice.mode = '';
@@ -140,10 +142,22 @@ export function renderHome(ctx, query = {}) {
       : [{ label: 'No recipes yet — create one', icon: 'plus', onClick: () => router.go('/recipes/edit/new') }]);
   });
 
+  const startEmpty = btn('Start without a message', async () => {
+    if (!cwd) { const d = await pickFolder(); if (!d) return; cwd = d; renderChips(); }
+    try {
+      status.hidden = false;
+      const chat = await createSession({ cwd, recipeId: recipe ? recipe.id : null });
+      await applyChoice(chat);
+      if (recipe && (chat.recipe && chat.recipe.prompt || recipe.prompt)) chat.prefill = (chat.recipe && chat.recipe.prompt) || recipe.prompt;
+      router.go('/chat/' + encodeURIComponent(chat.id));
+    } catch (e) { toastError(e, 'Could not start chat'); } finally { status.hidden = true; }
+  }, { size: 'sm' });
+
   let sending = false;
   const composer = new Composer({
     placeholder: 'What should Goose work on?  (/ for commands, @ to mention)',
     getCwd: () => cwd,
+    trailing: [startEmpty],
     onSend: async (blocks, meta = {}) => {
       if (sending) return;
       if (!cwd) { const d = await pickFolder(); if (!d) { composer.value = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n'); return; } cwd = d; renderChips(); }
@@ -163,7 +177,7 @@ export function renderHome(ctx, query = {}) {
       finally { sending = false; status.hidden = true; }
     },
   });
-  const status = h('div', { class: 'home-status', hidden: true }, spinner(14), 'Starting session…');
+  const status = h('div', { class: 'home-status', role: 'status', hidden: true }, spinner(14), 'Starting the chat…');
   composer.ta.rows = 3;
   // Spec 041: "Ask Goose about this" on the Files page (#/new?cwd=<folder>&attach=<path>): the chat starts in that
   // folder with the file as a chip in the message box - its link (resource_link), nothing is uploaded. The parameter
@@ -174,17 +188,6 @@ export function renderHome(ctx, query = {}) {
     delete rest.attach;
     history.replaceState(null, '', '#/new' + qs(rest));
   }
-
-  const startEmpty = btn('Start without a message', async () => {
-    if (!cwd) { const d = await pickFolder(); if (!d) return; cwd = d; renderChips(); }
-    try {
-      status.hidden = false;
-      const chat = await createSession({ cwd, recipeId: recipe ? recipe.id : null });
-      await applyChoice(chat);
-      if (recipe && (chat.recipe && chat.recipe.prompt || recipe.prompt)) chat.prefill = (chat.recipe && chat.recipe.prompt) || recipe.prompt;
-      router.go('/chat/' + encodeURIComponent(chat.id));
-    } catch (e) { toastError(e, 'Could not start chat'); } finally { status.hidden = true; }
-  }, { variant: 'ghost', size: 'sm' });
 
   const me = store.get('me');
   const name = me && me.user ? (me.user.displayName || me.user.username) : '';
@@ -199,7 +202,7 @@ export function renderHome(ctx, query = {}) {
     recents.replaceChildren(
       needs.length ? h('div', { class: 'home-col' }, h('div', { class: 'home-col-head' }, h('span', { class: 'sdot s-needs_you' }), 'Needs you'), ...needs.map((a) => h('a', { class: 'home-link', href: '#/chat/' + encodeURIComponent(a.sessionId) }, h('span', null, a.title || 'Untitled'), h('span', { class: 'muted' }, a.ask ? a.ask.title || '' : '')))) : null,
       folders.length ? h('div', { class: 'home-col' }, h('div', { class: 'home-col-head' }, icon('folder', 13), 'Recent folders'), ...folders.map((f) => h('button', { type: 'button', class: 'home-link', title: f, onclick: () => { cwd = f; renderChips(); composer.focus(); } }, h('span', null, baseName(f)), h('span', { class: 'muted' }, shortPath(f, 32))))) : null,
-      sess.length ? h('div', { class: 'home-col' }, h('div', { class: 'home-col-head' }, icon('chat', 13), 'Recent chats'), ...sess.map((s) => h('a', { class: 'home-link', href: '#/chat/' + encodeURIComponent(s.sessionId) }, h('span', null, sessionTitle(s)), h('span', { class: 'muted' }, relTime(s.updatedAt))))) : null);
+      sess.length ? h('div', { class: 'home-col' }, h('div', { class: 'home-col-head' }, icon('chat', 13), 'Recent chats'), ...sess.map((s) => h('a', { class: 'home-link', href: '#/chat/' + encodeURIComponent(s.sessionId), title: sessionTitle(s) }, h('span', null, sessionTitle(s)), h('span', { class: 'muted' }, relTime(s.updatedAt))))) : null);
   };
 
   const el = h('div', { class: 'view view-home' },
@@ -209,7 +212,7 @@ export function renderHome(ctx, query = {}) {
       h('h1', { class: 'home-title' }, greet + (name ? ', ' + name : '')),
       h('p', { class: 'home-sub' }, 'Start a conversation. Goose keeps working even if you close this tab.'),
       chatBlocked() ? banner('warn', chatBlocked()) : null,
-      h('div', { class: 'home-composer' }, h('div', { class: 'home-chips' }, folderChip, recipeChip, h('span', { class: 'grow' }), startEmpty), optsRow, composer.el, status),
+      h('div', { class: 'home-composer' }, h('div', { class: 'home-chips' }, folderChip, recipeChip), optsRow, composer.el, status),
       recents));
   renderChips();
   renderOpts();

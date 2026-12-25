@@ -165,7 +165,7 @@ def test_pipe_name_stays_owned_by_the_gateway_while_it_relays(tmp_path):
 
 # ====================================================================== C-2 environment
 def test_sandboxed_worker_env_is_an_allow_list(settings, tmp_path, monkeypatch):
-    from goose_web.workers import SANDBOX_ENV_ALLOW, Worker, WorkerManager
+    from goose_web.workers import LINUX_DEFAULT_PATH, SANDBOX_ENV_ALLOW, SANDBOX_ENV_ALLOW_LINUX, Worker, WorkerManager
     monkeypatch.setenv("GW_TEST_SENTINEL_API_KEY", "sentinel-value-123")
     monkeypatch.setenv("OPENAI_API_KEY", "sentinel-value-123")
     monkeypatch.setenv("GOOSE_SERVER__SECRET_KEY", "sentinel-value-123")
@@ -185,12 +185,18 @@ def test_sandboxed_worker_env_is_an_allow_list(settings, tmp_path, monkeypatch):
                        "GOOSE_TELEMETRY_ENABLED", "TEMP", "TMP", "UV_CACHE_DIR", "PIP_CACHE_DIR", "npm_config_cache",
                        "XDG_CACHE_HOME", "APPDATA", "USERPROFILE", "HOME", "ADMIN_CHOSEN",
                        "UV_PYTHON_DOWNLOADS", "UV_LINK_MODE"}    # spec 036: settings for uv, not secrets
-        assert set(env) <= set(SANDBOX_ENV_ALLOW) | gateway_set, set(env) - set(SANDBOX_ENV_ALLOW) - gateway_set
+        allow, homes = set(SANDBOX_ENV_ALLOW), ("TEMP", "APPDATA", "USERPROFILE", "HOME")
+        if not WIN:   # spec 048: the Linux allow-list and a fixed system PATH; TMPDIR and the XDG folders in the profile
+            allow, homes = set(SANDBOX_ENV_ALLOW_LINUX), ("TEMP", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                                                          "XDG_STATE_HOME", "HOME")
+            gateway_set = gateway_set - {"APPDATA", "USERPROFILE"} | {"TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                                                                      "XDG_STATE_HOME"}
+        assert set(env) <= allow | gateway_set, set(env) - allow - gateway_set
         assert env["ADMIN_CHOSEN"] == "yes" and env["GOOSE_PATH_ROOT"] == str(prof)
-        assert env["PATH"] == os.environ["PATH"]
+        assert env["PATH"] == (os.environ["PATH"] if WIN else LINUX_DEFAULT_PATH)
         if WIN:   # the AppContainer's own temp folder is %LOCALAPPDATA%\Packages\<container>\AC\Temp
             assert env["LOCALAPPDATA"] == os.environ["LOCALAPPDATA"]
-        for k in ("TEMP", "APPDATA", "USERPROFILE", "HOME"):
+        for k in homes:
             assert os.path.normcase(env[k]).startswith(os.path.normcase(str(prof))) and os.path.isdir(env[k])
         if WIN:
             assert env["SystemRoot"] and env["ComSpec"]
@@ -250,6 +256,8 @@ def test_grants_on_missing_folders_stay_recorded_until_revoked(tmp_path, monkeyp
     monkeypatch.setattr(sb, "grant", lambda p, sid, r: calls.append(("grant", p, r)) or on.__setitem__(p, r))
     monkeypatch.setattr(sb, "revoke", lambda p, sid: calls.append(("revoke", p)) or on.pop(p, None))
     monkeypatch.setattr(sb, "allowed", lambda p, sids, r: "S-1-15-2-77" in sids and on.get(p) in (r, "modify"))
+    # ... and wider than wanted only where it is (off Windows the stub answers "unreadable, so wider" for every folder)
+    monkeypatch.setattr(sb, "exceeds", lambda p, sid, r: on.get(p) == "modify" and r == "read")
     monkeypatch.setattr(sb, "delete_container", lambda name: calls.append(("delete", name)) or True)
     state = str(tmp_path / "state")
     a, b = tmp_path / "a", tmp_path / "team"

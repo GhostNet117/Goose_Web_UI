@@ -22,6 +22,13 @@ Installed from PyPI with hash-checking (`requirements.lock`), each under its own
 Uvicorn, websockets, HTTPX, PyYAML, ldap3, python-multipart, cryptography, ONNX Runtime (MIT), Hugging Face
 tokenizers (Apache-2.0) and NumPy (BSD-3-Clause), with their dependencies.
 
+## Inter (font)
+
+The user interface font, served by Goose Web itself: `goose_web/static/vendor/fonts/InterVariable-latin.woff2`
+(Inter 4.1, variable, latin subset). Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter).
+Licensed under the SIL Open Font License, Version 1.1 (https://openfontlicense.org); the licence text is shipped next
+to the font (`goose_web/static/vendor/fonts/Inter-LICENSE.txt`). Source and checksum: `goose_web/static/vendor/README.md`.
+
 ## Vendored browser libraries
 
 See `goose_web/static/vendor/README.md`.

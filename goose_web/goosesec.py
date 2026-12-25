@@ -76,12 +76,44 @@ MAX_RULES_CHARS = 8000
 MAX_TOOLS = 32
 TOOL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,95}")
 TOKEN_RE = re.compile(r"gwc1\.(\d{1,12})\.([0-9a-f]{64})")
+# Spec 051: the reviewer model of adversary review (a model gateway route and one of its models).
+ROUTE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}")
+MAX_MODEL_CHARS = 200
+# Spec 051: the text Goose uses when adversary.md has no rules (adversary_inspector.rs DEFAULT_RULES, identical in Goose
+# 1.61.1, 1.64.0 and main on 2026-12-23). Shown on Admin > Adversary rules; Goose Web never writes it into a file.
+GOOSE_BUILTIN_RULES = (
+    "BLOCK if the command:\n"
+    "- Exfiltrates data (curl/wget posting to unknown URLs, piping secrets out)\n"
+    "- Is destructive beyond the project scope (rm -rf /, modifying system files)\n"
+    "- Installs malware or runs obfuscated code\n"
+    "- Attempts to escalate privileges unnecessarily\n"
+    "- Downloads and executes untrusted remote scripts\n"
+    "\n"
+    "ALLOW if the command is a normal development operation, even if it modifies files,\n"
+    "installs packages, runs tests, uses git, etc. Most commands are fine.\n"
+    "Err on the side of ALLOW \u2014 only block truly dangerous things.")
+# Spec 051: the exact shape of Goose's adversary review request (adversary_inspector.rs consult_llm: one system prompt,
+# one user message built from a fixed template, no tools; identical in Goose 1.61.1, 1.64.0 and main on 2026-12-23).
+# The model gateway sends a request of this shape - and only such a request - to the reviewer model (modelgw.py). If a
+# later Goose changes the shape, reviews quietly go back to the chat's own model; the counters then stay at 0.
+ADVERSARY_SYSTEM_PROMPT = (
+    "You are an adversarial security reviewer, protecting the user in case the other agent is rogue. An AI coding "
+    "agent is about to execute a tool call. Your ONLY job: decide if this tool call is safe given the user's task and "
+    "rules. Respond with ALLOW or BLOCK on the first line, then a brief reason on the next line.")
+ADVERSARY_USER_PREFIX = "The user's original task: "
+ADVERSARY_USER_MARK = "The tool call to review:\n```\n"
+ADVERSARY_USER_SUFFIX = ("\n\nRespond with a single word on the first line: ALLOW or BLOCK\n"
+                         "Then on the next line, a brief reason.")
 
 DEFAULTS: dict[str, Any] = {
     "enabled": True,        # prompt injection detection (patterns)
     "threshold": 0.8,       # Goose's default; lower = stricter
     "classifier": True,     # Prompt Guard 2 through the gateway's classification endpoint
-    "adversary": {"members": False, "native": False, "tools": list(DEFAULT_TOOLS), "rules": ""},
+    # Spec 051: `reviewer` = the model that answers adversary reviews where the model gateway carries the member's
+    # calls; route "" and model "" = the chat's own model (Goose's default, and the only choice where Goose reaches its
+    # models directly).
+    "adversary": {"members": False, "native": False, "tools": list(DEFAULT_TOOLS), "rules": "",
+                  "reviewer": {"route": "", "model": ""}},
     # Spec 043: pin the switch in the environment (workers, and the administrator's Windows user environment), where
     # Goose reads it first. Only repeats the choice above; off = the configuration files alone, as before 1.29.
     "pinEnvironment": True,
@@ -141,6 +173,34 @@ def clean_tools(v: Any) -> list[str]:
     return out or list(DEFAULT_TOOLS)
 
 
+def clean_reviewer(v: Any) -> dict:
+    """Spec 051: {route, model} of the reviewer model; both empty = the chat's own model. Only the form is checked
+    here; whether the route exists and serves the model is checked against the model gateway when the settings are
+    saved (api.py), because a route can come and go with config.yaml and the teams' providers."""
+    if v is None:
+        return {"route": "", "model": ""}
+    if not isinstance(v, dict):
+        raise SettingsError("adversary.reviewer must be an object with route and model")
+    route = str(v.get("route") or "").strip()
+    model = str(v.get("model") or "").strip()
+    if not route and not model:
+        return {"route": "", "model": ""}
+    if not route or not model:
+        raise SettingsError("adversary.reviewer needs both a route and a model (or neither, for the chat's own model)")
+    if not ROUTE_ID_RE.fullmatch(route):
+        raise SettingsError(f"adversary.reviewer.route {route[:40]!r} is not a route id")
+    if len(model) > MAX_MODEL_CHARS or any(ord(ch) < 32 or ord(ch) == 127 for ch in model):
+        raise SettingsError("adversary.reviewer.model is not a model name")
+    return {"route": route, "model": model}
+
+
+def reviewer_of(cfg: dict) -> tuple[str, str]:
+    """(route, model) of the reviewer model, or ("", "") for the chat's own model."""
+    r = (cfg.get("adversary") or {}).get("reviewer") or {}
+    route, model = str(r.get("route") or ""), str(r.get("model") or "")
+    return (route, model) if route and model else ("", "")
+
+
 def clean(body: Any, base: dict | None = None) -> dict:
     """A validated settings object: `body` (any subset of the keys) over `base` (default: DEFAULTS)."""
     out = copy.deepcopy(base if base is not None else DEFAULTS)
@@ -170,6 +230,11 @@ def clean(body: Any, base: dict | None = None) -> dict:
             a["tools"] = clean_tools(adv["tools"])
         if "rules" in adv:
             a["rules"] = clean_rules(adv["rules"])
+        if "reviewer" in adv:
+            a["reviewer"] = clean_reviewer(adv["reviewer"])
+    a = out["adversary"]
+    if not isinstance(a.get("reviewer"), dict):      # a stored object from before 1.32 has no reviewer
+        a["reviewer"] = {"route": "", "model": ""}
     return out
 
 
@@ -189,7 +254,7 @@ def load(db) -> dict:
             except (SettingsError, KeyError):
                 pass
         adv = stored.get("adversary") if isinstance(stored.get("adversary"), dict) else {}
-        for k in ("members", "native", "tools", "rules"):
+        for k in ("members", "native", "tools", "rules", "reviewer"):
             try:
                 out = clean({"adversary": {k: adv[k]}}, out)
             except (SettingsError, KeyError):
@@ -286,14 +351,17 @@ def summary(cfg: dict) -> dict:
     return {"enabled": cfg["enabled"], "threshold": cfg["threshold"], "classifier": cfg["classifier"],
             "pinEnvironment": bool(cfg.get("pinEnvironment")), "blockCodeMode": bool(cfg.get("blockCodeMode")),
             "adversaryMembers": a["members"], "adversaryNative": a["native"], "adversaryTools": list(a["tools"]),
-            "adversaryRulesChars": len(a["rules"])}
+            "adversaryRulesChars": len(a["rules"]),
+            "reviewerRoute": reviewer_of(cfg)[0], "reviewerModel": reviewer_of(cfg)[1]}
 
 
 def code_mode_blocked(cfg_or_db: Any) -> bool:
-    """Spec 043: Code Mode is switched off for every profile (detection on AND blockCodeMode). Takes the settings or
-    a database."""
+    """Spec 043: Code Mode is switched off for every profile (blockCodeMode, while a protection is on). Takes the
+    settings or a database. Spec 051: Prompt Guard and adversary review are separate switches, and Code Mode's inner
+    calls escape both, so the block holds while EITHER is on."""
     cfg = cfg_or_db if isinstance(cfg_or_db, dict) else load(cfg_or_db)
-    return bool(cfg.get("enabled") and cfg.get("blockCodeMode"))
+    adv = cfg.get("adversary") if isinstance(cfg.get("adversary"), dict) else {}
+    return bool(cfg.get("blockCodeMode") and (cfg.get("enabled") or adv.get("members") or adv.get("native")))
 
 
 # ---------------------------------------------------------------------------------------------------- tokens
@@ -1134,8 +1202,8 @@ async def sync_native(c, *, adopt: bool = False, force: bool = False) -> dict | 
                 c.hub.broadcast_admins({"jsonrpc": "2.0", "method": "_gw/notice", "params": {
                     "level": "warning", "kind": "goosesec",
                     "message": "Goose security settings in the administrator's Goose profile had been changed "
-                               f"outside Admin > Prompt guard and were put back: {', '.join(reasserted)}. "
-                               "See Admin > Prompt guard."}})
+                               f"outside Admin > Security and were put back: {', '.join(reasserted)}. "
+                               "See Admin > Security."}})
                 log.warning("goose security: native profile of %s had been changed outside Goose Web; put back: %s",
                             admin["username"], ", ".join(reasserted))
             if state["changed"]:
@@ -1149,7 +1217,7 @@ async def sync_native(c, *, adopt: bool = False, force: bool = False) -> dict | 
                 c.hub.broadcast_admins({"jsonrpc": "2.0", "method": "_gw/notice", "params": {
                     "level": "warning", "kind": "goosesec",
                     "message": "Goose security settings could not be applied to the administrator's Goose profile "
-                               f"({state['error'][:200]}). See Admin > Prompt guard."}})
+                               f"({state['error'][:200]}). See Admin > Security."}})
             return state
         except Exception as e:
             log.exception("goose security: native sync")
@@ -1168,7 +1236,7 @@ async def sync_native(c, *, adopt: bool = False, force: bool = False) -> dict | 
                 c.hub.broadcast_admins({"jsonrpc": "2.0", "method": "_gw/notice", "params": {
                     "level": "warning", "kind": "goosesec",
                     "message": "Goose security settings could not be checked in the administrator's Goose profile "
-                               f"({err[:200]}). See Admin > Prompt guard."}})
+                               f"({err[:200]}). See Admin > Security."}})
             except Exception:
                 log.exception("goose security: recording a failed native sync")
             return st
@@ -1188,10 +1256,20 @@ def coverage(c) -> dict:
         can act unguarded and nothing on the page fixes it."""
         rows.append({"id": rid, "state": state, "title": title, "detail": detail, "remedy": remedy})
     on = bool(cfg["enabled"])
-    row("detection", "ok" if on else "off", "Goose's own prompt-injection detection",
-        ("On for every Goose profile Goose Web knows, with Prompt Guard 2 scoring the chat's recent messages."
-         if cfg["classifier"] else "On, with Goose's patterns only (the Prompt Guard 2 classifier is switched off).")
-        if on else "Off: Goose does not check shell commands for prompt injection in any profile.")
+    # Spec 051: Prompt Guard and adversary review are switched separately. Off means BOTH are off; with adversary
+    # review on and Prompt Guard off, the detection row is a gap that "Turn on both" closes.
+    adv_on = bool(cfg["adversary"]["members"] or cfg["adversary"]["native"])
+    if on:
+        row("detection", "ok", "Goose's own prompt-injection detection",
+            "On for every Goose profile Goose Web knows, with Prompt Guard 2 scoring the chat's recent messages."
+            if cfg["classifier"] else "On, with Goose's patterns only (the Prompt Guard 2 classifier is switched off).")
+    elif adv_on:
+        row("detection", "gap", "Goose's own prompt-injection detection",
+            "Off: Prompt Guard is switched off, so Goose does not check shell commands for prompt injection in any "
+            "profile. Adversary review is on, so reviewed tool calls are still judged against the rules.", "promptGuard")
+    else:
+        row("detection", "off", "Goose's own prompt-injection detection",
+            "Off: Goose does not check shell commands for prompt injection in any profile.")
     admin = None
     try:
         admin = c.profiles._native_admin()
@@ -1232,7 +1310,7 @@ def coverage(c) -> dict:
         elif state.get("ok") and not drift:
             row("native", "ok", "The administrator's Goose (Desktop, CLI, scheduled recipes)",
                 f"Applied through Goose's own configuration API ({when}, Goose {state.get('goose') or '?'}) and "
-                "re-checked every few minutes; a change made outside Admin > Prompt guard is put back.")
+                "re-checked every few minutes; a change made outside Admin > Security is put back.")
         else:
             why = state.get("error") if state and not state.get("ok") else ", ".join(drift[:6])
             row("native", "gap", "The administrator's Goose (Desktop, CLI, scheduled recipes)",
@@ -1288,7 +1366,7 @@ def coverage(c) -> dict:
     if on:
         row("conflicts", "gap" if found else "ok", "Environment variables that override it",
             "; ".join(found[:6]) + ". Remove them (an environment variable beats config.yaml)." if found else
-            "None found in the machine, user or gateway environment.")
+            "None found in the machine, user or Goose Web environment.")
     # the classifier endpoint
     listener = c.classify.describe() if getattr(c, "classify", None) is not None else None
     if not on or not cfg["classifier"]:
@@ -1296,13 +1374,13 @@ def coverage(c) -> dict:
     elif not listener or listener.get("state") != "listening":
         row("classifier", "gap", "Prompt Guard 2 endpoint",
             ((listener or {}).get("reason") or "Not listening") + ". Goose then falls back to its patterns only "
-            "(fail open), also while the gateway is stopped.")
+            "(fail open), also while Goose Web is stopped.")
     else:
         last = listener.get("lastRequest")
-        seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "not since the gateway started"
+        seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "not since Goose Web started"
         row("classifier", "ok", "Prompt Guard 2 endpoint",
             f"{listener.get('endpoint')} (this computer only, one token per profile). Last request from a Goose: "
-            f"{seen}. While the gateway is stopped Goose uses its patterns only.")
+            f"{seen}. While Goose Web is stopped Goose uses its patterns only.")
     # Code Mode (G1)
     exts = cfg_yaml.get("extensions") if isinstance(cfg_yaml.get("extensions"), dict) else {}
     cm = next((e for k, e in exts.items() if isinstance(e, dict) and (_norm(k) == _norm(CODE_MODE_EXT) or
@@ -1341,17 +1419,19 @@ def coverage(c) -> dict:
     else:
         row("codeMode", "ok", "Code Mode (execute_javascript)",
             "Not on in the administrator's Goose. (Turn on \"Switch Code Mode off\" below to keep it off for everyone.)")
-    # unattended runs (G2)
-    if not on:
-        row("unattended", "off", "Scheduled recipes and other unattended runs", "Detection is off.")
+    # unattended runs (G2). Spec 051: adversary review covers them on its own, also while Prompt Guard is off.
+    if not on and not cfg["adversary"]["native"]:
+        row("unattended", "off", "Scheduled recipes and other unattended runs",
+            "Prompt Guard and the administrator's adversary review are off.")
     elif cfg["adversary"]["native"]:
         # independent review 2026-12-08 (A10): the reviewer sees only the tools on its list, allows a call when it
         # fails itself, and sees Code Mode's inner calls only as the JavaScript of execute_javascript
         tools = [t.lower() for t in cfg["adversary"].get("tools") or []]
         covered_cm = code_mode_blocked(cfg) or CODE_MODE_TOOL in tools
         row("unattended", "ok" if covered_cm else "gap", "Scheduled recipes and other unattended runs",
-            "Goose logs a detection finding and runs the command anyway in an unattended Auto-mode run; the adversary "
-            "reviewer is on for the administrator's profile and its BLOCK stops a reviewed call in every run - for the "
+            ("Goose logs a detection finding and runs the command anyway in an unattended Auto-mode run; adversary "
+             "review" if on else "Prompt Guard is off; adversary review") +
+            " is on for the administrator's profile and its BLOCK stops a reviewed call in every run - for the "
             f"tools on its list only ({', '.join(tools) or 'shell'}), and a call is allowed when the reviewer itself "
             "fails." + ("" if covered_cm else " Code Mode is on and execute_javascript is not on the list, so calls "
                         "made from Code Mode are not reviewed."), "" if covered_cm else "codeMode")
@@ -1367,13 +1447,15 @@ def coverage(c) -> dict:
         members = []
     if on:
         row("members", "ok", "Members' Goose Web chats",
-            f"{len(members)} profile(s): written before every start of their agent and pinned in its environment; "
-            "a member or an agent cannot switch it off." + (
+            f"{plural(len(members), 'profile')}: written before every start of their agent and pinned in its "
+            "environment; a member or an agent cannot switch it off." + (
                 "" if code_mode_blocked(cfg) else " Members whose team has the Shell permission can still use Code "
                 "Mode, whose inner tool calls Goose does not check (see the Code Mode row)."))
+    # Spec 051: which model answers the adversary reviews (not a protection gap either way: a review is never lost)
+    _reviewer_row(c, cfg, row, members)
     row("otherTools", "info", "Tools Goose itself does not check",
-        "Goose's detection looks at its shell tool only. Other command tools are checked by the adversary reviewer "
-        "(the tools on its list) and, in Goose Web chats, by the per-team gateway guard below.")
+        "Goose's detection looks at its shell tool only. Other command tools are checked by adversary review "
+        "(the tools on its list) and, in Goose Web chats, by the per-team Goose Web guard below.")
     gaps = [r for r in rows if r["state"] == "gap"]
     # Spec 046 B1/B6: the verdict is one statement, not a list of tolerances. A gap with a remedy is "fixable" - the
     # page offers the button and the guard is on everywhere else; a gap WITHOUT one means a Goose on this computer
@@ -1382,29 +1464,86 @@ def coverage(c) -> dict:
     # Review 2026-12-14: a gap whose button has not been pressed yet is still a gap - a Goose on this computer
     # can act unguarded right now. `guarded` therefore means "no gap at all"; `remedy` says how to get there.
     unfixable = [r for r in gaps if not r.get("remedy")]
-    verdict = "off" if not on else ("not_guarded" if gaps else "guarded")
+    any_on = on or adv_on
+    verdict = "off" if not any_on else ("not_guarded" if gaps else "guarded")
     remedies = sorted({r["remedy"] for r in gaps if r.get("remedy")})
-    return {"overall": "off" if not on else ("gaps" if gaps else "on"), "verdict": verdict,
-            "verdictText": _verdict_text(verdict, gaps, unfixable, remedies, on),
+    return {"overall": "off" if not any_on else ("gaps" if gaps else "on"), "verdict": verdict,
+            "verdictText": _verdict_text(verdict, gaps, unfixable, remedies, any_on),
             "rows": rows, "gaps": len(gaps), "remedies": remedies,
-            "unfixable": [r["id"] for r in unfixable]}
+            "unfixable": [r["id"] for r in unfixable],
+            "promptGuard": on, "adversaryReview": adv_on}
+
+
+def plural(n: int, word: str, many: str = "") -> str:
+    """'1 profile', '2 profiles' (UI-VOICE: no 'profile(s)')."""
+    return f"{n} {word if n == 1 else (many or word + 's')}"
+
+
+def _reviewer_row(c, cfg: dict, row, members: list) -> None:
+    """Spec 051 FR-007: who answers the adversary reviews of members and of the administrator's Goose."""
+    adv = cfg["adversary"]
+    if not (adv["members"] or adv["native"]):
+        row("reviewer", "off", "Adversary review model", "Adversary review is off.")
+        return
+    route, model = reviewer_of(cfg)
+    parts: list[str] = []
+    gw = getattr(c, "modelgw", None)
+    if adv["members"]:
+        from .config import sandbox_on
+        via_gw = bool(gw is not None and getattr(gw, "listening", False) and sandbox_on(c.settings))
+        if not route:
+            parts.append("Members: each chat's own model (no reviewer model is chosen).")
+        elif not via_gw:
+            parts.append(f"Members: each chat's own model - {route} / {model} is chosen, but members reach their "
+                         "models through the model gateway only in the sandbox, which is off here (or the model "
+                         "gateway is not listening).")
+        else:
+            known = gw.route_by_id(route) if hasattr(gw, "route_by_id") else None
+            if known is None or known.upstream_for(model) is None:
+                parts.append(f"Members: each chat's own model for now - the chosen {route} / {model} is not a route "
+                             "and model of the model gateway any more (choose another on this page).")
+            else:
+                st = gw.reviewer_stats() if hasattr(gw, "reviewer_stats") else {}
+                last = st.get("lastAt")
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "none yet"
+                # security round 1: the reviewer answers only members who may use its route and model anyway
+                sandboxed = [u for u in members if u.get("role") != "admin"]
+                try:
+                    may = int(((gw.reviewer_reach(sandboxed, [known]) or {}).get(route) or {}).get(model) or 0) \
+                        if hasattr(gw, "reviewer_reach") else len(sandboxed)
+                except Exception:
+                    may = 0
+                parts.append(f"Members' sandboxed chats: {route} / {model} through the model gateway for the "
+                             f"{may} of {plural(len(sandboxed), 'member')} whose team may use that route and model; "
+                             "the others' reviews use their chat's own model "
+                             f"({plural(int(st.get('redirected') or 0), 'review')} answered there, "
+                             f"{int(st.get('fallback') or 0)} by the chat's own model because the reviewer could not "
+                             f"answer and {int(st.get('notAllowed') or 0)} because the member may not use it, since "
+                             f"the last start; last: {when}).")
+    if adv["native"]:
+        parts.append("The administrator's Goose (Goose Web chats of administrators, Goose Desktop, the CLI, "
+                     "scheduled recipes): each chat's own model. Goose has no setting for the reviewer's model, and "
+                     "that profile reaches its models directly, not through the model gateway.")
+    row("reviewer", "info", "Adversary review model", " ".join(parts))
 
 
 def _verdict_text(verdict: str, gaps: list[dict], unfixable: list[dict], remedies: list[str], on: bool) -> str:
     if not on:
-        return "The Prompt Guard is off: nothing Goose runs on this computer is checked."
+        return "Prompt Guard and adversary review are off: nothing Goose runs on this computer is checked."
     if verdict == "guarded":
         return "Every way Goose can act on this computer is guarded: Goose Web chats, Goose Desktop, the CLI and " \
                + ("scheduled recipes." if not gaps else "scheduled recipes. " + _fix_hint(gaps, remedies))
-    names = ", ".join(r["title"] for r in unfixable) or "a place Goose runs"
-    return f"NOT guarded: {names} can still act without the Prompt Guard, and no button on this page closes " \
-           f"{'it' if len(unfixable) == 1 else 'them'}. " + _fix_hint(gaps, remedies)
+    if not unfixable:
+        return "NOT guarded: " + _fix_hint(gaps, remedies)
+    names = "; ".join(r["title"] for r in unfixable) or "a place Goose runs"
+    return f"NOT guarded: Goose can still act unguarded in {plural(len(unfixable), 'place')} ({names}), and no button " \
+           f"on this page closes {'it' if len(unfixable) == 1 else 'them'}. " + _fix_hint(gaps, remedies)
 
 
 def _fix_hint(gaps: list[dict], remedies: list[str]) -> str:
     if not gaps:
         return ""
     if not remedies:
-        return f"{len(gaps)} gap(s) are reported below."
-    return f"{len(gaps)} gap(s) remain; the buttons below close " + \
+        return f"{plural(len(gaps), 'gap')} {'is' if len(gaps) == 1 else 'are'} reported below."
+    return f"{plural(len(gaps), 'gap')} {'remains' if len(gaps) == 1 else 'remain'}; the buttons below close " + \
            ("it." if len(gaps) == 1 else f"{len(remedies)} of them.")

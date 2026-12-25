@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# goose-web installer for Linux (Ubuntu 22.04+ / Debian 12+ / Ubuntu 26.04) - the twin of scripts/install.ps1.
+# goose-web installer for Linux (Ubuntu 26.04 / Debian 12+ with its security updates; sandboxed members need
+# bubblewrap 0.11+, see docs/ADMINISTRATION.md section 2) - the twin of scripts/install.ps1.
 #
 #   sudo bash scripts/install.sh [--repo-url URL] [--dir /opt/goose-web] [--user goose]
 #                                [--data /var/lib/goose-web] [--admin NAME] [--no-service]

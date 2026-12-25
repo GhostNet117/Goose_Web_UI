@@ -20,13 +20,13 @@ export const MODES = [
 // Goose's generic thinking-effort values; the real list depends on the provider and model.
 export const EFFORTS = ['off', 'low', 'medium', 'high', 'max'].map((v) => ({ value: v, label: v[0].toUpperCase() + v.slice(1) }));
 
-export function pillSelect(ic, label, options, value, onChange, { disabled = false } = {}) {
-  const s = select(options, value ?? '', { class: 'pill-select', 'aria-label': label, title: label });
+export function pillSelect(ic, label, options, value, onChange, { disabled = false, title = '' } = {}) {
+  const s = select(options, value ?? '', { class: 'pill-select', 'aria-label': label, title: title || label });
   if (value && !options.some((o) => o.value === value)) s.prepend(h('option', { value }, value));
   s.value = value ?? '';
   if (disabled) s.disabled = true;
   s.addEventListener('change', () => onChange(s.value));
-  return h('label', { class: 'pill' + (disabled ? ' pill-disabled' : ''), title: label }, icon(ic, 13), s);
+  return h('label', { class: 'pill' + (disabled ? ' pill-disabled' : ''), title: title || label }, icon(ic, 13), s);
 }
 // closeout 2026-11-11 D2: the chat header's effort picker for a model Goose sends no effort for - one disabled entry,
 // whatever values Goose lists for it (they would change nothing).

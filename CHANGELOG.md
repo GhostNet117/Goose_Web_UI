@@ -1,5 +1,287 @@
 # Changelog
 
+## 1.32.0 - 2026-12-24
+
+**Prompt Guard and adversary review as two switches (and one button for both), a cheaper reviewer model for adversary
+review, a page for the adversary rules, team locations on network shares (every share operation through verified
+handles on Windows), and a pass over every page for consistency, accessibility and feel.** (Spec 051.)
+
+### Prompt Guard and adversary review
+
+- **Admin > Security** (was "Prompt guard"): Prompt Guard (Goose's own prompt-injection detection, scored by Prompt
+  Guard 2 on this computer) and adversary review (a model judges each reviewed tool call against the rules) are
+  switched separately - turning Prompt Guard off no longer turns adversary review off - and **Turn on both** / **Turn
+  off both** do both at once. Two cards say, in the same rows, what each one looks at, catches and does, what it checks
+  and what it costs, with a side-by-side table. The coverage verdict is `off` only when both are off; adversary review
+  alone is `NOT guarded` (Prompt Guard off is a gap that Turn on both closes). Code Mode's block holds while either
+  protection is on.
+- **Reviewer model**: choose a model gateway route and one of its models for adversary reviews (for example a small,
+  fast model) instead of each chat's own model. Goose itself always reviews on the chat's own provider and model and
+  has no setting for another, so Goose Web does it where it carries the model calls: the model gateway recognises
+  exactly the shape of Goose's review request (pinned to Goose 1.61.1-1.64.0) and answers it on the reviewer route -
+  only for a member whose team may use that route and model anyway. Every other member's reviews stay on their chat's
+  own model, so a review is never a way to reach a model the team was not given. The review keeps Goose's own output
+  limit - never more than a limit the reviewer route declares for that model - and loses what is not a review (tools,
+  streaming to the provider; a streamed request still gets a streamed answer). The answer must carry ALLOW or BLOCK on
+  its first line: a missing, malformed or cut-off ALLOW, or an ALLOW from an answer that did not end normally, is
+  asked again of the chat's own model, a BLOCK counts even when cut off, and if the reviewer cannot answer the chat's
+  own model does (the exact rules: *Reviewer model* below). Applies to sandboxed members; the administrator's Goose
+  (Desktop, CLI, scheduled recipes, administrators' Goose Web chats) and members without the sandbox keep reviewing on
+  each chat's own model - the page and `goose-web security status` say so. The page shows how many sandboxed members
+  the chosen model answers (*Answers the reviews of N of M sandboxed members*) and counters: answered by the reviewer,
+  answered by the chat's model because the reviewer could not, kept on the chat's model because the member's team may
+  not use the reviewer route and model.
+- **Admin > Adversary rules**: the one adversary.md every Goose profile gets (every member's and the administrator's,
+  not per team) - reviewed tools, a rules editor with a character count, the exact file Goose reads, Goose's built-in
+  rules, Save and apply.
+
+### Team locations and network shares
+
+- A team's extra folders are now **team locations** with a name members see (`policy.root_labels`), an access (read
+  and write, read only, denied) and a **Check** button (`POST /api/admin/teams/{id}/locations/check`: the rules of a
+  save for that one folder, reachable, exists, readable, writable - with a create-and-delete probe - and, on Linux, the mount's file system
+  type; audited as `team.location_check`).
+- **Network shares**: on Windows a location can be `\\server\share` or a folder in it (also written `//server/share` or
+  `\\?\UNC\...`, stored canonically). The MXC sandbox grants it with the same read / write / deny semantics as a local
+  folder (verified with MXC 1.0.1 against a NAS), and the file API serves it - inside it only. Refused: shares of this
+  computer (any name that resolves to it, and a name that cannot be resolved), administrative shares (`...$`), device
+  paths, `..`, WebDAV forms and IPv6 addresses written with colons (the `ipv6-literal.net` form counts as a host
+  name); a share that leads to another server or share (a DFS link or a redirect: add that folder itself) or is part
+  of a DFS namespace (add each target share itself); a share at, above or inside a protected folder (Goose Web's
+  system or profiles folder, a native Goose profile, Goose Web's install, or the account Goose Web runs as - its
+  profile folder itself or a folder above it, and its AppData), also through a DFS target; a read-only location inside
+  a writable one, also when the two spell the same server differently; a location, denied or read-only folder written
+  through a link or a short (8.3) name on the server (enter the folder as it really is). A share is never a chat's
+  working folder on Windows (cmd cannot use one), chat attachments do not go to one (a chat never works in one on
+  Windows, so the page never sends one there; `POST /api/fs/upload`, and `POST /api/fs/uploads` for a chat, also
+  answer `400 bad_path` for a share: upload to it from the Files page), and the AppContainer backend never grants one.
+  The team's own folder stays local. On Linux, mount the share (CIFS, NFS ...) and add the mount point - nothing new
+  is needed there; but Denied and Read only folders there hold only for the spelling entered (Linux compares paths
+  as written), so on a share whose server ignores case or knows short names another spelling reaches them - mount
+  only what the team may reach (ADMINISTRATION 9.9g).
+- **Only shares on servers your organization runs.** A share's server answers every request Goose Web makes in it.
+  Every read, listing and change Goose Web makes there goes through a handle checked to be on the location's server
+  and share - where it is and where it physically is - so a DFS referral or a redirect between the check and the use
+  is refused (*Network shares hardening* below). What the server does behind the share cannot be seen from here: a
+  junction on the server inside the same share is followed by the server itself, and the sandboxed agent reaches the
+  share through MXC, whose handling of short names and links on the server rests on the spec 051 measurements. Never
+  add a share on a member's own computer - the team page says so next to every network share (SECURITY-ASSESSMENT 30).
+- **A-12 still holds**: the gateway resolves (and so connects to) a network path only inside a location an
+  administrator configured; nothing outside the roots is ever resolved, so a made-up `\\server\share` makes no name
+  lookup and no SMB connection. Share work never runs on the gateway's event loop, so a slow server cannot stall
+  anyone else: a bounded pool (16 at a time, 4 per server, at most 5 s for one resolution), and share requests are
+  limited per person (at most 2 at a time, 1 on a server with fewer than 4 cores) and for all people together (half
+  of the default thread pool) - beyond either, `429 busy` ("Too many requests for a network share are running for
+  you at once; try again in a moment."). Servers are compared by identity (a name, its short name and its
+  addresses; unknown addresses count as the same server), so a deny or a protected folder is never missed by another
+  spelling. A share whose server does not answer costs one bounded wait (about 3 s) and then `503 share_unreachable`
+  for 30 s - only for a location the caller holds; anyone else gets the usual `403`.
+
+### Network shares hardening (Windows; security finding R6-3, review loops 2 and 3)
+
+- **Every share operation through a verified handle** (`goose_web/winshare.py`, `goose_web/shareio.py`; R6-3,
+  CWE-367). On Windows every read, listing and change on a share goes through a handle verified to be on the checked
+  server and share: reads, listings, file details, previews, SHA-256, the sizes in the preview and read audit rows,
+  downloads, new folders, uploads, renames, moves, copies, deletes and restores. No content is read and nothing is
+  changed through an unverified open; a request may open an item more than once, and each open is verified. The
+  handle must be on the checked server and share both where it is (its final path) and where it physically is
+  (`FileNetworkPhysicalNameInformation`: the target of a DFS referral); a network handle whose physical place cannot
+  be told is refused. New items are made inside the verified folder's handle and removed again when the share put
+  them anywhere else, or when they cannot be checked. A folder is listed through its handle, and its denied
+  sub-folders are compared under the path of that same open. Some existence and identity look-ups are still made by
+  name - whether a name is taken, whether a path is a folder, whether a file is still the one uploaded (its
+  *Uploaded* details), a deleted item's size, kind and stored SHA-256 (when one is known; kept in the recycle bin and
+  the `files.delete` audit) and the free space for an upload; they read no content and change nothing: they decide
+  an answer (a `404`, a `409`, a `507 disk_full` or a refusal), a free name to try, whether the *Uploaded* details
+  are given, or the size - and the stored SHA-256, when one is known - recorded for a deleted item. Local folders,
+  and shares mounted on Linux, work as before.
+- **A share that sends Goose Web elsewhere** gets nothing read or changed: a download answers `403 denied` with *The
+  share sent this file to another place; it is not sent.*, a listing *The share sent this folder to another place;
+  it is not listed.* and the file details *The share sent this item to another place; nothing is shown.*; a preview,
+  a SHA-256 and `GET /api/fs/read` answer `404 not_found` (*File not found*; *Not found* for a SHA-256) when their
+  first open - the stat that checks the file - is sent elsewhere. When that check passes and a later open of the
+  file is sent elsewhere: a SHA-256 and the preview (its read of the first bytes and of the content) answer `403
+  denied` with *The share sent this item to another place; nothing was read or changed.*, and `GET /api/fs/read`
+  answers `403 denied` with *The share sent this file to another place; it is not read.*; a plain access denied at
+  that read is *Access denied by the file system (or the file is in use)* (a local file's too) and a file gone by
+  then `404`. The last open of a preview and of `GET /api/fs/read` - the stat for the audit row, after the
+  content was read - answers `404 not_found` (*File not found*) when it is sent elsewhere: nothing is returned and no
+  audit row is written. The file details open the file once more, to read its type: sent elsewhere, they answer
+  `200` with the type `unreadable`. A change sent elsewhere changes nothing: a new folder, rename or restore answers
+  `403 denied` (*The share sent this item to another place; nothing was read or changed.*), an upload `403
+  read_only_folder`, an upload piece whose partial file is sent elsewhere
+  `409 upload_lost`, and a move or delete answers `200` with the item under `failed` and that refusal. The
+  location's **Check** says *the share sent the gateway to another place (a DFS referral or a redirect)* when its
+  read of the folder is sent elsewhere, and *the gateway's account cannot write there (SentElsewhere)* when only its
+  write test is.
+- **Downloads from a share** are sent from the verified handle, through Starlette's `FileResponse._open_file`
+  (Starlette 1.10.0 in `requirements.lock` has it). Where the installed Starlette has no such hook, a share download
+  answers `503 unavailable` (*This server cannot send a file from a share safely (its Starlette has no file-open
+  hook); ask an administrator to update Goose Web.*) rather than open the file again by name.
+- **No DFS namespace as a location.** A share that is part of a DFS namespace (its server reports
+  `SMB2_SHARE_CAP_DFS`: its links can lead to other servers) is refused as a Read & write or Read only location when
+  saved (*the share is part of a DFS namespace (its links can lead to other servers): add each target share itself as
+  the location*) and at every sandbox start (*the share is part of a DFS namespace (its links can lead to other
+  servers): grant each target share*). The checks at save and at every MXC grant ask where a location physically
+  leads; one that resolves to a place that is no network location (a local folder through a link, a device form) is
+  refused as leading elsewhere. Protected folders are compared where they physically are too (a DFS target).
+- **Share folders as they really are.** A network denied or read-only folder, and a network location, written through
+  a link or a short (8.3) name on the server is refused when saved (*the folder is reached through a link or a short
+  name on the server (it really is X): enter X itself, so it holds whatever name a member uses*), and the sandbox
+  does not get such a location (*the location is written through a link or a short name on the server (it really is
+  X)*). A denied or read-only folder whose share does not answer is not saved (*the share did not answer, so whether
+  the folder is written as it really is (no link or short name on the server) cannot be checked now - save it again
+  when the share answers*); a Read & write location is saved as written then, and every sandbox start resolves it
+  again. A resolution is remembered for 60 seconds and a failed one for 10 seconds: a save or a sandbox start inside
+  that time gets the remembered answer.
+- **READ-ONLY WINS** is decided against every read-only folder, also one whose server name cannot be looked up at that
+  moment. A share deny holds by server identity also for a local path that resolves into the share (a link).
+- **Listings**: a name with a colon is left out (on Windows it is no file name), entry paths are joined as text, and a
+  listing that never ends is given up (a delete of a folder tree stops when a server keeps listing new names).
+- **Share slots**: a request gives its share slots back when its answer starts - a download once its file is open, an
+  upload piece before its bytes are received (its first checks, like the start of an upload, run in the request's
+  own slot and can answer `429 busy`). One person runs at most **2** share requests at a time (1 on a server with
+  fewer than 4 cores; it was up to 4 on 12 or more cores) - at most half of the 4 path resolutions Goose Web runs on
+  one server at once, so one person cannot make everyone else's paths on that server be refused. A download's reads
+  and its close, and every blocking step of an upload on a share (cancel, piece writes, fsync, close, SHA-256,
+  placing, hiding, discarding), take a share slot while they run. Cancelling an upload on a share deletes its partial
+  file before the upload is marked aborted, so a cancel refused with `429 busy` changes nothing and can be sent again.
+  A cancelled share call keeps its slot until its thread has ended.
+- **Chat attachments**: `POST /api/fs/uploads` with `target` `chat` (or none) refuses a network folder like
+  `POST /api/fs/upload` - `400 bad_path` (*Attachments are saved in the chat's folder, which cannot be a network
+  location. Upload to a share from the Files page.*).
+- No network location from a device form behind `\\?\UNC\` (`\\?\UNC\?\...`, `\\?\UNC\.\...`, `\\?\UNC\..\...`).
+- Location names (`root_labels`): one name per folder, and a person's name for a folder replaces the team's however
+  the folder is spelled.
+
+### Reviewer model
+
+- An ALLOW counts only from an answer that ended normally: `finish_reason` `stop` - an answer without a
+  `finish_reason` (some OpenAI-compatible providers leave it out) is not trusted either. On an Anthropic-engine
+  reviewer route only `stop_reason` `end_turn` and `stop_sequence` are a normal end; `refusal`, `pause_turn`,
+  `model_context_window_exceeded` or no reason hold no ALLOW. Such an answer is asked again of the chat's own model.
+- A first word that starts with BLOCK (BLOCKED, Blocking, BLOCKS) is a block - failing closed, never judged again by
+  the chat's own model; a longer word that starts with ALLOW (ALLOWED) stays no verdict. Only ALLOW and BLOCK in ASCII
+  letters, in any case, are a verdict: a Unicode look-alike (the KELVIN SIGN for the K of BLOCK) is none.
+- A limit the reviewer route declares for the model (`max_tokens` or `max_completion_tokens` in the model's
+  `request_params`) caps a review: the limit sent is the smaller of Goose's and the declared one, in every limit key
+  that is sent. With nothing declared, Goose's own limit stands; a declared `null` is no cap - it does not remove
+  Goose's limit from a review, which carries that limit (or a smaller declared one) in every limit key the route
+  declares, also one declared `null`. A review the cap cuts short is no ALLOW: unless its first line already says
+  BLOCK (which counts), the chat's own model reviews that tool call instead.
+- A reviewer answer whose message is not an object is no verdict, and a malformed `created` never breaks the reply.
+- Chats on an Anthropic-engine route: `stop_reason` `refusal` is now `finish_reason` `content_filter`, and
+  `model_context_window_exceeded` and `pause_turn` are `length` (they were `stop`).
+
+### Linux
+
+- An upload's file identity includes the file handle (`name_to_handle_at`: the inode number and its generation).
+  ext4 and xfs give a deleted file's inode number to the next new file at once, so a file deleted and made again
+  under the same name is never taken for the upload - not when the upload finishes, not for the Files page's
+  *Uploaded* details, not by a move, and not by retention (which deletes only the uploaded file). Identities stored
+  before (two parts) still match on those two parts.
+- Self-update never takes a `git` from a relative `PATH` entry (the working folder), nor the Git for Windows fallback
+  off Windows, where `C:\Program Files\Git\cmd\git.exe` is a relative path (A-12).
+- The test suite runs on Linux: tests that assumed Windows run their Linux branch or are skipped with a reason (58
+  failed on Linux before).
+
+### Files
+
+- **Names with emoji on Windows**: a rename or a move to a path with two or more characters outside the Basic
+  Multilingual Plane (two emoji) failed with "string too long" - the new name was sized in code points instead of
+  UTF-16 units (with one such character it only worked because Windows read past the buffer). Rename and move now
+  size it in UTF-16 units (`files._hrename` through `winshare.rename`).
+
+### Security review (spec 051)
+
+- **Loop 1**: six rounds of the fresh-reviewer security loop over the whole change found 35 issues (12 medium, 23
+  low, none high), fixed with regression tests (`tests/test_network_offloop.py`, `tests/test_reviewer_model.py`); the
+  DFS referral one (R6-3) was mitigated only in part until the handle-based share operations above closed it. The
+  loop stopped at its six-round cap.
+- **Loop 2** (Claude Mythos reviewers, six rounds over the whole change: 5, 7, 4, 3, 3 and 3 findings - 1 high,
+  4 medium, 20 low): all fixed with regression tests (`tests/test_security_loop2.py`; for the declared output limit
+  of round 3, `tests/test_reviewer_model.py` and `tests/test_hardening_051.py`); it stopped at its six-round cap.
+  **Loop 3** (Claude Mythos reviewers): round 1 found one low (the whole-file read of a finished folder upload on a
+  share ran in the Files pool without a share slot), fixed; round 2 was clean on 2026-12-24.
+- **Loop 4, the release review** (Claude Mythos reviewers; besides the packet's diff every changed test file whole,
+  the release and supply chain - the vendored font, `SHA256SUMS`, the removed assertions and added skips - and the
+  documentation): round 1 found 6 (3 medium, 3 low), all fixed: members' agents may write network locations, so a
+  folder on a share - written as one or reached through a mapped drive or a link - and a person's own extra folder
+  now count as folders members can write: an administrator's recipe there does not follow into the teams by
+  itself, and an administrator's chat there must confirm its Goose plugins (CWE-829); a network location stays a
+  protected top folder while its server name does not resolve (CWE-636); the Linux spelling note above; 1.32.0 is
+  published as one commit; SECURITY-ASSESSMENT 30 updated. Round 2 found 1 low, fixed: a skill whose Markdown
+  heading carried a `data-*` attribute name that the browser's `setAttribute` refuses made the Skills page fail
+  (CWE-755). Round 3 found 2 (1 medium, 1 low), fixed: TROUBLESHOOTING 21 told an administrator to switch a
+  Denied or Read only share folder to Read & write for its Check - the team page saves every change, so that
+  granted the folder; it now says how to test the server without changing the row (CWE-1068); and a heading
+  with very many children made the Skills page fail (CWE-755). Round 4 found 1 low, fixed: a member's path written
+  as a local one that leads through a link into a network location is refused - members reach a share only by its
+  network path, so the share gate and the verified handles apply to it (CWE-41; administrators, who may open any
+  local path, are not held by this check). Round 5 was **CLEAN** on 2026-12-24.
+  Details: SECURITY-ASSESSMENT 30.
+- **Release fixes**: `GET /api/fs/read` says *Access denied by the file system (or the file is in use)* for a plain
+  access denied (it gave the share text for every one, a local file's too) and `404` for a file gone meanwhile;
+  the preview answers a refused read of the content (`403`) instead of a `500`; a SHA-256, a preview, a new folder,
+  a rename, a restore and the `failed` entry of a move or delete that a share sends elsewhere now say so (*The
+  share sent this item to another place; nothing was read or changed.*) instead of *Access denied by the file
+  system (or the file is in use)*; a relative
+  location is refused as *Locations must be absolute paths: ...* (it said *Extra folders*).
+- **Every end of a sign-in reloads the page** - expiry, sign-out, and a new sign-in on a page that held one - so
+  nothing of the earlier session stays on screen: dialogs close, the leave-page questions stand down, and the sign-in
+  screen says *Your sign-in expired. Please sign in again.* after an expiry.
+- Audit details show one field per line with control and line-separator characters escaped; the reviewer route's
+  address is shown without a user name or password; a Security switch whose save failed says *Not saved*, and a
+  cancelled question shows no success message; a Herd machine without a name no longer shows `null`.
+
+### Every page (UX pass)
+
+- WCAG AA contrast in all eight themes (text, status badges, buttons, control borders, focus rings), one type scale
+  (nothing under 12 px, sizes follow the font-size setting) and spacing scale, Inter self-hosted (OFL, SHA-256 pinned
+  in `goose_web/static/vendor/SHA256SUMS`) and an honest monospace stack, no sideways scrolling at 1440 or 390 px, 44 px touch
+  targets on touch screens, every control named for screen readers, a skip link, an accessible command palette,
+  sticky error toasts, one empty-state pattern, one primary button per view, readiness in one card on the team page,
+  and the words of `docs/UI-VOICE.md` (Prompt Guard, Goose Web guard, member, Goose Web, no "(s)" plurals).
+- **The pre-delivery checklist, measured on every page** (33 pages, 1,679 controls, all eight themes, 1440 and 390 px,
+  a touch screen): list sub-lines use the secondary text colour (they were under 4.5:1); GitHub's code colours that
+  fall under 4.5:1 on Goose Web's code blocks get darker or lighter shades of the same hue (the pinned vendor CSS is
+  unedited); a document shown inside a page (a skill's Markdown) no longer adds a second page heading; on touch
+  screens small buttons, chips, pickers, segmented buttons, the sidebar's brand and Herd links and the Files list's
+  checkboxes (now with a label as their target) and sort headers are 44 px.
+
+### UX feel (ui-ux-pro-max)
+
+- Shared motion tokens, all behind `prefers-reduced-motion`: buttons press in, dialogs, sheets, menus, toasts and the
+  drawer ease in and out, and a menu grows out of its button.
+- Press and hover feedback on rows and menus; a soft shadow under a sticky header once the page below it has
+  scrolled; sticky column headings on the Files page; tables with tabular figures and whole words on phones; page
+  headers that wrap their actions on phones (no title broken mid-word); toolbars that keep their buttons beside the
+  search field.
+- The same toast again while it is still shown is counted on it (*×3*) and its time starts again, instead of a stack
+  of copies; a toast with buttons always stands alone.
+- Avatar initials at 4.5:1 (white on the strong accent at both ends of the gradient; the cyan end was 1.8:1),
+  invalid-field states (a red edge, a red ring in focus), empty states in a soft round well, and 44 px inline text
+  buttons (a *Retry* inside a sentence) on touch screens. The service worker is `gw-shell-v46`.
+
+### Tests
+
+- New: `tests/test_reviewer_model.py` and `tests/test_network_offloop.py` (with the findings of loop 1),
+  `tests/test_winshare.py` (the handle module), `tests/test_share_handles.py` (listings and downloads through
+  handles), `tests/test_share_writes.py` (changes through handles), `tests/test_hardening_051.py`,
+  `tests/test_security_loop2.py` (the findings of loops 2 and 3; the declared output limit of loop 2's round 3 in
+  `tests/test_reviewer_model.py` and `tests/test_hardening_051.py`), `tests/test_rename_names.py`,
+  `tests/test_file_ident.py`, `tests/test_release_051.py` (the release fixes and the findings of loop 4, and the
+  bounded share resolution and the protected-folder resolution run unstubbed), and `tests/test_fuzz_051.py` - seeded
+  fuzz and property tests: the reviewer verdict
+  against an independent oracle (15,000 answers) and malformed answers, network location canonical forms and
+  same-share symmetry, the one-name rules, final-path spellings, and the folder-listing parser on 2,000 hostile
+  buffers.
+- At the release: Windows 1969 passed, 27 skipped; Linux (Ubuntu 26.04 VM) 1696 passed, 300 skipped - every skip
+  is platform-specific (the Windows handle tests on Linux, POSIX-only tests on Windows, tests that need MXC end to end
+  or the right to create symbolic links). Live: on the VM the API checks 10/10 and MXC 6/6; on a real SMB 3.1.1 share
+  (temporary folders, removed after) the handle module 14/14, listings and downloads 13/13, writes 17/17, move, copy
+  and delete 6/6, and the physical-name and DFS lookups.
+
 ## 1.31.0 - 2026-12-17
 
 **Linux: the gateway runs as a service with MXC (bubblewrap), and the admin gets finer sandbox controls - denied

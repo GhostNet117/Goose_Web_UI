@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .security import is_unc_path
+
 log = logging.getLogger("goose_web.sandbox")
 IS_WINDOWS = sys.platform == "win32"
 
@@ -873,6 +875,10 @@ if IS_WINDOWS:  # pragma: no cover - exercised by the Windows end-to-end test
         return gone
 
     def grant(path: str, sid: str, right: str) -> None:
+        # Spec 051: never on a network path - icacls would change the SHARE's ACL on another computer. The AppContainer
+        # backend cannot grant a network location (context.sandbox_spec leaves them out; the team page warns).
+        if is_unc_path(str(path)):
+            raise SandboxError(f"a network path cannot be granted by the AppContainer backend: {path}")
         # :r - the container's entry is REPLACED. Without it icacls adds to an entry that is still there (a revoke
         # that failed), and a folder taken down from modify to read kept modify while the record said read (W-5).
         skipped = _icacls([path, "/grant:r", f"*{sid}:{RIGHTS[right]}", "/Q", "/C"])
@@ -939,6 +945,8 @@ if IS_WINDOWS:  # pragma: no cover - exercised by the Windows end-to-end test
         return left, True
 
     def revoke(path: str, sid: str) -> None:
+        if is_unc_path(str(path)):
+            return                          # spec 051: never granted, nothing to take back (and never icacls a share)
         if os.path.exists(path):
             _icacls([path, "/remove:g", f"*{sid}", "/Q", "/C"])
             aces = _aces(path)      # an entry of its own must be gone; one inherited from a folder above is that folder's

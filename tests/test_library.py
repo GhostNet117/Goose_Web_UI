@@ -52,7 +52,16 @@ def skill(folder: Path, name: str, body: str = "Body", extra: dict | None = None
 
 
 def junction(link: Path, target: Path) -> None:
+    """A junction to the folder `target` on Windows; elsewhere a directory symlink to it."""
     link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError:
+            pytest.skip("cannot create a directory symlink here")
+        if not link.exists():
+            pytest.skip("cannot create a directory symlink here")
+        return
     r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
     if r.returncode != 0 or not link.exists():
         pytest.skip("cannot create a junction here")
@@ -150,9 +159,13 @@ def test_the_first_folder_takes_the_name_whatever_the_case_and_also_when_it_is_a
 
 
 def test_a_skill_file_named_in_another_case_is_shared_as_skill_md(tmp_path, monkeypatch, home):
-    """L-5: Windows finds `skill.md` as SKILL.md, so it is listed; the first version then refused to export it."""
+    """L-5: Windows finds `skill.md` as SKILL.md, so it is listed; the first version then refused to export it. On a
+    case-sensitive file system Goose looks up the exact name SKILL.md: there `skill.md` is no skill."""
     s, db, pr, admin, alice, native = make(tmp_path, monkeypatch)
-    skill(home / ".agents" / "skills", "pdf", "Lower case file", {"notes.md": "n"}, md="skill.md")
+    d = skill(home / ".agents" / "skills", "pdf", "Lower case file", {"notes.md": "n"}, md="skill.md")
+    if not (d / "SKILL.md").exists():          # a case-sensitive file system
+        assert "pdf" not in refs(pr, admin)
+        return
     assert "pdf" in refs(pr, admin)
     name, payload = pr.export_item(admin, "skill", "pdf")
     assert sorted(payload["files"]) == ["SKILL.md", "notes.md"] and "Lower case file" in payload["files"]["SKILL.md"]
@@ -612,7 +625,12 @@ def test_the_skill_md_of_a_case_sensitive_folder_and_a_mark_in_another_case(tmp_
     assert "The real one" in pr._read_skill_files(d)["SKILL.md"]
     monkeypatch.setattr(profiles, "_scan", two_names(["SKILL.MD", "SKILL.md"]))   # N-4: a variant that sorts first
     assert "The real one" in pr._read_skill_files(d)["SKILL.md"]
-    monkeypatch.setattr(profiles, "_scan", two_names(["Skill.md", "skill.md"]))   # two variants, no exact one
+    if (d / "skill.md").exists():      # a case-insensitive file system: only a listing can show both names
+        monkeypatch.setattr(profiles, "_scan", two_names(["Skill.md", "skill.md"]))   # two variants, no exact one
+    else:                              # a case-sensitive one: the two variants are real files
+        monkeypatch.setattr(profiles, "_scan", real)
+        (d / "SKILL.md").rename(d / "Skill.md")
+        (d / "skill.md").write_text("---\nname: cs\ndescription: another\n---\nAnother\n", encoding="utf-8")
     with pytest.raises(ValueError, match="both Skill.md and skill.md"):
         pr._read_skill_files(d)
 

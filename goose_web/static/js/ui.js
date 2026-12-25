@@ -95,16 +95,79 @@ export function skeleton(rows = 4) {
   return h('div', { class: 'skel-wrap' }, Array.from({ length: rows }, (_, i) => h('div', { class: 'skel', style: { width: (60 + ((i * 37) % 40)) + '%' } })));
 }
 
+// ---------- accessible names (spec 051 SYS-1) ----------
+// A name ui.js gives a control by itself (a placeholder, a toggle's own text, a checkbox's text) is a fallback: field()
+// removes it again when it links a visible <label>, so a real label always wins over a guessed one. Kept in a
+// WeakMap (element -> the attribute that was set), not in a data-* attribute.
+const autoNamed = new WeakMap();
+let uidSeq = 0;
+// uid('f') -> a unique element id ("f-1k3x9"), for aria-labelledby / aria-describedby / aria-controls links
+export function uid(prefix = 'gw') { return prefix + '-' + (++uidSeq).toString(36) + Math.random().toString(36).slice(2, 6); }
+function textOf(v) {
+  if (v === null || v === undefined || v === false || v === true) return '';
+  if (typeof v === 'string' || typeof v === 'number') return String(v).replace(/\s+/g, ' ').trim();
+  if (Array.isArray(v)) return v.map(textOf).filter(Boolean).join(' ');
+  if (v instanceof Node) return (v.textContent || '').replace(/\s+/g, ' ').trim();
+  return '';
+}
+// 'a b' | element | [element, 'b'] -> 'a b' (an element without an id gets one)
+function idRefs(v) {
+  if (!v) return undefined;
+  const ids = (Array.isArray(v) ? v.flat(Infinity) : [v])
+    .map((x) => (x instanceof Element ? (x.id || (x.id = uid('ref'))) : String(x || '').trim())).filter(Boolean);
+  return ids.length ? ids.join(' ') : undefined;
+}
+function addIdRef(el, attr, id) {
+  const ids = (el.getAttribute(attr) || '').split(/\s+/).filter(Boolean);
+  if (!ids.includes(id)) ids.push(id);
+  el.setAttribute(attr, ids.join(' '));
+}
+function autoName(el, attr, value) { if (value) { el.setAttribute(attr, value); autoNamed.set(el, attr); } }
+// the placeholder as the name of an input that has no other: "Search chats…" -> "Search chats". Not when the caller
+// names it (aria-label, aria-labelledby, a title) or gives it an id (a <label for> may point at it).
+function placeholderName(props) {
+  if (!props || props['aria-label'] || props['aria-labelledby'] || props.id || props.title || props.type === 'hidden') return '';
+  return typeof props.placeholder === 'string' ? props.placeholder.replace(/\s*(?:\.{3}|\u2026)\s*$/, '').trim() : '';
+}
+const LABELABLE = 'input:not([type="hidden"]), select, textarea';
+
+// field(label, control, hint, opts): a visible label, the control and a hint. The label names the actual form control
+// even when `control` wraps it (a toggle(), a checkbox(), an input with a button next to it): <label for> points at
+// the ONE input/select/textarea inside. A control with two or more of them inside becomes a group (role=group)
+// named by the label. The hint gets an id and is linked with aria-describedby. opts: { inline, class }.
 export function field(label, input, hint, opts = {}) {
-  const id = input && input.id ? input.id : (input && input.tagName ? (input.id = 'f' + Math.random().toString(36).slice(2, 9)) : null);
+  let target = null, many = false;
+  if (input instanceof Element) {
+    if (input.matches(LABELABLE)) target = input;
+    else {
+      const inner = input.querySelectorAll(LABELABLE);
+      if (inner.length === 1) target = inner[0];
+      else many = inner.length > 1;
+    }
+  }
+  const labelId = label ? uid('fl') : undefined;
+  const hintId = hint ? uid('fh') : undefined;
+  let forId;
+  if (target) {
+    forId = target.id || (target.id = uid('f'));
+    if (label && autoNamed.has(target)) { target.removeAttribute(autoNamed.get(target)); autoNamed.delete(target); }
+    if (hintId) addIdRef(target, 'aria-describedby', hintId);
+  } else if (many) {
+    if (!input.hasAttribute('role')) input.setAttribute('role', 'group');
+    if (labelId && !input.hasAttribute('aria-label') && !input.hasAttribute('aria-labelledby')) input.setAttribute('aria-labelledby', labelId);
+    if (hintId) addIdRef(input, 'aria-describedby', hintId);
+  } else if (input instanceof Element) {
+    forId = input.id || (input.id = uid('f'));   // no form control inside (a button, a custom widget): as before
+  }
   return h('div', { class: ['field', opts.inline ? 'field-inline' : '', opts.class || ''] },
-    label ? h('label', { for: id || undefined, class: 'field-label' }, label) : null,
+    label ? h('label', { for: forId, id: labelId, class: 'field-label' }, label) : null,
     input,
-    hint ? h('div', { class: 'field-hint' }, hint) : null);
+    hint ? h('div', { class: 'field-hint', id: hintId }, hint) : null);
 }
 
-export function input(props = {}) { return h('input', { class: 'inp', type: 'text', autocomplete: 'off', spellcheck: 'false', ...props }); }
-export function textarea(props = {}) { return h('textarea', { class: 'inp', spellcheck: 'false', ...props }); }
+export function input(props = {}) { const el = h('input', { class: 'inp', type: 'text', autocomplete: 'off', spellcheck: 'false', ...props }); autoName(el, 'aria-label', placeholderName(props)); return el; }
+export function textarea(props = {}) { const el = h('textarea', { class: 'inp', spellcheck: 'false', ...props }); autoName(el, 'aria-label', placeholderName(props)); return el; }
+// a select is named by its field() label or by props['aria-label']; its options are not a name
 export function select(options, value, props = {}) {
   const s = h('select', { class: 'inp', ...props });
   for (const o of options) {
@@ -114,12 +177,21 @@ export function select(options, value, props = {}) {
   if (value !== undefined && value !== null) s.value = value;
   return s;
 }
+// toggle(checked, onChange, props) - props: { label, text, title, disabled, labelledBy, describedBy }. The switch's
+// checkbox is named by props.labelledBy (ids or elements: aria-labelledby, e.g. a settings row title), else by
+// props.label (aria-label), else by its visible props.text, else by props.title. props.describedBy -> aria-describedby.
 export function toggle(checked, onChange, props = {}) {
-  const inp = h('input', { type: 'checkbox', class: 'tgl-in', checked: !!checked, disabled: props.disabled, 'aria-label': props.label, onchange: (e) => onChange && onChange(e.target.checked, e) });
+  const labelledBy = idRefs(props.labelledBy);
+  const inp = h('input', { type: 'checkbox', class: 'tgl-in', checked: !!checked, disabled: props.disabled, 'aria-label': props.label, 'aria-labelledby': labelledBy, 'aria-describedby': idRefs(props.describedBy), onchange: (e) => onChange && onChange(e.target.checked, e) });
+  if (!props.label && !labelledBy) autoName(inp, 'aria-label', textOf(props.text) || textOf(props.title));
   return h('label', { class: ['tgl', props.disabled ? 'is-disabled' : ''], title: props.title }, inp, h('span', { class: 'tgl-track' }, h('span', { class: 'tgl-thumb' })), props.text ? h('span', { class: 'tgl-text' }, props.text) : null);
 }
+// checkbox(checked, label, onChange, props) - props: { disabled, describedBy }. The box is named by its label text.
 export function checkbox(checked, label, onChange, props = {}) {
-  return h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: !!checked, disabled: props.disabled, onchange: (e) => onChange && onChange(e.target.checked) }), h('span', null, label));
+  const text = h('span', null, label);
+  const inp = h('input', { type: 'checkbox', checked: !!checked, disabled: props.disabled, 'aria-describedby': idRefs(props.describedBy), onchange: (e) => onChange && onChange(e.target.checked) });
+  if (textOf(label)) { text.id = uid('chk'); autoName(inp, 'aria-labelledby', text.id); }
+  return h('label', { class: 'chk' }, inp, text);
 }
 
 export function tabs(items, active, onChange, opts = {}) {
@@ -136,7 +208,9 @@ export function tabs(items, active, onChange, opts = {}) {
 
 // ---------- modal ----------
 const modalStack = [];
-export function modal({ title, body, footer, size = 'md', onClose, closable = true, className = '' } = {}) {
+// modal({ title, body, footer, size, onClose, closable, className, ariaLabel }): ariaLabel names the dialog (default:
+// the title's text; 'Dialog' only when there is neither).
+export function modal({ title, body, footer, size = 'md', onClose, closable = true, className = '', ariaLabel } = {}) {
   const prevFocus = document.activeElement;
   let closed = false;
   const close = (result) => {
@@ -147,7 +221,7 @@ export function modal({ title, body, footer, size = 'md', onClose, closable = tr
     if (prevFocus && prevFocus.focus) try { prevFocus.focus(); } catch { /* */ }
     onClose && onClose(result);
   };
-  const dialog = h('div', { class: ['modal', 'modal-' + size, className], role: 'dialog', 'aria-modal': 'true', 'aria-label': typeof title === 'string' ? title : 'Dialog' },
+  const dialog = h('div', { class: ['modal', 'modal-' + size, className], role: 'dialog', 'aria-modal': 'true', 'aria-label': textOf(ariaLabel) || textOf(title) || 'Dialog' },
     title !== undefined ? h('div', { class: 'modal-head' }, h('div', { class: 'modal-title' }, title), closable ? iconBtn('x', 'Close', () => close(undefined)) : null) : null,
     h('div', { class: 'modal-body' }, body),
     footer ? h('div', { class: 'modal-foot' }, footer) : null);
@@ -172,6 +246,19 @@ function trapFocus(e, root) {
   if (e.shiftKey && document.activeElement === first) { last.focus(); e.preventDefault(); }
   else if (!e.shiftKey && document.activeElement === last) { first.focus(); e.preventDefault(); }
 }
+// Security round 3 (CWE-226): a sign-in that ended (app.js 'unauthorized') closes every dialog at once - also one that
+// cannot be closed by the person (closable false) - so nothing of the last person stays over the sign-in screen.
+export function closeAllModals() {
+  while (modalStack.length) {
+    const m = modalStack[modalStack.length - 1];
+    try { m.close(undefined); } catch { /* */ }
+    if (modalStack[modalStack.length - 1] === m) modalStack.pop();
+    try { m.overlay.remove(); } catch { /* */ }
+  }
+}
+// The sign-in of this page: `ended` once it has ended and the page is on its way to a fresh load - the page's
+// beforeunload guards (unsent messages, uploads) then stand down, so nothing holds that reload (security round 3).
+export const signIn = { ended: false };
 export function topModal() { return modalStack[modalStack.length - 1]; }
 export function closeTopModal() { const m = topModal(); if (m && m.closable) { m.close(undefined); return true; } return false; }
 
@@ -196,6 +283,7 @@ export function promptDialog({ title, label, value = '', placeholder = '', confi
     // does - an update's "force" switch, with the chats it would interrupt written next to it. `onExtra(open)` is
     // called when the dialog closes, so a caller can refuse afterwards without the extra cost of a second dialog.
     const inp = multiline ? textarea({ value, placeholder, rows: 8 }) : input({ value, placeholder, type, autocomplete });
+    if (!label && textOf(title)) { inp.setAttribute('aria-label', textOf(title)); autoNamed.delete(inp); }   // no field label: the dialog title names it
     const err = h('div', { class: 'field-error' });
     let m, answer = null;
     const submit = () => {
@@ -217,24 +305,47 @@ export function promptDialog({ title, label, value = '', placeholder = '', confi
 
 // ---------- toast ----------
 let toastRoot;
-export function toast(message, { kind = 'info', timeout = 4200, actions = [], title } = {}) {
+// toast(message, { kind, timeout, actions, title, sticky }): TS-1 - an error toast (kind 'error', toastError) stays
+// until it is closed (sticky defaults to true for errors: `timeout` is ignored) and is announced as an alert; info,
+// success and warn toasts close after `timeout` ms. The container is a polite status region.
+// UX feel pass: the same text again while its toast is still up (a worker that keeps failing, an action run twice) is
+// counted on that toast ("x3", not announced again) and restarts its time - instead of a stack of copies over the
+// page. Toasts with actions, or with a node as their text, are always shown on their own.
+const toastSame = new WeakMap();   // a toast on screen -> { key, again() }
+export function toast(message, { kind = 'info', timeout = 4200, actions = [], title, sticky = kind === 'error' } = {}) {
   if (!toastRoot) { toastRoot = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' }); document.body.appendChild(toastRoot); }
+  const key = !actions.length && typeof message === 'string' && (title === undefined || title === null || typeof title === 'string') ? kind + '\n' + (title || '') + '\n' + message : '';
+  if (key) for (const el of toastRoot.children) { const s = toastSame.get(el); if (s && s.key === key && !el.classList.contains('closing')) return s.again(); }
   const ic = { info: 'info', success: 'check', error: 'alert', warn: 'alert' }[kind] || 'info';
-  let timer;
+  let timer, count = 1;
+  if (sticky) timeout = 0;
   const close = () => { clearTimeout(timer); t.classList.add('closing'); setTimeout(() => t.remove(), 160); };
-  const t = h('div', { class: 'toast toast-' + kind },
+  const counter = h('span', { class: 'toast-count', hidden: true, 'aria-hidden': 'true' });
+  const t = h('div', { class: 'toast toast-' + kind, role: kind === 'error' ? 'alert' : null },
     icon(ic, 16),
-    h('div', { class: 'toast-main' }, title ? h('div', { class: 'toast-title' }, title) : null, h('div', { class: 'toast-msg' }, message),
+    h('div', { class: 'toast-main' }, title ? h('div', { class: 'toast-title' }, title, counter) : null, h('div', { class: 'toast-msg' }, message, title ? null : counter),
       actions.length ? h('div', { class: 'toast-actions' }, actions.map((a) => btn(a.label, () => { a.onClick(); close(); }, { size: 'sm', variant: a.variant || '' }))) : null),
     iconBtn('x', 'Dismiss', close, { size: 'sm' }));
+  const api = { close };
+  if (key) toastSame.set(t, { key, again: () => {
+    count++; counter.textContent = '\u00d7' + count; counter.hidden = false;
+    t.classList.remove('bump'); void t.offsetWidth; t.classList.add('bump');
+    if (timeout) { clearTimeout(timer); timer = setTimeout(close, timeout); }
+    return api;
+  } });
   toastRoot.appendChild(t);
   while (toastRoot.children.length > 5) toastRoot.firstChild.remove();
   if (timeout) { timer = setTimeout(close, timeout); t.addEventListener('mouseenter', () => clearTimeout(timer)); t.addEventListener('mouseleave', () => { timer = setTimeout(close, 2000); }); }
-  return { close };
+  return api;
 }
 export function toastError(e, prefix = '') {
   const msg = errMsg(e);
-  toast(prefix ? prefix + ': ' + msg : msg, { kind: 'error', timeout: 7000 });
+  toast(prefix ? prefix + ': ' + msg : msg, { kind: 'error' });   // TS-1: stays until closed
+}
+// Security round 1 (CWE-226): every toast - sticky error toasts too - is removed when a sign-in ends without a page
+// reload (app.js teardown), so the next person on this browser never reads the last person's file names or errors.
+export function clearToasts() {
+  if (toastRoot) toastRoot.replaceChildren();
 }
 export function errMsg(e) {
   if (!e) return 'Unknown error';
@@ -286,6 +397,7 @@ export function menu(anchor, items, { align = 'left' } = {}) {
   let top = r.bottom + 4;
   if (top + mh > window.innerHeight - 6) top = Math.max(6, r.top - mh - 4);
   m.style.left = left + 'px'; m.style.top = top + 'px';
+  m.style.transformOrigin = (top < r.top ? 'bottom ' : 'top ') + (align === 'right' ? 'right' : 'left');   // it grows out of its button
   openMenu = m;
   const first = m.querySelector('.menu-item:not([disabled])'); if (first) first.focus();
   m.addEventListener('keydown', (e) => {
@@ -300,6 +412,15 @@ export function menu(anchor, items, { align = 'left' } = {}) {
 document.addEventListener('mousedown', (e) => { if (openMenu && !openMenu.contains(e.target)) closeMenu(); });
 window.addEventListener('resize', closeMenu);
 window.addEventListener('blur', closeMenu);
+
+// ---------- scroll shadows (UX feel pass) ----------
+// A page's scroller that is not at its top is marked .is-scrolled; app.css then gives the header above it a soft
+// shadow. One passive listener for the page (scroll events do not bubble, so it listens in the capture phase).
+const SCROLLERS = '.page-body, .settings-body, .chat-scroll, .modal-body, .side-list';
+document.addEventListener('scroll', (e) => {
+  const el = e.target;
+  if (el instanceof Element && el.matches(SCROLLERS)) el.classList.toggle('is-scrolled', el.scrollTop > 2);
+}, { capture: true, passive: true });
 
 // ---------- formatting ----------
 export function toDate(v) {
@@ -417,13 +538,48 @@ export function autosize(ta, max = 320) {
 }
 export function slug(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60); }
 export function card(...children) { return h('div', { class: 'card' }, ...children); }
+// section(title, actions, ...children): SYS-4 - the title is an <h2 class="section-title"> under the page's h1 (it was
+// an h3); the wrapper keeps .sect / .sect-head / .sect-actions.
 export function section(title, actions, ...children) {
-  return h('section', { class: 'sect' }, h('div', { class: 'sect-head' }, h('h3', null, title), actions ? h('div', { class: 'sect-actions' }, actions) : null), ...children);
+  const titled = title !== null && title !== undefined && title !== false && title !== '';
+  return h('section', { class: 'sect' }, h('div', { class: 'sect-head' }, titled ? h('h2', { class: 'section-title' }, title) : null, actions ? h('div', { class: 'sect-actions' }, actions) : null), ...children);
 }
-export function pageHeader(title, subtitle, actions) {
-  return h('header', { class: 'page-head' }, h('div', { class: 'page-titles' }, h('h1', null, title), subtitle ? h('div', { class: 'page-sub' }, subtitle) : null), actions ? h('div', { class: 'page-actions' }, actions) : null);
+// pageHeader(title, subtitle, actions, opts): the page's h1. opts.sub names the sub-page in it: "Admin · Users" (SYS-4).
+export function pageHeader(title, subtitle, actions, opts = {}) {
+  const sub = opts && opts.sub;
+  const head = !sub ? title
+    : typeof title === 'string' && typeof sub === 'string' ? title + ' \u00b7 ' + sub
+      : [title, ' ', h('span', { class: 'page-title-sub' }, '\u00b7 ', sub)];
+  return h('header', { class: 'page-head' }, h('div', { class: 'page-titles' }, h('h1', null, head), subtitle ? h('div', { class: 'page-sub' }, subtitle) : null), actions ? h('div', { class: 'page-actions' }, actions) : null);
 }
-export function banner(kind, text, ...extra) { return h('div', { class: 'banner banner-' + kind }, icon(kind === 'error' ? 'alert' : kind === 'warn' ? 'alert' : 'info', 16), h('div', { class: 'banner-text' }, text, ...extra)); }
+// banner(kind, text, ...extra): TM-4 - an extra that is a button or a link (<button>, <a>, .btn, role=button) goes
+// into .banner-actions after .banner-text; other extras (text, code, a badge) stay in .banner-text after `text`.
+// A link that belongs inside the sentence goes into `text` (a node or an array), not into the extras.
+const isBannerAction = (n) => n instanceof Element && (n.tagName === 'BUTTON' || n.tagName === 'A' || n.classList.contains('btn') || n.getAttribute('role') === 'button');
+export function banner(kind, text, ...extra) {
+  const more = extra.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false && n !== true);
+  const acts = more.filter(isBannerAction);
+  return h('div', { class: 'banner banner-' + kind }, icon(kind === 'error' ? 'alert' : kind === 'warn' ? 'alert' : 'info', 16),
+    h('div', { class: 'banner-text' }, text, ...more.filter((n) => !isBannerAction(n))),
+    acts.length ? h('div', { class: 'banner-actions' }, acts) : null);
+}
+// plural(n, word, many): "1 profile", "2 profiles", plural(2, 'match') -> "2 matches", plural(3, 'policy') ->
+// "3 policies"; `many` is the plural of an irregular word: plural(2, 'person', 'people'). Never "profile(s)" (SYS-9).
+export function plural(n, word, many) {
+  const w = String(word);
+  if (Number(n) === 1) return n + ' ' + w;
+  return n + ' ' + (many || (/[^aeiou]y$/i.test(w) ? w.slice(0, -1) + 'ies' : /(?:s|x|z|ch|sh)$/i.test(w) ? w + 'es' : w + 's'));
+}
+// GL-2: true on a Mac (and iPad/iPhone): show the command glyph there, "Ctrl" everywhere else
+export function isMac() {
+  try {
+    const p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '';
+    return /mac|iphone|ipad|ipod/i.test(p);
+  } catch { return false; }
+}
+// srOnly(...children): text for screen readers only (visually hidden, still read), e.g. a result count
+const VISUALLY_HIDDEN = { position: 'absolute', width: '1px', height: '1px', padding: '0', margin: '-1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', clipPath: 'inset(50%)', whiteSpace: 'nowrap', border: '0' };
+export function srOnly(...children) { return h('span', { class: 'sr-only', style: VISUALLY_HIDDEN }, ...children); }
 
 export function table(columns, rows, { empty: emptyText = 'Nothing here yet', rowClass } = {}) {
   const t = h('table', { class: 'tbl' },
@@ -446,7 +602,8 @@ export function actionBtn(label, fn, opts = {}) {
   b.addEventListener('click', async (e) => {
     if (b.disabled) return;
     b.disabled = true; b.classList.add('is-busy');
-    try { await fn(e); if (opts.success) toast(opts.success, { kind: 'success', timeout: 2000 }); }
+    // fn may return false: nothing was done (a confirmation was cancelled) - then no success is said
+    try { const r = await fn(e); if (opts.success && r !== false) toast(opts.success, { kind: 'success', timeout: 2000 }); }
     catch (err) { toastError(err, opts.errorPrefix || ''); }
     finally { b.disabled = !!opts.disabled; b.classList.remove('is-busy'); }
   });

@@ -195,6 +195,7 @@ export function applyTheme() {
   const ct = p.codeTheme === 'auto' || !p.codeTheme ? (isLight() ? 'light' : 'dark') : p.codeTheme;
   const dark = document.getElementById('hljs-dark'), light = document.getElementById('hljs-light');
   if (dark && light) { dark.disabled = ct !== 'dark'; light.disabled = ct !== 'light'; }
+  root.dataset.code = ct;   // spec 051: app.css adjusts the code colours that fall under 4.5:1 for this theme
   const meta = document.querySelector('meta[name=theme-color]');
   if (meta) meta.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim() || '#0b0b0f');
 }

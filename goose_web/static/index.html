@@ -13,6 +13,8 @@
   <link rel="icon" type="image/svg+xml" href="/static/icons/goose.svg">
   <link rel="apple-touch-icon" href="/static/icons/goose.svg">
   <link rel="manifest" href="/manifest.webmanifest">
+  <!-- SYS-14 fallback only: keeps the skip link out of the layout until it is focused; app.css (loaded after) styles it -->
+  <style>.skip-link { position: absolute; left: 8px; top: -48px; z-index: 1000; } .skip-link:focus { top: 8px; }</style>
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" id="hljs-dark" href="/static/vendor/hljs-dark.css">
   <link rel="stylesheet" id="hljs-light" href="/static/vendor/hljs-light.css" disabled>
@@ -20,6 +22,7 @@
   <script type="module" src="/static/js/app.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to content</a>
   <div id="app" aria-live="polite">
     <div class="boot"><div class="spinner"></div></div>
   </div>

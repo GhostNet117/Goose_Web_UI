@@ -99,6 +99,7 @@ A code can be used only once. If it is rejected, wait for the next code.
 | Too many attempts. Please wait a minute. | Sign-in is rate limited. Wait a minute and retry. |
 | Sign-in from your network address is blocked after too many failed attempts. | 10 failed sign-ins in a row came from your network address. Ask an administrator to unblock it. |
 | Gateway unreachable | The browser cannot reach the server. Click **Retry**, or see [TROUBLESHOOTING.md](TROUBLESHOOTING.md). |
+| Your sign-in expired. Please sign in again. | Your sign-in ended (it lasts a fixed time, or it was ended). The page reloaded first, so nothing of the earlier sign-in is left on screen. Sign in again. |
 
 ### First-time setup
 
@@ -320,8 +321,9 @@ Below the message box you may see:
 The folder picker opens when you click a folder chip.
 
 - **Locations** on the left lists the folders you may use: your **Workspace**, your team's shared folder (shown
-  as **Team:** and the team name), and any extra folders your team allows. Administrators also see **Home** and
-  the drives or `/`.
+  as **Team:** and the team name), and your team's **team locations**, each under the name your administrator
+  gave it (a share icon marks a network share, a lock a folder you may only read). Administrators also see **Home** (or
+  **Workspace**), the drives or `/`, and every network location a team or person was given.
 - **Recent** lists folders you used recently.
 - Type or paste a path in the box at the top and press `Enter`, for example `C:\work\project` or `~/project`.
 - Click a folder to open it. Use the breadcrumbs or `..` to go up.
@@ -329,7 +331,9 @@ The folder picker opens when you click a folder chip.
 - The new-folder button creates a subfolder.
 - Click **Use this folder** to confirm.
 
-You can only pick folders inside your allowed folders. Goose cannot be started in other folders.
+You can only pick folders inside your allowed folders. Goose cannot be started in other folders. On Windows a
+network share cannot be a chat's working folder (its command shell cannot work in one): start the chat in your
+workspace or the team folder and give Goose the share's path.
 
 **The team folder** is shared by everyone in your team: what you put there, your teammates can see and change.
 Keep private work in your Workspace.
@@ -555,7 +559,7 @@ of two modes is on:
 ### What your agent can reach
 
 If your administrator turned on the sandbox, your agent - its shell, scripts and tools - can only use your workspace,
-your team's folder and the folders your team was given; everything else on the server answers "Access is denied", and
+your team's folder and your team's locations (on Windows network shares too, with the default MXC sandbox); everything else on the server answers "Access is denied", and
 it cannot connect to services on the server itself. Ask your administrator to add a folder to your team if you need it.
 With the default sandbox (MXC) your agent reaches the internet only over HTTP and HTTPS (web requests, package
 downloads, git over https); ssh and other raw connections do not work. If a chat cannot start and says "The sandbox is
@@ -867,7 +871,7 @@ their next refresh.
 
 | Part | What it does |
 |---|---|
-| Locations | Your folders: **My workspace**, the **team folder** and the team's other folders. A lock and "read only" mark a folder your team may only read. On a phone they are a row of buttons above the list. |
+| Locations | Your folders: **My workspace**, the **team folder** and the team locations (under the names your administrator gave them). A lock and "read only" mark a folder your team may only read; a share icon marks a network share. On a phone they are a row of buttons above the list. |
 | Breadcrumb | Where you are, from the top of the location; the up arrow goes one folder up. It never goes above the location. |
 | Toolbar | **Upload**, **New folder**, Refresh, the filter (filters as you type), the sort order (name, date or size) and **Show hidden**. Upload and New folder are not shown in a read-only folder. |
 | The list | Folders first, then files: name, size, modified, uploaded by. Click a column title to sort by it (again to reverse the order). Tick boxes select several items. A large folder comes in pages of 200: **Load more** is at the bottom. A folder with more than 20,000 items lists the first 20,000; use the filter to find the others. |
@@ -876,6 +880,32 @@ their next refresh.
 The list refreshes by itself every 15 seconds while the page is visible (and with the Refresh button). The page's
 address names the folder and the file you opened: **Copy link** gives a link a teammate with the same rights can
 open; anyone else gets "You may not open this folder".
+
+### Network shares
+
+On Windows a team location can be a network share on a file server (a share icon marks it). It works like any other
+folder, with two differences: its server answers every step, so it can be slower, and it is never a chat's working
+folder - **Ask Goose in this folder** is greyed out there (*not on a share*), and **Ask Goose about this** starts the new
+chat in your usual folder - the one your last new chat used, else your workspace - with the file attached (check the
+folder chip before you send). These messages are its own:
+
+- *The network share `\\server\share` is not reachable right now (its server did not answer). Try again later, or
+  ask an administrator to check the share.* - the server did not answer in time; Goose Web asks it again after
+  30 seconds.
+- *Too many requests for a network share are running for you at once; try again in a moment.* - you already have
+  as many share requests running as one person may (two at most; for example several downloads starting at once),
+  or many people are using network shares right now; wait a moment and try again.
+- *The share sent this file to another place; it is not sent.* (a download; for a folder *The share sent this
+  folder to another place; it is not listed.*, for the details *The share sent this item to another place; nothing
+  is shown.*, for a preview, a SHA-256, a new folder, a rename or a restore *The share sent this item to another
+  place; nothing was read or changed.*) - the share's server tried to send Goose Web to another server or share, or Windows could not tell where the share really is. Goose Web works only on the
+  share your administrator gave you, so it stopped and changed nothing. Tell your administrator which file or folder
+  it was.
+- *This server cannot send a file from a share safely (its Starlette has no file-open hook); ask an administrator to
+  update Goose Web.* - downloads from shares are off until your administrator fixes the installation; everything else
+  on the share works.
+
+On Linux a share your administrator mounted is an ordinary folder: none of this applies to it.
 
 ### Upload
 
@@ -917,7 +947,7 @@ images. Other files have no preview: download them or ask Goose about them. Prev
 
 ### Asking Goose about a file
 
-- **Ask Goose about this** opens New chat in the file's folder with the file attached in the message box. Type
+- **Ask Goose about this** opens New chat in the file's folder (for a file on a Windows network share: in your usual folder - the one your last new chat used, else your workspace) with the file attached in the message box. Type
   your question and send it: Goose reads the file where it lies (nothing is uploaded or copied again).
 - **Add to a chat** lists your recent chats; pick one and the file is attached in that chat's message box.
 - **Copy path** copies the file's full path, for a message or a tool.
@@ -928,9 +958,9 @@ with the reason.
 ### Rename, move and delete
 
 With the team switch **Rename, move and delete files**, in a folder you may change: **Rename** (never replaces an
-existing name), **Move...** (to a folder you may change; never into the moved folder itself) and **Delete...**
-(asks first). Use them in the details, or tick several items and use the bar above the list. The top folder of a
-location (yours, or another team's that lies inside your folder) cannot be renamed, moved or deleted, nor a folder
+existing name; a new name may hold emoji), **Move...** (to a folder you may change; never into the moved folder
+itself) and **Delete...** (asks first). Use them in the details, or tick several items and use the bar above the
+list. The top folder of a location (yours, or another team's that lies inside your folder) cannot be renamed, moved or deleted, nor a folder
 that holds one. Neither can Goose hints files, `.agents`, `.goose` and `.claude` folders, nor a folder that holds
 any of these - Goose reads its settings from them, so ask your administrator (such a folder may also hold the
 memories Goose keeps for chats started there), nor a folder with a part Goose Web cannot read. Moving a folder to another drive is refused when it holds a

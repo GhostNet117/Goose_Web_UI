@@ -6,4 +6,5 @@
 # Vendored third-party files are checked against SHA256SUMS: keep them byte-exact (no EOL conversion).
 goose_web/static/vendor/* -text
 goose_web/static/vendor/SHA256SUMS -text
+goose_web/static/vendor/fonts/* -text
 *.onnx binary 

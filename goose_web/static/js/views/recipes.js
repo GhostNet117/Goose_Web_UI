@@ -1,5 +1,5 @@
 // Recipes: list, editor (form + YAML), import/share/scan/schedule/slash command, run.
-import { h, btn, iconBtn, pageHeader, input, textarea, select, field, tabs, toast, toastError, confirmDialog, promptDialog, modal, empty, skeleton, relTime, debounce, copyText, pickFile, downloadBlob, banner, errMsg, slug, menu, prettyJson, actionBtn } from '../ui.js';
+import { h, btn, iconBtn, pageHeader, input, textarea, select, field, tabs, toast, toastError, confirmDialog, promptDialog, modal, empty, skeleton, relTime, debounce, copyText, pickFile, downloadBlob, banner, errMsg, slug, menu, prettyJson, actionBtn, section, plural, fmtDateTime, srOnly } from '../ui.js';
 import { icon } from '../icons.js';
 import { rpc, G } from '../rpc.js';
 import { router } from '../router.js';
@@ -23,20 +23,22 @@ export function renderRecipes(ctx) {
   const draw = () => {
     const items = all.filter((r) => !q || JSON.stringify([r.recipe.title, r.recipe.description, r.id, r.slash_command]).toLowerCase().includes(q));
     if (!items.length) {
-      grid.replaceChildren(all.length ? empty('search', 'No matches', 'Try a different search.') : empty('recipe', 'No recipes yet', 'Recipes are reusable instructions, prompts and settings you can run, share and schedule.', canEdit ? btn('New recipe', () => router.go('/recipes/edit/new'), { icon: 'plus', variant: 'primary' }) : null, canEdit ? btn('Import', () => importDialog(), { icon: 'upload' }) : null));
+      grid.replaceChildren(all.length ? empty('search', 'No recipes match “' + search.value.trim() + '”', 'Try a different search.')
+        : empty('recipe', 'No recipes yet', canEdit ? 'Recipes are reusable instructions, prompts and settings: make one with New recipe, or bring one in with Import.' : 'Recipes are reusable instructions, prompts and settings; none are set up for you yet.',
+          canEdit ? btn('New recipe', () => router.go('/recipes/edit/new'), { icon: 'plus' }) : null, canEdit ? btn('Import', () => importDialog(), { icon: 'upload' }) : null));
       return;
     }
     grid.replaceChildren(...items.map((r) => {
-      const more = iconBtn('more', 'More', (e) => { e.stopPropagation(); cardMenu(more, r); }, { size: 'sm' });
+      const more = iconBtn('more', 'More actions for ' + (r.recipe.title || r.id), (e) => { e.stopPropagation(); cardMenu(more, r); }, { size: 'sm' });
       return h('article', { class: 'ccard', tabindex: 0, onclick: () => router.go('/recipes/edit/' + encodeURIComponent(r.id)), onkeydown: (e) => { if (e.key === 'Enter') router.go('/recipes/edit/' + encodeURIComponent(r.id)); } },
-        h('div', { class: 'ccard-head' }, h('span', { class: 'ccard-icon' }, icon('recipe', 16)), h('div', { class: 'ccard-title' }, r.recipe.title || r.id), more),
-        h('div', { class: 'ccard-desc' }, r.recipe.description || ''),
+        h('div', { class: 'ccard-head' }, h('span', { class: 'ccard-icon' }, icon('recipe', 16)), h('div', { class: 'ccard-title', title: r.recipe.title || r.id }, r.recipe.title || r.id), more),
+        h('div', { class: 'ccard-desc', title: r.recipe.description || null }, r.recipe.description || ''),
         h('div', { class: 'ccard-tags' },
           r.slash_command ? h('span', { class: 'badge badge-accent' }, '/' + r.slash_command) : null,
           r.schedule_cron ? h('span', { class: 'badge', title: r.schedule_cron }, icon('schedule', 11), ' ', describeCron(r.schedule_cron)) : null,
-          (r.recipe.parameters || []).length ? h('span', { class: 'badge' }, (r.recipe.parameters || []).length + ' params') : null),
-        h('div', { class: 'ccard-foot' }, h('span', { class: 'muted small mono', title: r.file_path }, r.file_path ? r.file_path.split(/[\\/]/).pop() : ''), h('span', { class: 'muted small' }, relTime(r.last_modified)),
-          btn('Run', (e) => { e.stopPropagation(); router.go('/new?recipe=' + encodeURIComponent(r.id)); }, { size: 'sm', icon: 'play', variant: 'primary' })));
+          (r.recipe.parameters || []).length ? h('span', { class: 'badge' }, plural((r.recipe.parameters || []).length, 'parameter')) : null),
+        h('div', { class: 'ccard-foot' }, h('span', { class: 'muted small mono', title: r.file_path }, r.file_path ? r.file_path.split(/[\\/]/).pop() : ''), h('span', { class: 'muted small', title: r.last_modified ? 'Changed ' + fmtDateTime(r.last_modified) : null }, relTime(r.last_modified)),
+          btn('Run', (e) => { e.stopPropagation(); router.go('/new?recipe=' + encodeURIComponent(r.id)); }, { size: 'sm', icon: 'play', aria: 'Run ' + (r.recipe.title || r.id) })));
     }));
   };
   const cardMenu = (anchor, r) => menu(anchor, [
@@ -54,7 +56,7 @@ export function renderRecipes(ctx) {
   ], { align: 'right' });
 
   async function load() {
-    try { all = await listRecipes(); draw(); } catch (e) { grid.replaceChildren(banner('error', errMsg(e))); }
+    try { all = await listRecipes(); draw(); } catch (e) { grid.replaceChildren(empty('alert', 'Could not load your recipes', errMsg(e), btn('Try again', () => load(), { size: 'sm', icon: 'refresh' }))); }
   }
 
   const el = h('div', { class: 'view view-page' },
@@ -69,7 +71,7 @@ export async function share(recipe) {
   try {
     const r = await rpc.call(G('recipes/encode'), { recipe });
     let m;
-    const ta = textarea({ value: r.deeplink, rows: 4, readonly: true, class: 'inp mono' });
+    const ta = textarea({ value: r.deeplink, rows: 4, readonly: true, class: 'inp mono', 'aria-label': 'Share link' });
     m = modal({ title: 'Share recipe', size: 'md', body: h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'Anyone with Goose can import this link (Desktop or Goose Web → Recipes → Import).'), ta),
       footer: [btn('Close', () => m.close()), btn('Copy link', () => copyText(r.deeplink, 'Link copied'), { variant: 'primary', icon: 'copy' })] });
     ta.select();
@@ -95,7 +97,7 @@ async function slashDialog(r, after) {
 
 export function importDialog() {
   let mode = 'yaml';
-  const ta = textarea({ rows: 12, class: 'inp mono', placeholder: 'Paste recipe YAML or JSON here…' });
+  const ta = textarea({ rows: 12, class: 'inp mono', 'aria-label': 'Recipe YAML or JSON', placeholder: 'Paste recipe YAML or JSON here…' });
   const link = input({ placeholder: 'goose://recipe?config=…', class: 'inp mono' });
   const bodyEl = h('div');
   const err = h('div', { class: 'field-error' });
@@ -161,12 +163,12 @@ export function renderRecipeEditor(ctx, id) {
   const paramsBody = h('tbody');
   const paramRow = (p) => {
     const r = {
-      key: input({ value: p.key || '', class: 'inp inp-sm mono', placeholder: 'key' }),
-      input_type: select(['string', 'number', 'boolean', 'date', 'file', 'select'], p.input_type || 'string', { class: 'inp inp-sm' }),
-      requirement: select(['required', 'optional', 'user_prompt'], p.requirement || 'required', { class: 'inp inp-sm' }),
-      description: input({ value: p.description || '', class: 'inp inp-sm', placeholder: 'Shown to the user' }),
-      default: input({ value: p.default ?? '', class: 'inp inp-sm', placeholder: 'default' }),
-      options: input({ value: (p.options || []).join(', '), class: 'inp inp-sm', placeholder: 'a, b, c (select)' }),
+      key: input({ value: p.key || '', class: 'inp inp-sm mono', 'aria-label': 'Parameter key', placeholder: 'key' }),
+      input_type: select(['string', 'number', 'boolean', 'date', 'file', 'select'], p.input_type || 'string', { class: 'inp inp-sm', 'aria-label': 'Parameter type' }),
+      requirement: select(['required', 'optional', 'user_prompt'], p.requirement || 'required', { class: 'inp inp-sm', 'aria-label': 'Requirement' }),
+      description: input({ value: p.description || '', class: 'inp inp-sm', 'aria-label': 'Parameter description', placeholder: 'Shown to the user' }),
+      default: input({ value: p.default ?? '', class: 'inp inp-sm', 'aria-label': 'Default value', placeholder: 'default' }),
+      options: input({ value: (p.options || []).join(', '), class: 'inp inp-sm', 'aria-label': 'Options (for select)', placeholder: 'a, b, c (select)' }),
     };
     const tr = h('tr', null, h('td', null, r.key), h('td', null, r.input_type), h('td', null, r.requirement), h('td', null, r.description), h('td', null, r.default), h('td', null, r.options),
       h('td', null, iconBtn('trash', 'Remove parameter', () => { F.params = F.params.filter((x) => x !== r); tr.remove(); dirty = true; }, { size: 'sm' })));
@@ -240,7 +242,7 @@ export function renderRecipeEditor(ctx, id) {
     return collect();
   };
 
-  const yamlEl = textarea({ class: 'inp mono yaml-ed', rows: 30, spellcheck: 'false' });
+  const yamlEl = textarea({ class: 'inp mono yaml-ed', rows: 30, spellcheck: 'false', 'aria-label': 'Recipe YAML' });
   yamlEl.addEventListener('input', () => { dirty = true; });
 
   const switchTab = async (t) => {
@@ -286,21 +288,21 @@ export function renderRecipeEditor(ctx, id) {
   };
   const extBtn = btn('Add from my extensions', () => extPicker(), { size: 'sm', icon: 'plus' });
 
-  const section = (title, ...kids) => h('section', { class: 'fsect' }, h('h3', null, title), ...kids);
+  // RE-3: the shared section() style (an h2 title, as on every page); RE-2: every field has a visible label
   const formView = () => h('div', { class: 'recipe-form' },
-    section('Basics', h('div', { class: 'grid2' }, field('Title *', F.title), field('Version', F.version)), field('Description *', F.description), field('Author contact', F.author)),
-    section('Agent', field('Instructions', F.instructions, 'Added to the system prompt for sessions started from this recipe.'), field('Prompt', F.prompt, 'Pre-filled as the first message. Use {{ key }} to reference parameters.')),
-    section('Parameters', h('div', { class: 'tbl-wrap' }, h('table', { class: 'tbl tbl-edit' }, h('thead', null, h('tr', null, ['Key', 'Type', 'Requirement', 'Description', 'Default', 'Options', ''].map((x) => h('th', null, x)))), paramsBody)),
-      btn('Add parameter', () => { paramRow({}); dirty = true; }, { size: 'sm', icon: 'plus' })),
-    section('Settings', h('div', { class: 'grid4' }, field('Provider', F.provider), field('Model', F.model), field('Temperature', F.temperature), field('Max turns', F.max_turns))),
-    section('Extensions', field(null, F.extensions, 'JSON array of extension configs (same shape as config.yaml).'), extBtn),
-    section('Activities', field(null, F.activities, 'Suggested starter activities shown to the user.')),
-    section('Structured response', field('JSON schema', F.json_schema, 'Optional. Forces the final answer to match this schema.')),
-    section('Sub-recipes', field(null, F.sub_recipes, 'JSON array of {name, path, values?, description?}.')),
-    section('Retry', h('div', { class: 'grid3' }, field('Max retries', F.retry_max), field('Timeout (s)', F.retry_timeout), field('On failure', F.retry_on_failure)), field('Success checks', F.retry_checks)));
+    section('Basics', null, h('div', { class: 'grid2' }, field('Title *', F.title), field('Version', F.version)), field('Description *', F.description), field('Author contact', F.author)),
+    section('Agent', null, field('Instructions', F.instructions, 'Added to the system prompt for sessions started from this recipe.'), field('Prompt', F.prompt, 'Pre-filled as the first message. Use {{ key }} to reference parameters.')),
+    section('Parameters', btn('Add parameter', () => { paramRow({}); dirty = true; }, { size: 'sm', icon: 'plus' }),
+      h('div', { class: 'tbl-wrap' }, h('table', { class: 'tbl tbl-edit' }, h('thead', null, h('tr', null, ['Key', 'Type', 'Requirement', 'Description', 'Default', 'Options'].map((x) => h('th', null, x)), h('th', null, srOnly('Actions')))), paramsBody))),
+    section('Settings', null, h('div', { class: 'grid4' }, field('Provider', F.provider), field('Model', F.model), field('Temperature', F.temperature), field('Max turns', F.max_turns))),
+    section('Extensions', extBtn, field('Extension configs (JSON)', F.extensions, 'JSON array of extension configs (same shape as config.yaml).')),
+    section('Activities', null, field('Suggested activities', F.activities, 'Starter activities shown to the user, one per line.')),
+    section('Structured response', null, field('JSON schema', F.json_schema, 'Optional. Forces the final answer to match this schema.')),
+    section('Sub-recipes', null, field('Sub-recipes (JSON)', F.sub_recipes, 'JSON array of {name, path, values?, description?}.')),
+    section('Retry', null, h('div', { class: 'grid3' }, field('Max retries', F.retry_max), field('Timeout (s)', F.retry_timeout), field('On failure', F.retry_on_failure)), field('Success checks', F.retry_checks)));
 
   const previewView = () => {
-    let rc; try { rc = collect(); } catch (e) { return banner('error', errMsg(e)); }
+    let rc; try { rc = collect(); } catch (e) { return empty('alert', 'The preview cannot be shown', errMsg(e).replace(/[.\s]+$/, '') + '. Fix it on the Form tab.'); }
     return h('div', { class: 'recipe-preview' }, h('h2', null, rc.title || 'Untitled'), h('p', { class: 'muted' }, rc.description || ''),
       rc.instructions ? h('div', null, h('h4', null, 'Instructions'), mdElement(rc.instructions)) : null,
       rc.prompt ? h('div', null, h('h4', null, 'Prompt'), h('pre', { class: 'json' }, rc.prompt)) : null,
@@ -336,9 +338,9 @@ export function renderRecipeEditor(ctx, id) {
     try {
       const list = await listRecipes();
       entry = list.find((x) => x.id === id) || null;
-      if (!entry) { body.replaceChildren(empty('recipe', 'Recipe not found', 'It may have been deleted.', btn('Back to recipes', () => router.go('/recipes')))); return; }
+      if (!entry) { body.replaceChildren(empty('recipe', 'Recipe not found', 'It may have been deleted: choose another on the Recipes page.', btn('Go to Recipes', () => router.go('/recipes')))); return; }
       recipe = entry.recipe; fill(recipe); draw();
-    } catch (e) { body.replaceChildren(banner('error', errMsg(e))); }
+    } catch (e) { body.replaceChildren(empty('alert', 'Could not load this recipe', errMsg(e), btn('Try again', () => reload(), { size: 'sm', icon: 'refresh' }))); }
   }
 
   const el = h('div', { class: 'view view-page' },

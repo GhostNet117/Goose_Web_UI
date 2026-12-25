@@ -1,13 +1,13 @@
 // Admin > Settings > Files and chats: the largest file upload (spec 039) and how long unused chats and the files
 // uploaded to them are kept (spec 040), with a Preview and Run now. The two numbers are saved with the other settings
 // (PUT /api/admin/settings: maxUploadMb, retentionDays); `values()` gives them to the settings tab's Save button.
-import { h, input, field, section, table, banner, confirmDialog, toast, fmtBytes, fmtDateTime, actionBtn } from '../ui.js';
+import { h, input, field, section, table, banner, confirmDialog, toast, fmtBytes, fmtDateTime, actionBtn, plural } from '../ui.js';
 import { GET, POST, PUT, qs } from '../api.js';
 
 function lastText(last) {
   if (!last || !last.at) return 'No sweep has run yet.';
   return 'Last sweep ' + fmtDateTime(last.at) + (last.manual ? ' (Run now' + (last.by ? ' by ' + last.by : '') + ')' : '') + ': ' +
-    (last.chats || 0) + ' chat(s), ' + (last.files || 0) + ' file(s), ' + fmtBytes(last.bytes || 0) + ' deleted' +
+    plural(last.chats || 0, 'chat') + ', ' + plural(last.files || 0, 'file') + ', ' + fmtBytes(last.bytes || 0) + ' deleted' +
     (last.busy ? '; ' + last.busy + ' in use, kept' : '') + (last.more ? '; more in the next sweeps' : '') +
     ((last.errors || []).length ? '; problems: ' + last.errors.join('; ') : '') + '.';
 }
@@ -16,8 +16,8 @@ function report(r, verb) {
   if (r.off) return banner('info', 'Retention is off (0 days): nothing is deleted.');
   const rows = (r.users || []).filter((u) => u.chats || u.files || u.busy || u.error);
   return h('div', { class: 'stack-sm' },
-    h('div', null, h('strong', null, r.chats + ' chat(s), ' + r.files + ' file(s), ' + fmtBytes(r.bytes || 0)), ' ' + verb +
-      ' (' + r.days + ' days without use' + (r.busy ? '; ' + r.busy + ' chat(s) in use now are kept' : '') + ').'),
+    h('div', null, h('strong', null, plural(r.chats || 0, 'chat') + ', ' + plural(r.files || 0, 'file') + ', ' + fmtBytes(r.bytes || 0)), ' ' + verb +
+      ' (' + r.days + ' days without use' + (r.busy ? '; ' + plural(r.busy, 'chat') + ' in use now ' + (r.busy === 1 ? 'is' : 'are') + ' kept' : '') + ').'),
     rows.length ? table([
       { label: 'User', key: 'username' },
       { label: 'Chats', key: 'chats', class: 'right' },
@@ -46,7 +46,7 @@ export function filesAndChatsSection(s) {
     out.replaceChildren(report(p, 'would be deleted now'));
     const ok = await confirmDialog({
       title: 'Delete chats unused for ' + n + ' days?', danger: true, confirmText: 'Start automatic deletion',
-      message: 'From a day after now, every hour, chats nobody has used for ' + n + ' days are deleted for good with their attachments - in Goose Web, Goose Desktop and the goose CLI alike. Right now that would be ' + p.chats + ' chat(s) and ' + p.files + ' file(s).',
+      message: 'From a day after now, every hour, chats nobody has used for ' + n + ' days are deleted for good with their attachments - in Goose Web, Goose Desktop and the goose CLI alike. Right now that would be ' + plural(p.chats || 0, 'chat') + ' and ' + plural(p.files || 0, 'file') + '.',
     });
     if (!ok) return;
     await PUT('/api/admin/settings', { retentionDays: n });
@@ -74,7 +74,7 @@ export function filesAndChatsSection(s) {
     if (!p.chats && !p.files) { toast('Nothing to delete', { kind: 'success' }); return; }
     const ok = await confirmDialog({
       title: 'Delete unused chats now?', danger: true, confirmText: 'Delete now',
-      message: Math.min(p.chats, p.perSweep || p.chats) + ' chat(s) unused for ' + p.days + ' days and their attachments, and files not linked to any chat, are deleted for good - in Goose Web, Goose Desktop and the goose CLI alike. This cannot be undone.',
+      message: plural(Math.min(p.chats, p.perSweep || p.chats), 'chat') + ' unused for ' + p.days + ' days and their attachments, and files not linked to any chat, are deleted for good - in Goose Web, Goose Desktop and the goose CLI alike. This cannot be undone.',
     });
     if (!ok) return;
     const r = await POST('/api/admin/retention/run', {});
@@ -85,7 +85,8 @@ export function filesAndChatsSection(s) {
     h('div', { class: 'grid2' },
       field('Largest file upload (MB)', up, 'From 1 to ' + maxMb + ' (5 GB). Files go up in resumable pieces; the server also needs that much free disk space plus 1 GB.' +
         (s.maxUploadMbStored ? '' : ' Until this is saved, the configuration\'s server.max_upload_mb (' + s.maxUploadMbConfig + ' MB) applies.')),
-      field('Delete chats and their attachments after (days without use)', days, '0 = never. From 1 to ' + daysMax + '; default ' + (s.retentionDaysDefault || 180) + '. A chat counts as used when anybody opens or uses it - in Goose Web, Goose Desktop or the goose CLI. The files uploaded to a chat go with it; files never linked to a chat count from their upload. Chats that are running or open are never deleted. Checked hourly, at most 200 chats per sweep.')),
+      field('Delete chats and their attachments after (days without use)', days, h('span', null, '0 = never. From 1 to ' + daysMax + '; default ' + (s.retentionDaysDefault || 180) + '.',
+        h('details', { class: 'more-text' }, h('summary', null, 'More'), h('div', null, 'A chat counts as used when anybody opens or uses it - in Goose Web, Goose Desktop or the goose CLI. The files uploaded to a chat go with it; files never linked to a chat count from their upload. Chats that are running or open are never deleted. Checked hourly, at most 200 chats per sweep.'))))),
     first,
     h('div', { class: 'row' }, preview, runNow),
     lastEl, out));

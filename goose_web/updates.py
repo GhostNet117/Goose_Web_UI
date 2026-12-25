@@ -39,8 +39,9 @@ def describe(settings) -> dict:
         reason = ""
     elif IS_WINDOWS:
         reason = ((f"The goose installer was not found ({gcfg['script']})." if gcfg["script"] else
-                   "No goose installer is configured (goose_update.script).") if not gcfg["exists"] else
-                  f"{gcfg['programDir']} is not writable by the gateway's account (precondition P16).")
+                   "No Goose installer is set up, so Goose cannot be updated from this page: set goose_update.script in "
+                   "config.yaml to the Goose installer (docs/ADMINISTRATION.md, Updates).") if not gcfg["exists"] else
+                  f"{gcfg['programDir']} is not writable by Goose Web's account (precondition P16).")
     else:
         # spec 049: Linux - the binary's own folder is root-owned and the root-owned worker (scripts/install.sh)
         # is what may replace it

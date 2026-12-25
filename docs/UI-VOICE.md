@@ -21,6 +21,13 @@ sentence in the UI must not contradict the coverage card or the admin guide.
 | Admin > Settings > Updates | **Updates** | "update page", "upgrade" in the noun |
 | Starting an update without waiting for idle | **force** ("Force it: do not wait for Goose Web to be idle") | "skip wait", "override", "kill chats" |
 | What the guard enforces, as a whole | **guarded** / **NOT guarded** / **off** (the coverage verdict, in those exact words) | "secure", "protected", "partially guarded" |
+| The Admin tab with Prompt Guard, adversary review and the Goose Web guard (spec 051) | **Security** ("Admin > Security") | "Prompt guard tab", "Admin > Prompt guard" |
+| The per-team guard of Goose Web chats (spec 018) | **Goose Web guard** | "Prompt guard" (that is the layer for all of Goose), "the gateway guard" |
+| Goose's feature behind adversary review | **adversary mode** - only in prose that names Goose's own feature; the switch, buttons and cards say **adversary review** | "LLM detection", "reviewer mode" |
+| The model that answers adversary reviews (spec 051) | **reviewer model** (a route and one of its models; "each chat's own model" when none is chosen) | "adversary model", "review provider" |
+| The page that edits adversary.md (spec 051) | **Adversary rules** ("Admin > Adversary rules") | "adversary file", "rules editor" |
+| A folder the whole team shares (spec 051) | **team location** (its name, its folder, its access: read & write / read only / denied) | "extra folder" in UI text (the save error says *Locations must be absolute paths: ...*), "root" |
+| A share on another computer used as a team location | **network share** (`\\server\share\folder`; on Linux: a mounted share and its mount point) | "UNC" alone, "SMB folder", "network drive" |
 
 ## The rules
 

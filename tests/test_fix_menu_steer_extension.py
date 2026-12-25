@@ -146,7 +146,7 @@ def test_the_team_page_saves_only_what_is_finished():
     give = adm.split("const giveProvider = async (id, item) => {", 1)[1].split("};", 1)[0]
     take = adm.split("const takeProvider = async (id, item) => {", 1)[1].split("};", 1)[0]
     assert give.lstrip().startswith("await save();") and take.lstrip().startswith("await save();")
-    fl = adm.split("function folderList(rw, ro, deny) {", 1)[1].split("\n}\n", 1)[0]
+    fl = adm.split("function folderList(rw, ro, deny, opts = {}) {", 1)[1].split("\n}\n", 1)[0]   # spec 051: + opts
     assert "inp.addEventListener('change'," in fl and "addEventListener('input'" not in fl
     # spec 048: the folder list carries the deny list too (three accesses: write, read, deny)
     assert "deny: list('deny')" in fl and "deny_roots: fl.deny" in adm

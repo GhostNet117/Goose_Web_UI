@@ -7,11 +7,14 @@ through `check()`. Unknown methods are denied by default, so a new Goose release
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from typing import Any
 
 from .security import is_unc_path
+
+log = logging.getLogger("goose_web.policy")
 
 BOOL_KEYS = ["recipes_edit", "skills_edit", "extensions_edit", "providers_edit", "schedules", "apps",
              "prompts_edit", "hints_edit", "tools_permissions", "config_edit", "allow_shell", "notify_webhook",
@@ -237,7 +240,7 @@ def extension_requires(name: Any) -> list[str]:
 
 # Spec 043: permissions a policy has unless it says otherwise (a policy built before 1.29 has no such key).
 GRANTED_UNLESS_SET = {"code_mode"}
-CODE_MODE_OFF_REASON = ("Code Mode is switched off for every profile by an administrator (Admin > Prompt guard), and "
+CODE_MODE_OFF_REASON = ("Code Mode is switched off for every profile by an administrator (Admin > Security), and "
                         "this is Code Mode or the Extension Manager, which could switch it on again: the tool calls "
                         "Code Mode makes are not checked by Goose's prompt-injection detection")
 
@@ -414,6 +417,17 @@ def effective_policy(user: dict, teams: list[dict], grants: dict | None = None, 
             pol["provider_groups"] = tp["provider_groups"]
         if str(tp.get("network") or "").strip().lower() in NETWORK_MODES:   # spec 048: this team's MXC network
             pol["network"] = str(tp["network"]).strip().lower()
+        if isinstance(tp.get("root_labels"), dict):      # spec 051: the names members see for the team's locations
+            pol["root_labels"] = clean_root_labels(tp["root_labels"])
+    ov_labels = (user.get("policy_overrides") or {}).get("root_labels")
+    if isinstance(ov_labels, dict):
+        merged = dict(pol.get("root_labels") or {})
+        for k, v in clean_root_labels(ov_labels).items():   # hardening: the person's name for a folder replaces the
+            pk = _plain_path(k)                              # team's, also when written another way
+            for old in [x for x in merged if _plain_path(x) == pk]:
+                del merged[old]
+            merged[k] = v
+        pol["root_labels"] = merged
     for k, v in (user.get("policy_overrides") or {}).items():
         if k in DEFAULT_POLICY:
             # a switch is on only for a real true (an override stored as "false" or "off" is off; F-6 2026-11-25)
@@ -473,7 +487,8 @@ def check_session_choice(policy: dict, load_result: dict | None) -> None:
 def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set | None = None,
                   extension_items: set | None = None, command_items: set | None = None,
                   sandbox: bool | None = None, host_tool_items: dict | None = None,
-                  host_tools_reach: bool | None = None, sandbox_backend: str | None = None) -> list[dict]:
+                  host_tools_reach: bool | None = None, sandbox_backend: str | None = None,
+                  protected: list[str] | None = None) -> list[dict]:
     """What the admin should know about a team's experience (Experience page). level: err | warn | info.
     `provider_items`: the ids of the providers this team has as library items (None = not looked at);
     `extension_items`: the names of its extension items; `command_items`: those of them that start a program
@@ -538,14 +553,36 @@ def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set
                                              "allowed, otherwise the first allowed provider."})
     # Spec 047: a team folder or extra folder stored as a network (UNC) path before it was refused at save time.
     # It is left out of the members' folders (_split_roots) - it would be shown to them and unusable.
-    net = [str(r) for k in ("share_folder", "allowed_roots", "read_roots", "deny_roots")
-           for r in ([p.get(k)] if k == "share_folder" else (p.get(k) or []))
+    # Spec 051: a network LOCATION is fine (network_location_problem ""); the team's main folder stays local.
+    sf = p.get("share_folder")
+    if isinstance(sf, str) and is_unc_path(sf):
+        out.append({"level": "warn", "code": "network_folder", "text": (
+            f"The team folder '{sf}' is a network (UNC) path: the team's own folder must be on a local drive, so it is "
+            "left out of the members' folders. Use a local team folder and add the share as a team location.")})
+    net = [str(r) for k in ("allowed_roots", "read_roots", "deny_roots") for r in (p.get(k) or [])
            if isinstance(r, str) and network_folder_reason(r)]
     for r in dict.fromkeys(net):
         out.append({"level": "warn", "code": "network_folder", "text": (
-            f"The folder '{r}' is a network (UNC) path, which Goose Web cannot serve: the members cannot open "
-            "or write in it and it is left out of their folders. Choose a folder on a local drive (or map the "
-            "share to a drive letter).")})
+            f"The location '{r}' cannot be used: {network_location_problem(r)}. It is left out of the members' "
+            "folders.")})
+    shares = [str(r) for k in ("allowed_roots", "read_roots") for r in (p.get(k) or [])
+              if isinstance(r, str) and is_unc_path(r) and not network_folder_reason(r)]
+    # security round 2 (CWE-41): another share of a server that holds a protected folder may name that same folder -
+    # Goose Web cannot tell from here, so the administrator is told to check the share
+    for r in shares:
+        held = network_servers_holding_protected(r, protected or [])
+        if held:
+            out.append({"level": "warn", "code": "share_server_protected", "text": (
+                f"The location '{r}' is on the server that also holds a folder no team may reach "
+                f"({held[0]}{' and others' if len(held) > 1 else ''}: Goose Web's own data, a native Goose profile or "
+                "the AppData of the account Goose Web runs as). Make sure this share does not lead to that folder - "
+                "for example through another name for the same folder on that server.")})
+    if shares and sandbox_backend == "appcontainer":
+        out.append({"level": "warn", "code": "network_needs_mxc", "text": (
+            "Network locations need the MXC sandbox backend, but sandbox.backend is 'appcontainer' (or the fallback "
+            "is): the AppContainer backend cannot grant a share, so this team's agents cannot reach "
+            + ", ".join(shares[:3]) + (" ..." if len(shares) > 3 else "") +
+            ". The file browser still serves them.")})
     # Spec 048: denied folders (deny_roots) - a denied folder wins over every grant; one that lies inside no granted
     # folder does nothing, which is worth saying so the administrator knows it is not the restriction they think.
     denies = [r for r in (p.get("deny_roots") or []) if r and r != ANY and not network_folder_reason(r)]
@@ -608,21 +645,21 @@ def team_warnings(policy: dict, *, hints: int, members: int, provider_items: set
     if g["enabled"]:
         modes = p.get("allowed_modes") or []
         if ANY in modes or any(m in modes for m in UNGUARDED_MODES):
-            out.append({"level": "info", "text": "Prompt guard on: Auto and Smart approve are not available to "
+            out.append({"level": "info", "text": "Goose Web guard on: Auto and Smart approve are not available to "
                                                  "members (the guard sees tool calls only when Goose asks first)"
                                                  + ("; guarded auto approves calls that pass." if g["auto_approve"]
                                                     else ".")})
         if g["threshold"] is not None:
-            out.append({"level": "info", "text": f"Prompt guard: this team's classifier threshold is {g['threshold']} "
+            out.append({"level": "info", "text": f"Goose Web guard: this team's classifier threshold is {g['threshold']} "
                                                  "(instead of the global guard.threshold)."})
         if not g["rulesets"] and not g["check_input"]:
-            out.append({"level": "warn", "text": "Prompt guard on, but with no rule sets and no input check it only "
+            out.append({"level": "warn", "text": "Goose Web guard on, but with no rule sets and no input check it only "
                                                  "classifies tool-call arguments."})
         if p.get("allow_shell"):
-            out.append({"level": "warn", "text": "Prompt guard with shell on: sub-agents and recipe checks started "
+            out.append({"level": "warn", "text": "Goose Web guard with shell on: sub-agents and recipe checks started "
                                                  "through the shell extensions run tools the guard does not see."})
         if p.get("schedules"):
-            out.append({"level": "warn", "text": "Prompt guard: scheduled runs have nobody to ask, so their tool "
+            out.append({"level": "warn", "text": "Goose Web guard: scheduled runs have nobody to ask, so their tool "
                                                  "calls are not guarded. Turn off schedules for this team if that "
                                                  "matters."})
     return out
@@ -648,9 +685,12 @@ def path_too_long(path: Any) -> bool:
 
 def _real(p: str) -> str | None:
     """The path with every symlink / junction that exists resolved (None if it cannot be resolved, or is too long
-    to try: path_too_long)."""
+    to try: path_too_long). Spec 051: a network path is resolved only inside a known network location, bounded in
+    time (_real_unc) - never an SMB connection to a server an administrator did not configure (A-12)."""
     if path_too_long(p):
         return None
+    if is_unc_path(str(p or "")):
+        return _real_unc(str(p))
     try:
         p = os.path.normpath(os.path.realpath(os.path.expanduser(p)))
     except (OSError, ValueError, RuntimeError):
@@ -681,10 +721,18 @@ def has_agents_component(path: str, names: tuple[str, ...] = (AGENTS_DIR,)) -> b
     if path_too_long(path):
         return True
     cands = [str(path or "")]
-    try:
-        cands.append(os.path.realpath(cands[0]))
-    except (OSError, ValueError, RuntimeError):
-        return True
+    if is_unc_path(cands[0]):
+        # security round 1 (A-12, CWE-400): a network path is resolved only inside a known location, bounded in
+        # time and never on the event loop (_real -> _real_unc); not resolvable = refused (fail closed)
+        r = _real(cands[0])
+        if r is None:
+            return True
+        cands.append(r)
+    else:
+        try:
+            cands.append(os.path.realpath(cands[0]))
+        except (OSError, ValueError, RuntimeError):
+            return True
     for c in cands:
         rest = os.path.splitdrive(c)[1]
         if any(str(part).split(":", 1)[0].strip().rstrip(". ").lower() in names
@@ -742,6 +790,11 @@ def canonical_dir(p: Any) -> Any:
     not an existing absolute folder is left unchanged (the path checks refuse what they must)."""
     if not isinstance(p, str) or not p or "\x00" in p or path_too_long(p):
         return p
+    if os.name == "nt" and is_unc_path(p):
+        # Security round 1 (A-12, CWE-400): a network path is canonicalized as written - never opened before the
+        # checks: os.path.isdir of a path a member made up would connect to that server over SMB (and send the
+        # gateway account's credentials there), on the event loop. The path checks compare this canonical form.
+        return network_location(p) or p
     try:
         q = os.path.expanduser(p)
         if os.path.isabs(q) and os.path.isdir(q):
@@ -749,6 +802,18 @@ def canonical_dir(p: Any) -> Any:
     except (OSError, ValueError, RuntimeError):
         pass
     return p
+
+
+def touches_network(params: Any) -> bool:
+    """True when a folder of an ACP call (cwd, workingDir, additionalDirectories) is a network path as written - its
+    checks may then wait on SMB, so the caller runs check() in a worker thread (security round 1, CWE-400)."""
+    if not isinstance(params, dict):
+        return False
+    vals: list[Any] = [params.get("cwd"), params.get("workingDir")]
+    extra = params.get("additionalDirectories")
+    if isinstance(extra, list):
+        vals += extra[:MAX_EXTRA_DIRS + 1]      # a longer list is refused by check() before anything is resolved
+    return any(isinstance(v, str) and is_unc_path(v) for v in vals)
 
 
 def canonical_dirs(params: dict) -> None:
@@ -787,25 +852,70 @@ def roots_of(roots: Any) -> Roots:
     return Roots([r for r in (roots or []) if r and "\x00" not in r], deny)
 
 
-def _hits_deny(path: str, deny: list[str]) -> bool:
-    """True if `path` is, or lies inside, any denied folder (lexical form and with links resolved)."""
+_UNRESOLVED: Any = object()
+
+
+def _hits_deny(path: str, deny: list[str], lexical_unc: bool = False, resolved: Any = _UNRESOLVED) -> bool:
+    """True if `path` is, or lies inside, any denied folder (lexical form and with links resolved). `lexical_unc`
+    (spec 051): a network path the caller listed from the share itself (its names are the server's long names) is
+    compared as written - a listing of a share does not resolve every entry over SMB. `resolved`: the caller's own
+    resolution of `path` (_real), so it is resolved once. Security round 1 (CWE-636): a path that cannot be resolved
+    counts as denied while there is a deny list - it may be a denied folder under another name (an 8.3 alias)."""
     if not deny:
         return False
-    np, rp = _norm(path), _real(path)
+    np = _norm(path)
+    if lexical_unc and is_unc_path(str(path or "")):
+        rp = np
+    else:
+        rp = _real(path) if resolved is _UNRESOLVED else resolved
+        if rp is None:
+            return True
+    # loop 2 round 6 (CWE-41): by server identity also when the path RESOLVES into a share (a local folder holding a
+    # link into a network location), not only when the caller wrote a network path
+    net = is_unc_path(str(path or "")) or (rp is not None and is_unc_path(str(rp)))
     for d in deny:
         dn = _norm(d)
         if _within(np, dn):
             return True
-        dr = _real(d)
+        dr = _real_root(d)
         if rp is not None and dr is not None and _within(rp, dr):
+            return True
+        # security round 5 (CWE-41): a share deny written with another name of the path's server (an address, a
+        # short name) is the same folder - matched by server identity; an unknown address counts as the same server
+        # (deny wins). Asked only after the share and the folders below it already match (unc_contains).
+        if net and is_unc_path(str(d)) and ((is_unc_path(str(path)) and unc_contains(d, str(path))) or
+                                            (rp is not None and is_unc_path(str(rp)) and unc_contains(d, rp))):
             return True
     return False
 
 
+def listing_base(path: str) -> str | None:
+    """Security round 2 (CWE-41): the folder a SHARE listing compares its entries under - the listed network folder
+    resolved once (long names, canonical form; policy._real, so bounded and never on the event loop). The caller
+    joins each listed name to it. None when it cannot be resolved (the caller then lists nothing) or for a local
+    folder (its entries are resolved one by one, as before)."""
+    if not is_unc_path(str(path or "")):
+        return None
+    return _real(str(path))
+
+
 def deny_list(policy: dict) -> list[str]:
-    """The policy's deny_roots: absolute local folders, no "*", no network paths (spec 048)."""
-    return list(dict.fromkeys(str(r) for r in (policy or {}).get("deny_roots") or []
-                              if r and r != ANY and not is_unc_path(str(r))))
+    """The policy's deny_roots: absolute local folders and (spec 051) folders inside network locations, no "*".
+    Security round 2 (CWE-636): a network deny is kept in its lexical canonical form, whatever the cached "is this
+    another computer" answer says at the moment - a deny only takes access away, and dropping it would hand back
+    what the administrator denied."""
+    out: list[str] = []
+    for r in (policy or {}).get("deny_roots") or []:
+        if not r or r == ANY or not isinstance(r, str) or "\x00" in r:
+            continue
+        if is_unc_path(r):
+            canon = network_location(r)
+            if canon:
+                out.append(canon)
+            continue
+        if usable_root(r):
+            out.append(r)
+    return list(dict.fromkeys(out))
 
 
 def holds_deny(path: str, deny: list[str]) -> bool:
@@ -816,22 +926,31 @@ def holds_deny(path: str, deny: list[str]) -> bool:
     if not deny:
         return False
     np, rp = _norm(path), _real(path)
+    if rp is None:
+        return True        # security round 1 (CWE-636): unresolvable = it may be a denied folder by another name
+    net = is_unc_path(str(path or "")) or is_unc_path(str(rp))      # loop 2 round 6: resolving into a share too
     for d in deny:
         dn = _norm(d)
         if _within(np, dn) or _within(dn, np):
             return True
-        dr = _real(d)
+        dr = _real_root(d)
         if rp is not None and dr is not None and (_within(rp, dr) or _within(dr, rp)):
             return True
+        if net and is_unc_path(str(d)):      # security round 5 (CWE-41): by the share server's identity too
+            forms = [f for f in dict.fromkeys([str(path), str(rp)]) if is_unc_path(f)]
+            if any(unc_contains(d, f) or unc_contains(f, d) for f in forms):
+                return True
     return False
 
 
-def path_allowed(path: str, roots: list[str]) -> bool:
+def path_allowed(path: str, roots: list[str], protected: Any = None) -> bool:
     """True if `path` lies inside one of `roots` and inside none of their denied folders (spec 048: DENY WINS).
 
     Two checks must both pass (GW-19): the lexical one (normpath/abspath, so `..` cannot climb out) and the
     resolved one (os.path.realpath on the candidate and on every root, so a symlink or junction inside an
     allowed root that points elsewhere cannot be used to escape). `roots` may be a Roots (with its deny list).
+    `protected` (security round 2, CWE-41): folders a network path may not lie in (protected_folders) - compared
+    with the path as resolved too (long names, links of the share), by server identity.
     """
     if not path or "\x00" in path or path_too_long(path):
         return False
@@ -839,16 +958,31 @@ def path_allowed(path: str, roots: list[str]) -> bool:
         return False
     deny = list(getattr(roots, "deny", None) or [])      # before the filter below (a plain list would drop it)
     roots = [r for r in roots if r and "\x00" not in r]
-    np, rp = _norm(path), _real(path)
-    if rp is None:
-        return False
-    if _hits_deny(str(path), deny):
-        return False
+    np = _norm(path)
+    # Spec 051 (A-12): the lexical check FIRST - nothing outside the roots is ever resolved, so a network path the
+    # caller made up never makes the gateway open an SMB connection (and send its credentials) anywhere
     lexical = any(_within(np, _norm(r)) for r in roots)
     if not lexical:
         return False
+    rp = _real(path)
+    if rp is None:
+        return False
+    if _hits_deny(str(path), deny, resolved=rp):     # security round 1 (CWE-636): one resolution for both checks
+        return False
+    if protected and is_unc_path(rp) and network_overlaps_protected(rp, protected, contains=False):
+        return False                                  # security round 2 (CWE-41): an alias of a protected folder
+    if protected and is_unc_path(str(path)) and network_overlaps_protected(str(path), protected, contains=False):
+        return False
+    # security loop 4 round 4 (CWE-41): a network location is reached by its network spelling only. A path written
+    # as a local one (through a link into a share) may lie only in a root written as a local one: every share-only
+    # control - the share gate, the verified handles, the off-loop rule - is chosen by the path's spelling, so a
+    # local spelling must never be let into a network location. (A local root that itself resolves onto a share,
+    # such as a profiles root on a redirected drive, still holds its own paths.)
+    local = not is_unc_path(str(path))
     for r in roots:
-        rr = _real(r)
+        if local and is_unc_path(str(r)):
+            continue
+        rr = _real_root(r)
         if rr is not None and _within(rp, rr):
             return True
     return False
@@ -880,10 +1014,800 @@ NETWORK_FOLDER_REASON = ("a network (UNC) or device path: the file browser, the 
 
 def network_folder_reason(path: Any) -> str:
     """Spec 047: why a team's folder cannot be a network (UNC) or device path; "" = it is local (or empty).
-    The file API and the sandbox already refuse every UNC path (A-12, MX-6), so as a team folder it would be shown
-    to members and unusable by them: refused when it is set (folder_grant_problem), left out for a stored team
-    (_split_roots, Profiles.ensure_team_folder) and named on the team page (team_warnings)."""
-    return NETWORK_FOLDER_REASON if is_unc_path(str(path or "")) else ""
+    Spec 051: a team LOCATION (allowed_roots / read_roots / deny_roots) may be a network location on Windows
+    (network_location_problem); this reason now covers every other network or device path, and the team's main folder
+    (share_folder), which stays on a local drive."""
+    p = str(path or "")
+    return NETWORK_FOLDER_REASON if is_unc_path(p) and network_location_problem(p) else ""
+
+
+# ---------------------------------------------------------------------------------------------- network locations
+# Spec 051: a network share as a team location. Windows: a UNC path `\\server\share[\folder...]`, granted to the
+# members' MXC sandbox (spike 2026-12-23: MXC 1.0.1 honours read, write and denied grants on a share and keeps every
+# other share unreachable) and served by the file API inside it only (A-12 still holds for every other network
+# path). Linux: a mounted share is a local mount point - nothing here applies to it.
+NETWORK_SHARE_ROOT_MAX = 255
+_SERVER_RE = __import__("re").compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_\-]{0,62})(?:\.[A-Za-z0-9_\-]{1,63})*$")
+_BAD_NAME_CHARS = set('<>"|?*')
+_LOCAL_CACHE: dict[str, tuple[float, bool]] = {}
+_LOCAL_CACHE_SECONDS = 300.0
+
+
+def network_location(path: Any) -> str:
+    r"""The canonical form `\\server\share[\rest]` of a Windows UNC path given as `\\s\sh\...`, `//s/sh/...` or
+    `\\?\UNC\s\sh\...`; "" for anything else (a local path, a device path, no share, an empty component, Linux)."""
+    if os.name != "nt":
+        return ""
+    raw = str(path or "").strip()
+    if not is_unc_path(raw) or "\x00" in raw:
+        return ""
+    if raw.startswith("\\??\\"):
+        return ""            # security round 4: the NT namespace (\??\UNC\...) is a device form, never a location
+    s = raw.replace("/", "\\")
+    if s[:8].upper() == "\\\\?\\UNC\\":
+        s = "\\\\" + s[8:]
+    elif s[:4] in ("\\\\?\\", "\\\\.\\"):
+        return ""
+    parts = s[2:].split("\\")
+    if parts and parts[0] in ("?", ".", ".."):
+        return ""            # hardening: \\?\UNC\?\C:\... or \\?\UNC\.\pipe\... - a device form, never a location
+    while len(parts) > 2 and parts[-1] == "":
+        parts.pop()                          # a trailing separator
+    if len(parts) < 2 or any(p == "" for p in parts):
+        return ""
+    return "\\\\" + "\\".join(parts)
+
+
+_OWN_ID: list = []             # [(time, names, addresses)] of this computer, kept 5 minutes
+
+
+def _own_identity() -> tuple[set[str], set[str]]:
+    """This computer's names (localhost forms, COMPUTERNAME, host name, FQDN) and addresses - local lookups only,
+    kept for 5 minutes."""
+    import socket
+    import time as _t
+    if _OWN_ID and _t.monotonic() - _OWN_ID[0][0] < _LOCAL_CACHE_SECONDS:
+        return _OWN_ID[0][1], _OWN_ID[0][2]
+    names = {"localhost", "localhost.localdomain", ".", "loopback"}
+    for n in (os.environ.get("COMPUTERNAME"), socket.gethostname()):
+        if n:
+            names.update({n.lower(), n.lower().split(".")[0]})
+    try:
+        names.add(socket.getfqdn().lower())
+    except OSError:
+        pass
+    own: set[str] = set()
+    try:
+        for fam, _, _, _, sa in socket.getaddrinfo(socket.gethostname(), None):
+            own.add(sa[0].split("%")[0])
+    except OSError:
+        pass
+    _OWN_ID[:] = [(_t.monotonic(), names, own)]
+    return names, own
+
+
+def _is_this_computer(server: str, fresh: bool = False) -> bool:
+    """True when `server` names this computer: localhost, `.`, a loopback / unspecified address, one of this
+    computer's names or addresses, or a name that resolves to one of them. A name that cannot be resolved counts
+    as this computer (it cannot be shown not to be). Cached for 5 minutes; `fresh` (a save) asks again.
+    Security round 1 (CWE-400): a host name is never looked up on the event loop - there the last answer counts (none
+    yet = this computer: the location is refused until the background lookup has answered). Names of this computer
+    and address literals need no lookup and are decided at once."""
+    import ipaddress
+    import time as _t
+    key = server.lower().rstrip(".")
+    hit = _LOCAL_CACHE.get(key)
+    if hit and not fresh and _t.monotonic() - hit[0] < _LOCAL_CACHE_SECONDS:
+        return hit[1]
+    names, own = _own_identity()
+
+    def local_addr(a: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(a.split("%")[0])
+        except ValueError:
+            return True
+        return ip.is_loopback or ip.is_unspecified or ip.is_link_local or str(ip) in own
+
+    # any name whose first label is this computer's name counts as this computer (gw-host.lan, gw-host.<tailnet>);
+    # another computer that happens to share the short name is refused too - failing closed
+    result = key in names or key.split(".")[0] in names
+    if not result:
+        try:
+            ipaddress.ip_address(key)
+            result = local_addr(key)
+        except ValueError:
+            if not fresh and on_event_loop():
+                _in_background(("local", key), _is_this_computer, server, True)
+                return hit[1] if hit else True
+            try:
+                infos = _resolve(key)
+                result = (not infos) or any(local_addr(a) for a in infos)
+            except OSError:
+                result = True
+    if len(_LOCAL_CACHE) > 512:
+        _LOCAL_CACHE.clear()
+    _LOCAL_CACHE[key] = (_t.monotonic(), result)
+    return result
+
+
+def _resolve(name: str, budget: float = 3.0) -> list[str]:
+    """The addresses `name` resolves to, within `budget` seconds (OSError when it takes longer or fails)."""
+    import concurrent.futures
+    import socket
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = ex.submit(socket.getaddrinfo, name, None)
+        try:
+            infos = fut.result(timeout=budget)
+        except concurrent.futures.TimeoutError:
+            raise OSError(f"{name} did not resolve within {budget:.0f} s")
+    finally:
+        ex.shutdown(wait=False)
+    return sorted({sa[0] for *_, sa in infos})
+
+
+def network_location_problem(path: Any, fresh: bool = False) -> str:
+    r"""Spec 051 FR-009: "" when `path` may be a team's network location, else why not (one sentence fragment).
+    Windows only - on Linux a share is mounted and its mount point is a local folder. Refused: device paths
+    (`\\.\`, `\\?\` other than UNC), a server name that is not a plain host name or IPv4 address (WebDAV forms such as
+    `server@SSL`, IPv6 literal names), this computer under any name or address, administrative shares (any share
+    ending in `$`), `.` / `..` components, `:` and the characters Windows forbids in a name, components ending in a
+    space or a dot. `fresh`: resolve the server name again (a save), else a 5-minute cache answers."""
+    if os.name != "nt":
+        return ("a network (UNC) path: on Linux, mount the share (for example with CIFS or NFS) and add its mount "
+                "point as the location")
+    raw = str(path or "").strip()
+    if not raw or "\x00" in raw:
+        return "the folder is empty"
+    s = raw.replace("/", "\\")
+    if s[:4] == "\\\\.\\" or (s[:4] == "\\\\?\\" and s[4:8].upper() != "UNC\\"):
+        return "device paths are not allowed"
+    canon = network_location(raw)
+    if not canon:
+        return "not a network location of the form \\\\server\\share or \\\\server\\share\\folder"
+    if len(canon) > NETWORK_SHARE_ROOT_MAX * 8 or path_too_long(canon):
+        return "the path is too long"
+    parts = canon[2:].split("\\")
+    server, share = parts[0], parts[1]
+    if not _SERVER_RE.fullmatch(server):
+        return f"'{server[:60]}' is not a server name (use the computer's name or IPv4 address)"
+    for p in parts:
+        if p in (".", ".."):
+            return "the path contains '.' or '..'"
+        if ":" in p or any(ch in _BAD_NAME_CHARS or ord(ch) < 32 for ch in p):
+            return "the path contains a character Windows does not allow in a name"
+        if p != p.rstrip(" ."):
+            return "a part of the path ends with a space or a dot"
+    if share.endswith("$"):
+        return "administrative shares (C$, ADMIN$, IPC$ and every share ending in $) are not allowed"
+    if _is_this_computer(server, fresh=fresh):
+        return (f"'{server}' is this computer (or cannot be resolved): a share of this computer is another name for "
+                "one of its own folders - add the local folder instead")
+    return ""
+
+
+ROOT_LABEL_MAX = 60
+UNC_CWD_REASON = ("a network location cannot be a chat's working folder on Windows (its command shell cannot work in a "
+                  "network folder): start the chat in your workspace or the team folder and use the share by its path")
+
+
+def clean_root_labels(labels: Any, folders: list[str] | None = None) -> dict[str, str]:
+    """Spec 051 FR-010: {folder: name members see}. Names are 1-60 printable characters (collapsed whitespace);
+    folders are kept in their stored form (a network location canonical). `folders` given: only labels of those
+    folders are kept (a save drops the label of a removed folder)."""
+    if not isinstance(labels, dict):
+        return {}
+    want = {_plain_path(network_location(f) or f) for f in folders} if folders is not None else None
+    out: dict[str, str] = {}
+    for k, v in list(labels.items())[:200]:
+        if not isinstance(k, str) or not isinstance(v, str) or "\x00" in k:
+            continue
+        name = " ".join("".join(ch for ch in v if ch.isprintable()).split())[:ROOT_LABEL_MAX].strip()
+        key = network_location(k.strip()) or k.strip()
+        if not name or not key or (want is not None and _plain_path(key) not in want):
+            continue
+        pk = _plain_path(key)                # hardening: one name per folder, whichever way it is written
+        for old in [x for x in out if _plain_path(x) == pk]:
+            del out[old]
+        out[key] = name
+    return out
+
+
+def root_label(labels: Any, folder: str) -> str:
+    """The name of `folder` in `labels` (compared the way folders are), or ""."""
+    if not isinstance(labels, dict) or not folder:
+        return ""
+    f = _plain_path(network_location(folder) or folder)
+    for k, v in labels.items():
+        if isinstance(k, str) and isinstance(v, str) and _plain_path(network_location(k) or k) == f:
+            return v
+    return ""
+
+
+def usable_root(path: Any) -> bool:
+    """Spec 051: may this configured folder be one of a member's folders? A local absolute path, or (Windows) an
+    allowed network location. Every site that used to drop network paths asks this."""
+    p = str(path or "").strip()
+    if not p or p == ANY or "\x00" in p:
+        return False
+    if is_unc_path(p):
+        return not network_location_problem(p)
+    return True
+
+
+# Spec 051, A-12: the network locations administrators configured (canonical, case-folded). A network path is ever
+# resolved - and so an SMB connection ever opened - only when it lies inside one of them. Filled by _split_roots and
+# Ctx.network_roots from the stored policies; never from what a member sends.
+_KNOWN_NET_ROOTS: set[str] = set()
+_UNC_REACH: dict[str, tuple[float, bool]] = {}
+UNC_REACH_SECONDS = 30.0       # how long "the server answers / does not answer" is remembered
+UNC_CONNECT_SECONDS = 1.5      # TCP connect to SMB (445, then 139) and the name lookup, each
+UNC_RESOLVE_SECONDS = 5.0      # realpath of a path inside a reachable share
+_UNC_POOL = None
+UNC_POOL_SIZE = 16             # share resolutions at a time in all (security round 2) ...
+UNC_INFLIGHT_PER_SERVER = 4    # ... and per server: a stalled server never holds the whole pool
+UNC_RESOLVE_PARTS = 64         # levels below the share a path may have to be resolved (a deeper one is refused)
+_UNC_INFLIGHT: dict[str, int] = {}
+_UNC_LOCK = __import__("threading").Lock()
+
+
+def register_network_roots(roots: Any) -> None:
+    """Remember the network locations of a stored policy (configured by an administrator)."""
+    for r in roots or []:
+        canon = network_location(r) if isinstance(r, str) else ""
+        if canon and not network_location_problem(canon):
+            if len(_KNOWN_NET_ROOTS) > 4096:
+                _KNOWN_NET_ROOTS.clear()
+            _KNOWN_NET_ROOTS.add(_plain_path(canon))
+
+
+def _known_location(canon: str) -> bool:
+    c = _plain_path(canon)
+    return any(_within(c, r) for r in _KNOWN_NET_ROOTS)
+
+
+UNC_PROBE_BUDGET = 3.0         # one reachability probe in all: the name lookup and every connect (security round 1)
+_UNC_PROBE_LOCKS: dict[str, Any] = {}
+_NET_BG = None                 # the background thread that asks again for the event loop (never the loop itself)
+_NET_BG_PENDING: set[Any] = set()
+
+
+def on_event_loop() -> bool:
+    """Security round 1 (CWE-400): True on a thread that runs an asyncio event loop - the gateway's request loop,
+    where a network wait would stall every user. Request handlers check network paths in a worker thread
+    (asyncio.to_thread); on the loop itself the network steps answer from what is already known and fail closed."""
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+async def off_loop_for_network(fn: Any, *args: Any, **kw: Any) -> Any:
+    """fn(*args, **kw) for a request handler - in a worker thread when an argument is a path on a share (its file
+    system calls and checks wait on SMB: security round 1, CWE-400), else inline as before."""
+    if any(isinstance(a, (str, os.PathLike)) and is_unc_path(str(a)) for a in (*args, *kw.values())):
+        import asyncio
+        return await asyncio.to_thread(fn, *args, **kw)
+    return fn(*args, **kw)
+
+
+def _in_background(key: Any, fn: Any, *args: Any) -> None:
+    """Run fn(*args) once in the background network thread (a second ask for the same key while one runs is
+    dropped). Used only to refresh a cached network answer for the event loop."""
+    global _NET_BG
+    import concurrent.futures
+    if key in _NET_BG_PENDING:
+        return
+    if _NET_BG is None:
+        _NET_BG = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="gw-net")
+    if len(_NET_BG_PENDING) > 256:
+        return
+    _NET_BG_PENDING.add(key)
+
+    def run() -> None:
+        try:
+            fn(*args)
+        except Exception:
+            pass
+        finally:
+            _NET_BG_PENDING.discard(key)
+    try:
+        _NET_BG.submit(run)
+    except RuntimeError:           # shutting down
+        _NET_BG_PENDING.discard(key)
+
+
+def unc_reachable(path: Any) -> bool:
+    """Spec 051: does the server of this KNOWN network location answer on SMB (TCP 445, else 139)? Asked at most
+    every 30 s per server, once at a time (one probe per server; the others wait for its answer), in at most
+    UNC_PROBE_BUDGET seconds in all. Security round 1 (CWE-400): never on the event loop - there it answers from the
+    last probe (no probe yet = not reachable) while the background thread asks again."""
+    canon = network_location(path)
+    if not canon or not _known_location(canon):
+        return False
+    server = canon[2:].split("\\")[0].lower()
+    hit = _UNC_REACH.get(server)
+    import time as _t
+    if hit and _t.monotonic() - hit[0] < UNC_REACH_SECONDS:
+        return hit[1]
+    if on_event_loop():
+        _in_background(("reach", server), _probe_server, server)
+        return bool(hit and hit[1])
+    return _probe_server(server)
+
+
+def _probe_server(server: str) -> bool:
+    """One bounded SMB reachability probe of `server` (a known location's server), its answer kept 30 s."""
+    import socket
+    import threading
+    import time as _t
+    if len(_UNC_PROBE_LOCKS) > 512:
+        _UNC_PROBE_LOCKS.clear()
+    lock = _UNC_PROBE_LOCKS.setdefault(server, threading.Lock())
+    if not lock.acquire(timeout=UNC_PROBE_BUDGET + 1.0):
+        hit = _UNC_REACH.get(server)            # another probe of this server is still running: its last answer
+        return bool(hit and hit[1])
+    try:
+        hit = _UNC_REACH.get(server)
+        if hit and _t.monotonic() - hit[0] < UNC_REACH_SECONDS:
+            return hit[1]                       # answered while this one waited
+        deadline = _t.monotonic() + UNC_PROBE_BUDGET
+        ok = False
+        try:
+            for addr in _resolve(server, budget=min(UNC_CONNECT_SECONDS, UNC_PROBE_BUDGET))[:3]:
+                for port in (445, 139):
+                    left = deadline - _t.monotonic()
+                    if left <= 0.05:
+                        break
+                    try:
+                        with socket.create_connection((addr, port), timeout=min(UNC_CONNECT_SECONDS, left)):
+                            ok = True
+                            break
+                    except OSError:
+                        continue
+                if ok or deadline - _t.monotonic() <= 0.05:
+                    break
+        except OSError:
+            ok = False
+        if len(_UNC_REACH) > 512:
+            _UNC_REACH.clear()
+        _UNC_REACH[server] = (_t.monotonic(), ok)
+        return ok
+    finally:
+        lock.release()
+
+
+def _real_unc(p: str) -> str | None:
+    """A network path resolved (long names, links of the share) - only inside a known network location whose
+    server answers, within UNC_RESOLVE_SECONDS, and only when it stays on the same server and share (a DFS link or
+    a redirect elsewhere is refused). None otherwise: the caller refuses the path."""
+    global _UNC_POOL
+    canon = network_location(p)
+    # the known-location gate FIRST: a path outside every configured location is refused before any name lookup
+    if not canon or not _known_location(canon):
+        return None
+    if on_event_loop():
+        # security round 1 (CWE-400): resolving waits on SMB - the request handlers check network paths in a worker
+        # thread; reaching this on the event loop is a missed call site, refused (fail closed) rather than stalling
+        log.warning("policy: a network path was to be resolved on the event loop; refused (%s)", canon[:200])
+        return None
+    if network_location_problem(canon) or not unc_reachable(canon):
+        return None
+    parts = canon[2:].split("\\")
+    if len(parts) > UNC_RESOLVE_PARTS + 2:
+        return None          # security round 2 (CWE-770): deeper than any real share folder - not walked over SMB
+    server = parts[0].lower()
+    import concurrent.futures
+    import time as _t
+    with _UNC_LOCK:
+        # security round 2 (CWE-770): a server that is slow to answer holds at most UNC_INFLIGHT_PER_SERVER workers
+        # and the pool at most UNC_POOL_SIZE resolutions; beyond that a path is refused at once - nothing queues
+        busy = _UNC_INFLIGHT.get(server, 0)
+        if busy >= UNC_INFLIGHT_PER_SERVER or sum(_UNC_INFLIGHT.values()) >= UNC_POOL_SIZE:
+            return None
+        _UNC_INFLIGHT[server] = busy + 1
+        if _UNC_POOL is None:
+            _UNC_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=UNC_POOL_SIZE, thread_name_prefix="gw-unc")
+
+    def resolve() -> str:
+        try:
+            return os.path.realpath(canon)
+        finally:
+            with _UNC_LOCK:
+                left = _UNC_INFLIGHT.get(server, 1) - 1
+                if left > 0:
+                    _UNC_INFLIGHT[server] = left
+                else:
+                    _UNC_INFLIGHT.pop(server, None)
+    try:
+        fut = _UNC_POOL.submit(resolve)
+    except RuntimeError:          # shutting down
+        with _UNC_LOCK:
+            _UNC_INFLIGHT.pop(server, None)
+        return None
+    try:
+        r = fut.result(timeout=UNC_RESOLVE_SECONDS)
+    except concurrent.futures.TimeoutError:
+        # the server accepted the connection but does not answer: not reachable for the next UNC_REACH_SECONDS, so
+        # the request's other paths (and everyone else's on this server) are refused at once instead of waiting
+        _UNC_REACH[server] = (_t.monotonic(), False)
+        return None
+    except Exception:
+        return None
+    r = os.path.normpath(str(r))
+    if r[:8].upper() == "\\\\?\\UNC\\":
+        r = "\\\\" + r[8:]
+    if not is_unc_path(r) or _plain_path(r).split("\\")[2:4] != _plain_path(canon).split("\\")[2:4]:
+        return None
+    return r.lower() if sys.platform == "win32" else r
+
+
+def _real_root(p: str) -> str | None:
+    """A CONFIGURED folder (a root, a denied folder) as it resolves - lexically for a network location (spec 051:
+    comparing folders never opens an SMB connection; the path being accessed is still resolved with _real, so an 8.3
+    or other alias of a denied folder on a share resolves to its long name before it is compared)."""
+    if is_unc_path(str(p or "")):
+        canon = network_location(p)
+        return _plain_path(canon) if canon else None
+    return _real(p)
+
+
+_PROTECTED_NET: dict[tuple, tuple[float, list[str], bool]] = {}
+PROTECTED_ON_SHARE = ("a protected folder is on this share at or below this folder, or the folder lies inside one "
+                      "(Goose Web's system or profiles folder, a native Goose profile, Goose Web's install or the "
+                      "account Goose Web runs as)")
+_SERVER_ADDRS: dict[str, tuple[float, frozenset]] = {}
+SERVER_ADDRS_FAILED_SECONDS = 30.0
+PROTECTED_RESOLVE_SECONDS = 3.0
+
+
+def _server_addrs(server: str) -> frozenset:
+    """Security round 2 (CWE-41): the addresses a server name stands for (an address literal: itself), kept 5
+    minutes; empty when unknown. Never looked up on the event loop - there the last answer counts while the
+    background thread asks."""
+    import ipaddress
+    import time as _t
+    key = str(server or "").lower().rstrip(".")
+    try:
+        return frozenset({str(ipaddress.ip_address(key))})
+    except ValueError:
+        pass
+    hit = _SERVER_ADDRS.get(key)
+    # security round 3: a failed lookup is no known answer - kept only briefly (it counts as "unknown", which
+    # same_server treats as the same server), so a name server that answers again is asked again soon
+    if hit and _t.monotonic() - hit[0] < (_LOCAL_CACHE_SECONDS if hit[1] else SERVER_ADDRS_FAILED_SECONDS):
+        return hit[1]
+    if on_event_loop():
+        _in_background(("addrs", key), _server_addrs_fresh, key)
+        return hit[1] if hit else frozenset()
+    return _server_addrs_fresh(key)
+
+
+def _server_addrs_fresh(key: str) -> frozenset:
+    import time as _t
+    try:
+        addrs = frozenset(a.split("%")[0] for a in _resolve(key, budget=UNC_CONNECT_SECONDS))
+    except OSError:
+        addrs = frozenset()
+    if len(_SERVER_ADDRS) > 512:
+        _SERVER_ADDRS.clear()
+    _SERVER_ADDRS[key] = (_t.monotonic(), addrs)
+    return addrs
+
+
+def same_server(a: str, b: str, unknown_is_same: bool = True) -> bool:
+    """Security round 2 (CWE-41): do two server names stand for the same computer? The same name; one name's first
+    label equal to the other (fs and fs.corp.local - counted as the same, failing closed, as _is_this_computer does);
+    or address sets that meet (an IP address for a name, two names of one server)."""
+    import ipaddress
+    a, b = str(a or "").lower().rstrip("."), str(b or "").lower().rstrip(".")
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+
+    def literal(x: str) -> bool:
+        try:
+            ipaddress.ip_address(x)
+            return True
+        except ValueError:
+            return False
+    if not literal(a) and not literal(b) and a.split(".")[0] == b.split(".")[0]:
+        return True              # two names of one host: fs and fs.corp.local (fails closed for look-alikes)
+    aa, bb = _server_addrs(a), _server_addrs(b)
+    if not aa or not bb:
+        # security round 3 (CWE-636): a server whose addresses are not known (the lookup failed, timed out or has not
+        # answered yet) counts as the same server - failing closed, as _is_this_computer does. Callers ask only after
+        # the share names already match, so this refuses a location only when it might expose a protected folder.
+        # `unknown_is_same` False: an admin-page warning, which only a known match should raise.
+        return unknown_is_same
+    return bool(aa & bb)
+
+
+def _unc_parts(canon_plain: str) -> tuple[str, str, str]:
+    """(server, share, rest) of a network form in _plain_path form; rest is '' or the folders below the share, each
+    after a backslash."""
+    parts = canon_plain[2:].split("\\")
+    return parts[0], parts[1] if len(parts) > 1 else "", ("\\" + "\\".join(parts[2:])) if len(parts) > 2 else ""
+
+
+DFS_NAMESPACE = "a DFS namespace"     # resolve_location_unc's place for a location on a DFS namespace share
+
+
+def _realpath_and_physical(canon: str, dfs: bool = False) -> str:
+    """os.path.realpath - and then, on Windows, for a network result, where it PHYSICALLY is: the resolved place
+    opened through a handle and asked for its physical network name (winshare.physical_path). Security loop 2
+    (CWE-367, DFS): GetFinalPathNameByHandleW, and so realpath, may give a DFS namespace path instead of its target;
+    a physical place on another server or share is returned instead, so the caller sees where the location leads.
+    `dfs` (a location): a share that is part of a DFS namespace gives DFS_NAMESPACE - its links can refer anywhere
+    (loop 2 round 2, CWE-59: the sandbox would follow them). Raises OSError when a network place's physical place,
+    or with `dfs` whether its share is a DFS namespace, cannot be told (the caller then refuses)."""
+    r = str(os.path.realpath(canon))
+    if r[:8].upper() == "\\\\?\\UNC\\":
+        r = "\\\\" + r[8:]
+    if os.name != "nt" or not network_location(r):
+        return r
+    from . import winshare
+    q = r
+    while True:          # the deepest part that exists (only its server and share are compared)
+        try:
+            h = winshare.open_verified(q, expect=lambda fp: True, directory=None)
+            break
+        except FileNotFoundError:
+            up = os.path.dirname(q)
+            if up == q or not network_location(up):
+                raise
+            q = up
+    with winshare.held(h):
+        phys = winshare.physical_path(h)
+        on_dfs = winshare.share_is_dfs(h) if dfs else False
+    if not phys or not network_location(phys):
+        raise OSError("the physical place of the network location cannot be told")
+    if on_dfs is None:
+        raise OSError("whether the share is a DFS namespace cannot be told (no SMB 2/3 details)")
+    if on_dfs:
+        return DFS_NAMESPACE
+    if _plain_path(phys).split("\\")[2:4] != _plain_path(r).split("\\")[2:4]:
+        return phys
+    return r
+
+
+def _bounded_realpath(canon: str, seconds: float, physical: bool = False, dfs: bool = False) -> tuple[str, bool]:
+    """(the realpath of a network path, True) within `seconds`, or ('', False) when it failed or took longer. In a
+    thread of its own, so a share that does not answer costs at most `seconds` here. `physical`: also where it
+    physically is, `dfs`: and whether its share is a DFS namespace (_realpath_and_physical)."""
+    import concurrent.futures
+    import functools
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="gw-resolve")
+    fn = functools.partial(_realpath_and_physical, dfs=dfs) if physical else os.path.realpath
+    try:
+        r = str(ex.submit(fn, canon).result(timeout=seconds))
+    except Exception:
+        return "", False
+    finally:
+        ex.shutdown(wait=False)
+    if r[:8].upper() == "\\\\?\\UNC\\":
+        r = "\\\\" + r[8:]
+    return r, True
+
+
+def _resolve_protected_unc(canon: str) -> tuple[str, bool]:
+    """A protected folder's network form resolved (a DFS namespace path gives its target, links of the share are
+    followed) - bounded. (the resolved network form or '' when it is not a network path, True) or ('', False) when
+    the resolution failed or timed out (security round 4: then the forms are incomplete). Protected folders are the
+    administrator's own configuration: resolving them opens no connection a member chose."""
+    r, ok = _bounded_realpath(canon, PROTECTED_RESOLVE_SECONDS)
+    if not ok:
+        return "", False
+    return (network_location(r) if is_unc_path(r) else ""), True
+
+
+def _protected_forms(key: tuple, resolve: bool) -> tuple[list[str], bool]:
+    """(network forms, complete). `complete` is False when a resolution failed or timed out, or when nothing could
+    be resolved here (the event loop): the forms may then miss a folder's real place (security round 4)."""
+    out: list[str] = []
+    complete = resolve
+    for f in key:
+        if "\x00" in f or path_too_long(f):
+            continue
+        if is_unc_path(f):
+            canon = network_location(f)
+            out.append(_plain_path(canon or f))
+            if resolve and canon:
+                r, ok = _resolve_protected_unc(canon)
+                if not ok:
+                    complete = False
+                elif r:
+                    out.append(_plain_path(r))
+                    complete = _add_physical(out, r) and complete
+            continue
+        if not resolve:
+            continue          # a local folder's network form (a mapped drive, a link) needs realpath: off the loop
+        try:
+            r = str(os.path.realpath(os.path.expanduser(f)))
+        except (OSError, ValueError, RuntimeError):
+            complete = False
+            continue
+        if r[:8].upper() == "\\\\?\\UNC\\":
+            r = "\\\\" + r[8:]
+        if is_unc_path(r):
+            out.append(_plain_path(network_location(r) or r))
+            if network_location(r):
+                complete = _add_physical(out, network_location(r)) and complete
+    return list(dict.fromkeys(out)), complete
+
+
+def _add_physical(out: list[str], r: str) -> bool:
+    """Security loop 2 round 2 (CWE-41): a protected folder's network form `r` is compared where it PHYSICALLY is too
+    - reached through a DFS namespace, its target share (_realpath_and_physical) - so a location on that target is
+    refused like one on the namespace path. False (the forms are incomplete) when that cannot be told in time."""
+    p, ok = _bounded_realpath(r, PROTECTED_RESOLVE_SECONDS, physical=True)
+    if not ok:
+        return False
+    canon = network_location(p)
+    if canon and _plain_path(canon) != _plain_path(r):
+        out.append(_plain_path(canon))
+    return True
+
+
+PROTECTED_INCOMPLETE_SECONDS = 10.0
+
+
+def _protected_state(folders: Any) -> tuple[list[str], bool]:
+    """(the network forms of the protected folders, complete) - see protected_network_forms. A complete answer is
+    kept a minute, an incomplete one (a resolution failed or timed out) only PROTECTED_INCOMPLETE_SECONDS."""
+    import time as _t
+    key = tuple(sorted({str(f) for f in (folders or []) if f}))
+    hit = _PROTECTED_NET.get(key)
+    if hit and _t.monotonic() - hit[0] < (60.0 if hit[2] else PROTECTED_INCOMPLETE_SECONDS):
+        return hit[1], hit[2]
+    if on_event_loop():
+        _in_background(("protected", key), _protected_forms_store, key)
+        if hit:
+            return hit[1], hit[2]
+        return _protected_forms(key, resolve=False)
+    return _protected_forms_store(key)
+
+
+def protected_network_forms(folders: Any) -> list[str]:
+    r"""Security round 1 (C-11 / A-6 on shares, CWE-284): the network forms of protected folders, in _plain_path form -
+    each one written as a network path (\\server\share\...) and, security round 2 (CWE-41), its resolved form (a DFS
+    namespace path gives its target), and each local one whose links resolve to a share (a mapped drive, a
+    redirected AppData, a symbolic link). On the event loop nothing is resolved: the last answer, or the forms as
+    written while the background thread resolves them. Whether the answer is complete: _protected_state."""
+    return _protected_state(folders)[0]
+
+
+def _protected_forms_store(key: tuple) -> tuple[list[str], bool]:
+    import time as _t
+    out, complete = _protected_forms(key, resolve=True)
+    if len(_PROTECTED_NET) > 64:
+        _PROTECTED_NET.clear()
+    _PROTECTED_NET[key] = (_t.monotonic(), out, complete)
+    return out, complete
+
+
+def unc_contains(root: Any, path: Any, unknown_is_same: bool = True) -> bool:
+    """Security round 4 (CWE-41): is the network path `path` the network folder `root` or inside it - the share and
+    the folders below it as written (case-folded), the servers by identity (same_server: names, first labels,
+    addresses; an unknown address counts as the same server unless `unknown_is_same` is False)?"""
+    a, b = network_location(root), network_location(path)
+    if not a or not b:
+        return False
+    rs, rsh, rrest = _unc_parts(_plain_path(a))
+    ps, psh, prest = _unc_parts(_plain_path(b))
+    if rsh != psh:
+        return False
+    r, q = "\\\\x\\" + rsh + rrest, "\\\\x\\" + psh + prest
+    return (q == r or _within(q, r)) and same_server(rs, ps, unknown_is_same=unknown_is_same)
+
+
+_LOCATION_REAL: dict[str, tuple[float, str, bool]] = {}
+LOCATION_RESOLVE_SECONDS = 3.0
+
+
+def resolve_location_unc(canon: str) -> tuple[str, bool]:
+    """Security round 4 (CWE-41): a network LOCATION resolved - where it really leads (a DFS namespace path gives its
+    target) - bounded, kept a minute (a failure 10 s). (resolved network form, True) - a place that is no network
+    location as it is (it leads elsewhere) - or ('', False) when it failed, timed out or was asked on the event loop.
+    Only for a location an administrator configured (A-12)."""
+    import time as _t
+    c = network_location(canon)
+    if not c:
+        return "", False
+    key = _plain_path(c)
+    hit = _LOCATION_REAL.get(key)
+    if hit and _t.monotonic() - hit[0] < (60.0 if hit[2] else PROTECTED_INCOMPLETE_SECONDS):
+        return hit[1], hit[2]
+    if on_event_loop():
+        return "", False
+    # security loop 2: where it PHYSICALLY leads too (a DFS namespace path's target; _realpath_and_physical), and
+    # round 2: a share that is a DFS namespace gives DFS_NAMESPACE (it leads elsewhere: its links refer anywhere)
+    r, ok = _bounded_realpath(c, LOCATION_RESOLVE_SECONDS, physical=True, dfs=True)
+    if ok:
+        # security loop 2 (CWE-59): a place that is no network location (a local folder through a link on the share,
+        # a device form) is reported as it is - it leads elsewhere - never dropped as "nothing to compare"
+        r = (network_location(r) if is_unc_path(r) else "") or r
+    else:
+        r = ""
+    if len(_LOCATION_REAL) > 512:
+        _LOCATION_REAL.clear()
+    _LOCATION_REAL[key] = (_t.monotonic(), r, ok)
+    return r, ok
+
+
+def location_leads_elsewhere(canon: str, resolved: str) -> bool:
+    """True when a network location resolves to another server or share than it names (a DFS link, a redirect) -
+    as policy._real_unc refuses such a path in the file API."""
+    a, b = network_location(canon), network_location(resolved)
+    if not a or not b:
+        return bool(resolved) and not b
+    return _plain_path(a).split("\\")[2:4] != _plain_path(b).split("\\")[2:4]
+
+
+def network_overlaps_protected(path: Any, folders: Any, contains: bool = True, inside: bool = True) -> bool:
+    """True when the network path `path` is the network form of a protected folder, or lies inside one (`inside`),
+    or holds one (`contains`: a grant of a parent folder hands over everything below it). Security round 2
+    (CWE-41): the servers are compared by identity (same_server: names, first labels, addresses), the share and the
+    folders below it as written (case-folded)."""
+    canon = network_location(path)
+    if not canon:
+        return False
+    forms, complete = _protected_state(folders)
+    if not complete:
+        # security round 4 (CWE-636): a protected folder's real place is not known (its resolution failed or timed
+        # out, or it cannot be resolved here): any network location may expose it - refused until it is known
+        return True
+    cs, csh, crest = _unc_parts(_plain_path(canon))
+    for p in forms:
+        ps, psh, prest = _unc_parts(p)
+        if csh != psh or not same_server(cs, ps):
+            continue
+        c, q = "\\\\x\\" + csh + crest, "\\\\x\\" + psh + prest       # one server name for the comparison
+        if c == q or (inside and _within(c, q)) or (contains and _within(q, c)):
+            return True
+    return False
+
+
+def network_servers_holding_protected(path: Any, folders: Any) -> list[str]:
+    """Security round 2: the protected network forms on the same SERVER as the network location `path`, on another
+    share - another share of that server can name the same folder (the admin page warns)."""
+    canon = network_location(path)
+    if not canon:
+        return []
+    cs, csh, _ = _unc_parts(_plain_path(canon))
+    return [p for p in protected_network_forms(folders)
+            if _unc_parts(p)[1] != csh and same_server(cs, _unc_parts(p)[0], unknown_is_same=False)]
+
+
+def protected_folders(*, profiles_root: str = "", system_dir: str = "", native_roots: Any = ()) -> list[str]:
+    """The folders no team location may be, lie inside or hold (network_overlaps_protected): Goose Web's system and
+    profiles folders, the native Goose roots (with %APPDATA%\\Block\\goose), the AppData folders of the account Goose
+    Web runs as and Goose Web's install. Home folders are home_folders: only the folder itself and its parents."""
+    env = os.environ
+    out = [profiles_root, system_dir, *[str(n) for n in (native_roots or []) if n]]
+    if env.get("APPDATA"):
+        out += [os.path.join(env["APPDATA"], "Block", "goose"), env["APPDATA"]]
+    if env.get("LOCALAPPDATA"):
+        out.append(env["LOCALAPPDATA"])
+    out.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))     # the Goose Web install
+    return [str(x) for x in out if x]
+
+
+def home_folders(own_home: str = "") -> list[str]:
+    """The profile folder of the account Goose Web runs as (and `own_home`): a location may lie inside it (as a local
+    one may - except AppData, in protected_folders) but may not be it or a folder above it."""
+    return [x for x in (os.path.expanduser("~"), own_home) if x]
+
+
+def network_location_protected(path: Any, *, profiles_root: str = "", system_dir: str = "", native_roots: Any = (),
+                               own_home: str = "") -> bool:
+    """Security round 1 (C-11 on shares): True when the network location `path` exposes a protected folder."""
+    return network_overlaps_protected(path, protected_folders(profiles_root=profiles_root, system_dir=system_dir,
+                                                              native_roots=native_roots)) or \
+        network_overlaps_protected(path, home_folders(own_home), inside=False)
 
 
 def folder_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
@@ -905,9 +1829,34 @@ def folder_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
         return "the folder is empty"
     if raw[:4] in ("\\\\.\\", "//./"):
         return "device paths are not allowed"
-    # Spec 047: a network (UNC) path or \\?\ path is not a folder this installation can serve (A-12, MX-6).
-    if network_folder_reason(raw):
-        return NETWORK_FOLDER_REASON
+    # Spec 047 / 051: a network path is a location only when it is an allowed network location (Windows UNC to
+    # another computer, not an administrative share); then none of the local rules below applies to it - it cannot
+    # name a folder of this computer. Resolved afresh: this is a save.
+    if is_unc_path(raw):
+        why = network_location_problem(raw, fresh=True)
+        if why:
+            return f"not usable as a network location: {why}" if os.name == "nt" else why
+        # security round 1 (C-11 on shares, CWE-284): the folders the local rules protect may themselves be on a share
+        # (a redirected AppData, a profiles or system folder on a file server) - never handed out that way either
+        if network_location_protected(raw, profiles_root=profiles_root, system_dir=system_dir,
+                                      native_roots=native_roots, own_home=own_home):
+            return PROTECTED_ON_SHARE
+        # security round 4 (CWE-41): where the location really leads (a DFS namespace path gives its target). One that
+        # leads to another server or share is refused (the file API would refuse every path in it, as _real_unc does);
+        # its real place is checked against the protected folders too. A share that cannot be reached now is saved:
+        # the file API and the sandbox resolve it again before anything is reached.
+        r, ok = resolve_location_unc(network_location(raw))
+        if ok and r:
+            if r == DFS_NAMESPACE:
+                return ("the share is part of a DFS namespace (its links can lead to other servers): add each target "
+                        "share itself as the location")
+            if location_leads_elsewhere(network_location(raw), r):
+                return (f"the share leads to another place ({r}, a DFS link or a redirect): add that folder itself as "
+                        "the location")
+            if network_location_protected(r, profiles_root=profiles_root, system_dir=system_dir,
+                                          native_roots=native_roots, own_home=own_home):
+                return PROTECTED_ON_SHARE
+        return ""
     if os.name != "nt":
         return _folder_grant_problem_posix(raw, profiles_root=profiles_root, system_dir=system_dir,
                                            native_roots=native_roots, users_root=users_root, own_home=own_home)
@@ -932,6 +1881,10 @@ def folder_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
     teams = os.path.join(profiles, "_teams") if profiles else ""
     cands = [_plain_path(probe)]
     real = _real(probe)
+    if real and is_unc_path(real):
+        # spec 051: a local folder that is a link to a share - the sandbox and the file API compare the share's own
+        # path, so the location must be named as the share
+        return "the folder is a link to a network share: add the network location itself (\\\\server\\share\\...)"
     if real:
         cands.append(_plain_path(real))
     for p in dict.fromkeys(cands):
@@ -1020,6 +1973,27 @@ def _folder_grant_problem_posix(raw: str, *, profiles_root: str, system_dir: str
     return ""
 
 
+def network_alias_problem(raw: str, strict: bool = True) -> str:
+    """Security loop 2 round 4 (CWE-41): a network denied or read-only folder is compared as it is written (lexically,
+    by server identity), so it must be written as the folder really is - not through a link or a short (8.3) name on
+    the server, around which a member would go by its real name. Resolved once (resolve_location_unc: bounded, off
+    the event loop - an administrator's save). "" when it is written as it really is. Round 5 (CWE-636): when it
+    cannot be resolved now, `strict` (a deny or read-only folder: nothing resolves it again later) refuses the save;
+    otherwise (a location: every sandbox grant resolves it again, mxc.grant_problem) it is saved as written."""
+    canon = network_location(raw)
+    if not canon:
+        return ""
+    r, ok = resolve_location_unc(canon)
+    if not ok:
+        return ("the share did not answer, so whether the folder is written as it really is (no link or short name "
+                "on the server) cannot be checked now - save it again when the share answers") if strict else ""
+    real = network_location(r) if r and r != DFS_NAMESPACE else ""
+    if real and _plain_path(real) != _plain_path(canon):
+        return (f"the folder is reached through a link or a short name on the server (it really is {real}): enter "
+                f"{real} itself, so it holds whatever name a member uses")
+    return ""
+
+
 def deny_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
                        native_roots: list[str] | None = None, own_team_folder: str = "") -> str:
     """Why `path` must not be a team's denied folder (policy deny_roots, spec 048); "" = fine. DENY WINS everywhere,
@@ -1034,9 +2008,13 @@ def deny_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
         return NETWORK_FOLDER_REASON
     if raw[:4] in ("\\\\.\\", "//./"):
         return "device paths are not allowed"
+    raw = network_location(raw) or raw          # spec 051: a network location in its one canonical form
     probe = raw[8:] if raw[:8].upper() == "\\\\?\\UNC\\" else raw[4:] if raw[:4] in ("\\\\?\\", "//?/") else raw
     if not os.path.isabs(probe):
         return "the folder must be an absolute path"
+    alias = network_alias_problem(raw)          # loop 2 round 4: a network deny as the folder really is
+    if alias:
+        return alias
     natives = [r for r in (native_roots or []) if r]
     if os.name == "nt" and os.environ.get("APPDATA"):
         natives.append(os.path.join(os.environ["APPDATA"], "Block", "goose"))
@@ -1046,7 +2024,7 @@ def deny_grant_problem(path: str, *, profiles_root: str, system_dir: str = "",
     sysd = _plain_path(system_dir) if system_dir else ""
     team = _plain_path(own_team_folder) if own_team_folder else ""
     cands = [_plain_path(probe)]
-    real = _real(probe)
+    real = _real_root(probe)
     if real:
         cands.append(_plain_path(real))
     for p in dict.fromkeys(cands):
@@ -1076,7 +2054,18 @@ def check_team_folders(policy: dict, **where: Any) -> None:
         why = folder_grant_problem(str(r), **where)
         if why:
             raise ValueError(f"{r}: {why}")
+    # loop 2 rounds 4-5: a network read-only folder (strict) and a network location (round 5, CWE-41: its denied and
+    # read-only folders must hold in the sandbox, which gets the location as written) as they really are
+    for strict, key in ((True, "read_roots"), (False, "allowed_roots")):
+        for r in policy.get(key) or []:
+            if r != ANY and is_unc_path(str(r)):
+                why = network_alias_problem(str(r), strict=strict)
+                if why:
+                    raise ValueError(f"{r}: {why}")
     sf = str(policy.get("share_folder") or "").strip()
+    if sf and is_unc_path(sf):
+        # spec 047 / 051: the team's own folder stays on a local drive; a share is a team location
+        raise ValueError(f"{sf}: {NETWORK_FOLDER_REASON}; add the share as a team location instead")
     if sf:
         why = folder_grant_problem(sf, **where)
         if why:
@@ -1107,10 +2096,13 @@ def read_only_nesting_problem(read_roots: list, writable: list, who: str = "this
             continue
         for w in ws:
             pairs = [(_plain_path(str(r)), _plain_path(w))]
-            rr, rw = _real(str(r)), _real(w)
+            rr, rw = _real_root(str(r)), _real_root(w)
             if rr and rw:
                 pairs.append((_plain_path(rr), _plain_path(rw)))
-            if any(_same_or_inside(a, b) for a, b in pairs):
+            # security round 6 (CWE-41): two network locations by their server's identity too (another name of the
+            # same server holds the same folders); an unknown address counts as the same server (read-only wins)
+            nested_unc = is_unc_path(str(r)) and is_unc_path(w) and unc_contains(w, str(r))
+            if nested_unc or any(_same_or_inside(a, b) for a, b in pairs):
                 return (f"{r}: a read-only folder cannot be, or lie inside, a folder {who} can write "
                         f"({w}) - the write access to the outer folder would reach it")
     return ""
@@ -1127,17 +2119,25 @@ def _split_roots(policy: dict, workspace: str) -> tuple[Roots, Roots]:
     Spec 047: a network (UNC) path is left out - the file API and the sandbox refuse it (A-12, MX-6), so it would
     be shown to the member and unusable; folder_grant_problem refuses a new save with one, and team_warnings names
     one already stored."""
-    extra = [str(r) for r in policy.get("allowed_roots") or [] if r and r != ANY and not is_unc_path(str(r))]
+    # Spec 051: a network location (Windows UNC, network_location_problem "") is a folder like any other; every other
+    # network path is still left out. The team's main folder stays local.
+    extra = [str(network_location(r) or r) for r in policy.get("allowed_roots") or [] if r and r != ANY and usable_root(r)]
     team = [str(policy["team_folder"])] if policy.get("team_folder") and \
         not is_unc_path(str(policy["team_folder"])) else []
-    ro = list(dict.fromkeys(str(r) for r in policy.get("read_roots") or []
-                            if r and r != ANY and not is_unc_path(str(r))))
+    ro = list(dict.fromkeys(str(network_location(r) or r) for r in policy.get("read_roots") or []
+                            if r and r != ANY and usable_root(r)))
+    # loop 2 round 3 (CWE-636): READ-ONLY WINS is decided against EVERY read-only folder in its lexical form, whatever
+    # usable_root says at the moment (a failed name lookup makes a network one unusable for a while) - a read-only
+    # folder only takes write access away, as deny_list keeps a network deny; usable_root decides only what is shown
+    ro_all = list(dict.fromkeys(str(network_location(r) or r) for r in policy.get("read_roots") or []
+                                if r and r != ANY and isinstance(r, str) and "\x00" not in r))
+    register_network_roots([r for r in [*extra, *ro] if is_unc_path(r)])   # stored policy: administrator-made
     deny = deny_list(policy)
-    if not ro:
+    if not ro_all:
         return Roots([workspace, *team, *extra], deny), Roots([], deny)
     write, demoted = [workspace], []
     for w in [*team, *extra]:
-        (demoted if read_only_nesting_problem(ro, [w]) else write).append(w)
+        (demoted if read_only_nesting_problem(ro_all, [w]) else write).append(w)
     seen = {_plain_path(x) for x in write if x}
     read: list[str] = []
     for r in [*demoted, *ro]:
@@ -1402,6 +2402,14 @@ def check(method: str, params: Any, *, is_admin: bool, policy: dict, roots: list
         if extra is not None and (not isinstance(extra, list) or len(extra) > MAX_EXTRA_DIRS):
             raise Denied(f"additionalDirectories: a list of at most {MAX_EXTRA_DIRS} folders")
         canonical_dirs(params)   # SD-5: every check below and Goose itself see the same, canonical folder
+        # Spec 051: a network location is an extra folder of a chat, never its working folder on Windows - cmd.exe
+        # cannot use a UNC working folder (it falls back to the Windows folder) and the sandbox cannot either
+        # (spike s2). For administrators too.
+        if os.name == "nt" and is_unc_path(str(params.get("cwd") or "")):
+            raise Denied(UNC_CWD_REASON)
+    if method == P + "session/working-dir/update" and os.name == "nt" and \
+            is_unc_path(str(params.get("workingDir") or "")):
+        raise Denied(UNC_CWD_REASON)
     if is_admin:
         return
     if method in ("session/new", "session/fork", "session/prompt"):
@@ -1451,7 +2459,7 @@ def check(method: str, params: Any, *, is_admin: bool, policy: dict, roots: list
         # spec 018: an "always allow" tool is never asked about again, so the guard would never see its calls
         for e in params.get("toolPermissions") or []:
             if isinstance(e, dict) and str(e.get("permission") or "").lower().replace("-", "_") == "always_allow":
-                raise Denied("your team uses the prompt guard, so tools cannot be set to 'always allow'")
+                raise Denied("your team uses the Goose Web guard, so tools cannot be set to 'always allow'")
     if method in ALWAYS:
         return
     if method in SOURCE_METHODS:

@@ -5,7 +5,7 @@
 // a <pre>; PNG/JPEG/GIF/WebP as a blob: URL, revoked when the preview closes), hand a file to Goose, rename / move /
 // delete (recycle bin, restore) and the folder's activity. Route: #/files?path=<folder>&file=<file>.
 // The /api/files/* routes decide every right; this page only leaves out what the person may not do.
-import { h, btn, iconBtn, pageHeader, input, select, toast, toastError, confirmDialog, promptDialog, modal, empty, skeleton, relTime, banner, errMsg, fmtDateTime, fmtBytes, baseName, spinner, copyText, pickFile, debounce, menu, table, actionBtn, checkbox } from '../ui.js';
+import { h, btn, iconBtn, pageHeader, input, select, toast, toastError, confirmDialog, promptDialog, modal, empty, skeleton, relTime, banner, errMsg, fmtDateTime, fmtBytes, baseName, spinner, copyText, pickFile, debounce, menu, table, actionBtn, checkbox, plural, srOnly, signIn } from '../ui.js';
 import { icon } from '../icons.js';
 import { GET, POST, api, qs } from '../api.js';
 import { uploadFile, uploadLimits, isCancelled, abortUpload } from '../uploader.js';
@@ -14,11 +14,12 @@ import { policy } from '../store.js';
 import { sessionsState, sessionTitle, activityTime, isArchived } from '../sessions.js';
 import { setBaseTitle } from '../herd.js';
 import { joinPath } from '../composer.js';
+import { NO_CWD_TEXT, shareUnreachable } from './folderpicker.js';
 
 export const PAGE = 200;            // entries per request; "Load more" asks for the next ones
 export const REFRESH_MS = 15000;    // automatic refresh while the page is visible
 const REFRESH_MAX = 500;            // the server's largest page: a longer list is only reloaded by Refresh
-const KIND_ICON = { workspace: 'user', team: 'users', extra: 'folder', home: 'user', drive: 'database' };
+const KIND_ICON = { workspace: 'user', team: 'users', extra: 'folder', home: 'user', drive: 'database', network: 'share' };
 const ACTIONS = {
   'files.upload': 'Uploaded', 'files.download': 'Downloaded', 'files.preview': 'Previewed', 'files.mkdir': 'New folder',
   'files.rename': 'Renamed', 'files.move': 'Moved', 'files.delete': 'Deleted', 'files.restore': 'Restored',
@@ -63,6 +64,17 @@ const validName = (v) => {
   if (s === '.' || s === '..') return 'Not a valid name';
   return null;
 };
+
+// ------------------------------------------------------------------ states (SYS-10, spec 051)
+// A team's network share: when its server does not answer, the files API says 503 share_unreachable - shown where the
+// list would be, in the server's words, with Try again. On Windows a share is never a chat's working folder (noCwd;
+// the server refuses it), so "Ask Goose in this folder" is off there and "Ask Goose about this" starts in the workspace.
+const noCwd = (l) => !!l && (l.noCwd !== undefined ? !!l.noCwd : l.kind === 'network');
+function errorState(e, retry, title = 'Could not open this folder') {
+  return empty('alert', shareUnreachable(e) ? 'This network share is not reachable' : title, errMsg(e),
+    retry ? btn('Try again', () => retry(), { size: 'sm', icon: 'refresh' }) : null);
+}
+const stateRow = (node, cols = 5) => h('tr', null, h('td', { colspan: cols, class: 'tbl-empty' }, node));
 
 // ------------------------------------------------------------------ uploads (kept while the person works elsewhere)
 const queue = [];
@@ -118,6 +130,7 @@ function dropUpload(it) {
   notify(it, 'removed');
 }
 window.addEventListener('beforeunload', (e) => {
+  if (signIn.ended) return;     // security round 3: a sign-in that ended reloads the page - nothing may hold that
   if (activeUploads()) { e.preventDefault(); e.returnValue = ''; }   // closing the tab stops the uploads
 });
 
@@ -143,10 +156,10 @@ function chooseFolder({ title, start, exclude = [], locations = [] }) {
         ok.disabled = access !== 'write' || blocked(cur);
         const dirs = (r.entries || []).filter((e) => e.dir);
         listEl.replaceChildren(
-          r.parent ? h('button', { type: 'button', class: 'fp-item fp-up', onclick: () => go(r.parent) }, icon('chevronUp', 14), h('span', null, '..')) : null,
+          r.parent ? h('button', { type: 'button', class: 'fp-item fp-up', title: 'Up one folder', 'aria-label': 'Up one folder', onclick: () => go(r.parent) }, icon('chevronUp', 14), h('span', null, '..')) : null,
           ...dirs.map((d) => h('button', { type: 'button', class: 'fp-item', disabled: blocked(d.path), title: d.path, onclick: () => go(d.path) }, icon('folder', 14), h('span', { class: 'fp-name' }, d.name))),
-          dirs.length ? null : h('div', { class: 'fp-empty' }, 'No sub-folders'));
-      } catch (e) { listEl.replaceChildren(h('div', { class: 'fp-err' }, icon('alert', 14), ' ', errMsg(e))); }
+          dirs.length ? null : empty('folder', 'No sub-folders here', access === 'write' ? 'Move the items here with Move here, or open another location above.' : 'Open a location you may change, above.'));
+      } catch (e) { listEl.replaceChildren(errorState(e, () => go(p))); }
     };
     const locs = locations.filter((l) => l.access === 'write');
     m = modal({
@@ -190,15 +203,16 @@ function activityDialog(folder) {
   const body = h('div', null, spinner(16));
   let m;
   m = modal({ title: 'Activity in ' + (baseName(folder) || folder), size: 'lg', body, footer: [btn('Close', () => m.close())] });
-  GET('/api/files/activity' + qs({ path: folder, limit: 50 })).then((r) => {
+  const draw = () => GET('/api/files/activity' + qs({ path: folder, limit: 50 })).then((r) => {
     body.replaceChildren(h('p', { class: 'muted small' }, 'Uploads, downloads, previews and changes in this folder and its sub-folders, newest first.'), table([
       { label: 'When', render: (x) => h('span', { title: fmtDateTime(x.ts) }, relTime(x.ts)) },
       { label: 'Who', render: (x) => x.username || '' },
       { label: 'What', render: (x) => ACTIONS[x.action] || x.action || '' },
       { label: 'Item', render: (x) => h('span', { class: 'mono small files-break', title: x.target || '' }, x.target && isInside(x.target, folder) && !samePath(x.target, folder) ? String(x.target).slice(String(folder).replace(/[\\/]+$/, '').length + 1) : (x.target || '')) },
       { label: 'Details', render: (x) => h('span', { class: 'small', title: typeof x.detail === 'string' ? x.detail : JSON.stringify(x.detail || '') }, detailText(x.detail)) },
-    ], r.items || [], { empty: 'Nothing recorded in this folder yet' }));
-  }).catch((e) => body.replaceChildren(banner('error', errMsg(e))));
+    ], r.items || [], { empty: empty('activity', 'Nothing recorded here yet', 'Uploads, downloads and changes in this folder show here as they happen.') }));
+  }).catch((e) => body.replaceChildren(errorState(e, () => { body.replaceChildren(spinner(16)); draw(); }, 'Could not load the activity')));
+  draw();
 }
 
 // The recycle bin of a location: what was deleted there (by anyone), restored to its folder until it expires.
@@ -210,27 +224,27 @@ function recycleDialog(loc, days, onRestored) {
     const items = r.items || [];
     // what the bin holds; an administrator can empty it before its time (a full disk) - assessment F-13
     const emptyBtn = r.canEmpty && items.length ? actionBtn('Empty now', async () => {
-      const ok = await confirmDialog({ title: 'Empty this recycle bin?', confirmText: 'Remove for good', danger: true, message: 'Everything in it (' + items.length + ' item' + (items.length === 1 ? '' : 's') + ', ' + fmtBytes(r.size || 0) + ') is removed for good now and cannot be restored.' });
+      const ok = await confirmDialog({ title: 'Empty this recycle bin?', confirmText: 'Remove for good', danger: true, message: 'Everything in it (' + plural(items.length, 'item') + ', ' + fmtBytes(r.size || 0) + ') is removed for good now and cannot be restored.' });
       if (!ok) return;
       const res = await POST('/api/files/recycle/empty', { location: loc.path });
       toast('Removed for good: ' + res.purged + (res.failed ? '; ' + res.failed + ' could not be removed now (in use)' : ''), { kind: res.failed ? 'warn' : 'success' });
       await draw();
     }, { size: 'sm', icon: 'trash', variant: 'ghost', errorPrefix: 'Empty' }) : null;
-    body.replaceChildren(h('div', { class: 'row files-bin-head' }, h('p', { class: 'muted small' }, 'Deleted files and folders stay here for ' + days + ' days, then they are removed for good. Anyone who may change this location can restore them.' + (items.length ? ' Now: ' + items.length + ' item' + (items.length === 1 ? '' : 's') + ', ' + fmtBytes(r.size || 0) + '.' : '')), emptyBtn), table([
+    body.replaceChildren(h('div', { class: 'row files-bin-head' }, h('p', { class: 'muted small' }, 'Deleted files and folders stay here for ' + days + ' days, then they are removed for good. Anyone who may change this location can restore them.' + (items.length ? ' Now: ' + plural(items.length, 'item') + ', ' + fmtBytes(r.size || 0) + '.' : '')), emptyBtn), table([
       { label: 'Name', render: (x) => h('span', { class: 'row' }, icon(x.dir ? 'folder' : 'file', 14), h('span', { class: 'files-break' }, x.name)) },
       { label: 'From', render: (x) => h('span', { class: 'mono small files-break', title: x.originalPath || '' }, parentOf(x.originalPath || '')) },
       { label: 'Size', class: 'right', render: (x) => (x.dir ? '' : fmtBytes(x.size)) },
       { label: 'Deleted', render: (x) => h('span', { title: fmtDateTime(x.deletedAt) }, relTime(x.deletedAt) + (x.deletedBy ? ' by ' + x.deletedBy : '')) },
       { label: 'Removed for good', render: (x) => h('span', { title: fmtDateTime(x.expiresAt) }, relTime(x.expiresAt)) },
-      { label: '', class: 'right', render: (x) => actionBtn('Restore', async () => {
+      { label: srOnly('Actions'), class: 'right', render: (x) => actionBtn('Restore', async () => {
         const res = await POST('/api/files/restore', { id: x.id });
         toast('Restored: ' + (res.path || x.name), { kind: 'success' });
         if (res.warning) toast(x.name + ': ' + res.warning, { kind: 'warn', timeout: 12000 });
         await draw();
         if (onRestored) onRestored(res.path);
-      }, { size: 'sm', icon: 'refresh', errorPrefix: 'Restore' }) },
-    ], items, { empty: 'The recycle bin is empty' }));
-  }).catch((e) => body.replaceChildren(banner('error', errMsg(e))));
+      }, { size: 'sm', icon: 'refresh', aria: 'Restore ' + x.name, errorPrefix: 'Restore' }) },
+    ], items, { empty: empty('trash', 'The recycle bin is empty', 'Files and folders deleted in this location wait here for ' + days + ' days, then they are removed for good.') }));
+  }).catch((e) => body.replaceChildren(errorState(e, () => { body.replaceChildren(spinner(16)); draw(); }, 'Could not load the recycle bin')));
   draw();
 }
 
@@ -243,7 +257,7 @@ export function renderFiles(ctx, query = {}) {
     'Your folders and your team\'s: upload, download, and hand files to Goose.', actions);
   if (!policy('files')) {
     return { el: h('div', { class: 'view view-page' }, pageHead(null), h('div', { class: 'page-body' },
-      banner('info', 'Files is not available to you. Your administrator decides who may use it (Admin > Teams > Folders).'))) };
+      empty('lock', 'Files is not available to you', 'Your administrator decides who may use it, in Admin > Teams > Folders.'))) };
   }
   let alive = true;
   let locations = []; let manage = false; let recycleDays = 30;
@@ -259,16 +273,20 @@ export function renderFiles(ctx, query = {}) {
   const locEl = h('nav', { class: 'files-locs', 'aria-label': 'Locations' });
   const upBtn = iconBtn('chevronUp', 'Up one folder', () => { if (listing && listing.parent) router.go(folderLink(listing.parent).slice(1)); });
   const crumbsEl = h('nav', { class: 'files-crumbs', 'aria-label': 'Folder' });
+  // spec 051: on a network share, its path (\\server\share\...) with Copy path, and why it is not a chat's folder
+  const netEl = h('div', { class: 'files-net stack-xs', hidden: true });
   const uploadBtn = btn('Upload', () => pickAndUpload(), { icon: 'upload', variant: 'primary', size: 'sm', title: 'Upload files into this folder (or drop them on the list)' });
   const mkdirBtn = btn('New folder', () => newFolder(), { icon: 'folderPlus', size: 'sm' });
-  const refreshBtn = iconBtn('refresh', 'Refresh', () => { load(); if (fileSel) showFile(fileSel); });
+  const refreshBtn = btn('Refresh', () => { load(); if (fileSel) showFile(fileSel); }, { icon: 'refresh', size: 'sm' });   // FL-2: labelled, as on every page
   const filterInp = input({ type: 'search', placeholder: 'Filter', 'aria-label': 'Filter this folder', class: 'inp inp-sm files-filter' });
-  const sortSel = select(SORTS, opts.sort + '|' + opts.order, { class: 'inp inp-sm files-sort-sel', 'aria-label': 'Sort' });
+  const sortSel = select(SORTS, opts.sort + '|' + opts.order, { class: 'inp inp-sm files-sort-sel', 'aria-label': 'Sort by' });
   const hiddenChk = checkbox(opts.hidden, 'Show hidden', (v) => { opts.hidden = v; load(); });
-  const actBtn = btn('Activity', () => { if (listing) activityDialog(listing.path); }, { icon: 'activity', size: 'sm', title: 'Who uploaded, downloaded or changed what in this folder' });
-  const binBtn = btn('Recycle bin', () => { const l = currentLoc(); if (l) recycleDialog(l, recycleDays, () => load()); }, { icon: 'trash', size: 'sm', title: 'Deleted items of this location' });
-  const moreBtn = iconBtn('more', 'More', () => menu(moreBtn, [
-    { label: 'Ask Goose in this folder', icon: 'chat', onClick: () => router.go('/new' + qs({ cwd: listing ? listing.path : folder })) },
+  const actBtn = btn('Activity', () => { if (listing) activityDialog(listing.path); }, { icon: 'activity', size: 'sm', aria: 'Activity', title: 'Who uploaded, downloaded or changed what in this folder' });
+  const binBtn = btn('Recycle bin', () => { const l = currentLoc(); if (l) recycleDialog(l, recycleDays, () => load()); }, { icon: 'trash', size: 'sm', aria: 'Recycle bin', title: 'Deleted items of this location' });
+  const moreBtn = iconBtn('more', 'More actions for this folder', () => menu(moreBtn, [
+    // spec 051: a network share is never a chat's working folder on Windows - the item stays, off, with the reason
+    noCwd(currentLoc()) ? { label: 'Ask Goose in this folder', icon: 'chat', disabled: true, hint: 'not on a share', title: NO_CWD_TEXT }
+      : { label: 'Ask Goose in this folder', icon: 'chat', onClick: () => router.go('/new' + qs({ cwd: listing ? listing.path : folder })) },
     { label: 'Copy folder path', icon: 'copy', onClick: () => copyText(listing ? listing.path : folder, 'Path copied') },
     { label: 'Copy link to this folder', icon: 'link', onClick: () => copyText(location.origin + location.pathname + folderLink(listing ? listing.path : folder), 'Link copied') },
   ], { align: 'right' }));
@@ -298,6 +316,11 @@ export function renderFiles(ctx, query = {}) {
     const top = listing.location || listing.path;
     return locations.find((l) => samePath(l.path, top)) || { path: top, label: baseName(top) || top, access: listing.access };
   };
+  // SYS-10: an empty or error state goes where the list would be (above it while a folder is still shown)
+  const showState = (node) => {
+    if (listing) { msgEl.replaceChildren(node); return; }
+    tbody.replaceChildren(stateRow(node)); footEl.replaceChildren();
+  };
 
   // ----- loading
   async function loadLocations() {
@@ -306,11 +329,12 @@ export function renderFiles(ctx, query = {}) {
       if (!alive) return;
       locations = r.locations || []; manage = !!r.manage; recycleDays = r.recycleDays || 30;
       if (!folder && locations.length) { folder = locations[0].path; load(); }
-      else if (!locations.length) msgEl.replaceChildren(banner('info', 'You have no folders yet. Your administrator gives your team its folders (Admin > Teams > Folders).'));
-      renderLocs(); renderTools(); renderSelection();
+      else if (!locations.length) showState(empty('folder', 'You have no folders yet', 'Your administrator gives your team its folders, in Admin > Teams > Folders.'));
+      renderLocs(); renderCrumbs(); renderTools(); renderSelection();
     } catch (e) {
       if (!alive) return;
-      msgEl.replaceChildren(banner(e.code === 'files_off' ? 'info' : 'error', e.code === 'files_off' ? 'Files is switched off for your team. Your administrator can switch it on (Admin > Teams > Folders).' : errMsg(e)));
+      showState(e.code === 'files_off' ? empty('lock', 'Files is switched off for your team', 'Your administrator can switch it on, in Admin > Teams > Folders.')
+        : errorState(e, () => loadLocations(), 'Could not load your folders'));
     }
   }
   const signature = (list, total) => total + '|' + list.map((e) => [e.path, e.size, e.mtime, e.hidden ? 1 : 0, e.uploadedBy || '', e.sha256 || ''].join('\u0001')).join('\u0002');
@@ -348,11 +372,14 @@ export function renderFiles(ctx, query = {}) {
       if (seq !== reqSeq || !alive) return;
       if (quiet) return;   // the next automatic refresh tries again
       listing = null; entries = []; sig = '';
-      const text = e.code === 'files_off' ? 'Files is switched off for your team. Your administrator can switch it on (Admin > Teams > Folders).'
-        : e.status === 404 ? 'This folder does not exist (any more).'
-          : e.status === 403 ? 'You may not open this folder. ' + errMsg(e) : errMsg(e);
-      msgEl.replaceChildren(banner(e.status === 404 || e.code === 'files_off' ? 'info' : 'error', text));
-      tbody.replaceChildren(); footEl.replaceChildren(); renderCrumbs(); renderTools(); renderSelection();
+      // SYS-10: where the list would be - what happened and what to do next; spec 051: an unreachable share says so
+      const said = errMsg(e).replace(/[.\s]+$/, '');
+      const st = e.code === 'files_off' ? empty('lock', 'Files is switched off for your team', 'Your administrator can switch it on, in Admin > Teams > Folders.')
+        : e.status === 404 ? empty('folder', 'This folder does not exist any more', 'Choose one of your locations on the left.')
+          : e.status === 403 ? empty('lock', 'You may not open this folder', said + '. Choose one of your locations on the left.')
+            : errorState(e, () => load());
+      msgEl.replaceChildren(); selected.clear();   // nothing listed: nothing selected (Clear selection would redraw the table)
+      tbody.replaceChildren(stateRow(st)); footEl.replaceChildren(); renderCrumbs(); renderTools(); renderSelection();
     } finally {
       if (seq === reqSeq) loading = false;
     }
@@ -372,16 +399,18 @@ export function renderFiles(ctx, query = {}) {
   filterInp.addEventListener('keydown', (e) => { if (e.key === 'Escape' && filterInp.value) { e.stopPropagation(); filterInp.value = ''; q = ''; load(); } });
 
   // ----- rendering
+  // spec 051: a network share has the share icon and a "network share" tag; one tag holds both facts
+  const locTag = (l) => [l.kind === 'network' ? 'network share' : '', l.access === 'read' ? 'read only' : ''].filter(Boolean).join(' · ');
   const renderLocs = () => {
     const cur = currentLoc();
     locEl.replaceChildren(h('div', { class: 'files-locs-head' }, 'Locations'), ...locations.map((l) => h('a', {
-      class: ['files-loc', cur && samePath(cur.path, l.path) ? 'active' : ''], href: folderLink(l.path), title: l.path + (l.access === 'read' ? ' (read only)' : ''),
+      class: ['files-loc', cur && samePath(cur.path, l.path) ? 'active' : ''], href: folderLink(l.path), title: l.path + (l.access === 'read' ? ' (read only)' : '') + (l.kind === 'network' ? ' - network share' : ''),
       'aria-current': cur && samePath(cur.path, l.path) ? 'true' : null,
-    }, icon(l.access === 'read' ? 'lock' : (KIND_ICON[l.kind] || 'folder'), 14), h('span', { class: 'files-loc-name' }, l.label || baseName(l.path)), l.access === 'read' ? h('span', { class: 'fp-ro-tag' }, 'read only') : null)));
+    }, icon(l.kind === 'network' ? KIND_ICON.network : l.access === 'read' ? 'lock' : (KIND_ICON[l.kind] || 'folder'), 14), h('span', { class: 'files-loc-name' }, l.label || baseName(l.path)), locTag(l) ? h('span', { class: 'fp-ro-tag' }, locTag(l)) : null)));
   };
   const renderCrumbs = () => {
     upBtn.hidden = !(listing && listing.parent);
-    if (!listing) { crumbsEl.replaceChildren(h('span', { class: 'crumb crumb-cur' }, folder)); return; }
+    if (!listing) { netEl.hidden = true; netEl.replaceChildren(); crumbsEl.replaceChildren(h('span', { class: 'crumb crumb-cur' }, folder)); return; }
     const loc = currentLoc();
     const top = loc.path;
     const base = top.replace(/[\\/]+$/, '');
@@ -392,6 +421,16 @@ export function renderFiles(ctx, query = {}) {
     let acc = top;
     parts.forEach((p, i) => { acc = joinPath(acc, p); nodes.push(h('span', { class: 'crumb-sep', 'aria-hidden': 'true' }, '›'), crumb(acc, p, i === parts.length - 1)); });
     crumbsEl.replaceChildren(...nodes, listing.access === 'read' ? h('span', { class: 'fp-ro-tag files-ro', title: 'Your team may read this folder, not change it' }, icon('lock', 11), ' read only') : null);
+    // spec 051: on a network share, the folder's own path (\\server\share\...) with Copy path (its name is the first
+    // crumb) and, where the share cannot be a chat's working folder, why
+    const net = loc.kind === 'network';
+    const here = listing.path;
+    netEl.hidden = !net;
+    netEl.replaceChildren(...(net ? [
+      h('div', { class: 'row wrap' }, h('span', { class: 'badge' }, icon('share', 11), 'Network share'),
+        h('span', { class: 'mono small files-break', title: here }, here),
+        iconBtn('copy', 'Copy path', () => copyText(here, 'Path copied'), { size: 'sm' })),
+      noCwd(loc) ? h('div', { class: 'muted small' }, NO_CWD_TEXT) : null] : []));
   };
   const renderTools = () => {
     const w = writable();
@@ -404,7 +443,9 @@ export function renderFiles(ctx, query = {}) {
     const n = entries.length;
     allCb.checked = n > 0 && entries.every((x) => selected.has(x.path));
     allCb.indeterminate = selected.size > 0 && !allCb.checked;
-    theadRow.replaceChildren(h('th', { class: 'files-cbcell' }, allCb), sortTh('name', 'Name', 'files-namecol'), sortTh('size', 'Size', 'right files-sizecol'), sortTh('mtime', 'Modified', 'files-datecol'), h('th', { class: 'files-bycol' }, 'Uploaded by'));
+    // FL-1: the "Uploaded by" column only when something listed here was uploaded through Goose Web
+    const showBy = entries.some((x) => x.uploadedBy);
+    theadRow.replaceChildren(h('th', { class: 'files-cbcell' }, h('label', { class: 'files-cbhit' }, allCb)), sortTh('name', 'Name', 'files-namecol'), sortTh('size', 'Size', 'right files-sizecol'), sortTh('mtime', 'Modified', 'files-datecol'), showBy ? h('th', { class: 'files-bycol' }, 'Uploaded by') : null);
     const a = document.activeElement;
     const focusRow = a && tbody.contains(a) ? a.closest('tr') : null;
     const focusPath = focusRow ? focusRow.dataset.path : null;
@@ -422,14 +463,18 @@ export function renderFiles(ctx, query = {}) {
         ? h('a', { class: 'files-name', href: folderLink(e.path), title: e.name }, icon('folder', 15), h('span', null, e.name))
         : h('button', { type: 'button', class: 'files-name', title: 'Details of ' + e.name, onclick: () => showFile(e.path, { focus: true }) }, icon('file', 15), h('span', null, e.name));
       const tr = h('tr', { class: [on ? 'selected' : '', !e.dir && samePath(e.path, fileSel) ? 'active' : '', e.hidden ? 'files-hidden' : ''], dataset: { path: e.path } },
-        h('td', { class: 'files-cbcell' }, cb),
+        h('td', { class: 'files-cbcell' }, h('label', { class: 'files-cbhit' }, cb)),   // the label is the touch target
         h('td', { class: 'files-namecell' }, name),
         h('td', { class: 'right files-sizecol' }, e.dir ? '' : fmtBytes(e.size)),
         h('td', { class: 'files-datecol', title: fmtDateTime(e.mtime) }, relTime(e.mtime)),
-        h('td', { class: 'files-bycol', title: e.uploadedAt ? 'Uploaded ' + fmtDateTime(e.uploadedAt) : '' }, e.uploadedBy || ''));
+        showBy ? h('td', { class: 'files-bycol', title: e.uploadedAt ? 'Uploaded ' + fmtDateTime(e.uploadedAt) : '' }, e.uploadedBy || '') : null);
       return tr;
     });
-    tbody.replaceChildren(...(rows.length ? rows : [h('tr', null, h('td', { colspan: 5, class: 'tbl-empty' }, q ? 'Nothing here matches “' + q + '”' : writable() ? 'This folder is empty. Drop files here or use Upload.' : 'This folder is empty.'))]));
+    // SYS-10: an empty folder says what to do next (before the first answer: the skeleton, not "empty")
+    const none = () => (q ? empty('search', 'Nothing here matches “' + q + '”', 'Try another filter, or clear it with Esc.')
+      : writable() ? empty('folder', 'This folder is empty', 'Drop files here or use Upload to add some.')
+        : empty('folder', 'This folder is empty', 'It is read only for your team: choose another location on the left to add files.'));
+    tbody.replaceChildren(...(rows.length ? rows : [stateRow(listing ? none() : skeleton(3), showBy ? 5 : 4)]));
     if (focusPath) {
       const row = [...tbody.rows].find((r) => r.dataset.path === focusPath);
       const f = row && row.querySelector(focusCb ? 'input[type=checkbox]' : '.files-name');
@@ -439,7 +484,7 @@ export function renderFiles(ctx, query = {}) {
   const renderFoot = () => {
     if (!listing) { footEl.replaceChildren(); return; }
     const total = listing.total ?? entries.length;
-    footEl.replaceChildren(h('span', { class: 'muted small grow' }, (total === entries.length ? total + ' item' + (total === 1 ? '' : 's') : entries.length + ' of ' + total + ' items') + (q ? ' matching “' + q + '”' : '')),
+    footEl.replaceChildren(h('span', { class: 'muted small grow' }, (total === entries.length ? plural(total, 'item') : entries.length + ' of ' + plural(total, 'item')) + (q ? ' matching “' + q + '”' : '')),
       entries.length < total ? btn('Load more', () => load({ more: true }), { size: 'sm', icon: 'chevronDown' }) : null);
   };
   const renderSelection = () => {
@@ -489,7 +534,7 @@ export function renderFiles(ctx, query = {}) {
       if (focus) { const t = detailEl.querySelector('.files-detail-title'); if (t) t.focus(); }
     } catch (e) {
       if (!alive || fileSel !== path) return;
-      detailEl.replaceChildren(detailHead(baseName(path)), h('div', { class: 'files-detail-body' }, banner('error', errMsg(e))));
+      detailEl.replaceChildren(detailHead(baseName(path)), h('div', { class: 'files-detail-body' }, errorState(e, () => showFile(path), 'Could not read the details of this file')));
     }
   }
   const detailHead = (name) => h('div', { class: 'files-detail-head' }, icon('file', 16), h('h2', { class: 'files-detail-title', title: name, tabindex: '-1' }, name), iconBtn('x', 'Close details (Esc)', () => closeDetail()));
@@ -522,13 +567,15 @@ export function renderFiles(ctx, query = {}) {
     drawHash();
     const kv = (k, v) => (v === null || v === undefined || v === '' ? null : [h('dt', null, k), h('dd', null, v)]);
     // Download: a plain link - the browser saves the file as it arrives (5 GB is fine) and can resume it (Range)
-    const dl = h('a', { class: 'btn btn-sm btn-primary', href: '/api/files/download' + qs({ path: i.path }), download: i.name, title: 'Download ' + i.name }, icon('download', 15), h('span', null, 'Download'));
+    const dl = h('a', { class: 'btn btn-sm', href: '/api/files/download' + qs({ path: i.path }), download: i.name, title: 'Download ' + i.name }, icon('download', 15), h('span', null, 'Download'));
     detailEl.replaceChildren(detailHead(i.name),
       h('div', { class: 'files-detail-body' },
         h('div', { class: 'files-actions' }, dl,
-          btn('Preview', () => preview(i), { size: 'sm', icon: 'eye', title: 'Text and PNG, JPEG, GIF or WebP images' }),
-          btn('Ask Goose about this', () => router.go('/new' + qs({ cwd: dir, attach: i.path })), { size: 'sm', icon: 'chat', title: 'A new chat in this folder with this file attached' }),
-          btn('Add to a chat', () => addToChatDialog(i.path), { size: 'sm', icon: 'plus', title: 'Attach this file in one of your chats' })),
+          btn('Preview', () => preview(i), { size: 'sm', icon: 'eye', aria: 'Preview', title: 'Text and PNG, JPEG, GIF or WebP images' }),
+          // spec 051: a share is not a chat's working folder (Windows) - the chat starts in the workspace with the file
+          noCwd(currentLoc()) ? btn('Ask Goose about this', () => router.go('/new' + qs({ attach: i.path })), { size: 'sm', icon: 'chat', aria: 'Ask Goose about this', title: 'A new chat in your workspace with this file attached: a network share cannot be a chat\'s working folder' })
+            : btn('Ask Goose about this', () => router.go('/new' + qs({ cwd: dir, attach: i.path })), { size: 'sm', icon: 'chat', aria: 'Ask Goose about this', title: 'A new chat in this folder with this file attached' }),
+          btn('Add to a chat', () => addToChatDialog(i.path), { size: 'sm', icon: 'plus', aria: 'Add to a chat', title: 'Attach this file in one of your chats' })),
         h('dl', { class: 'kv-grid files-kv' },
           kv('Size', fmtBytes(i.size) + (i.size >= 1024 ? ' (' + Number(i.size).toLocaleString() + ' bytes)' : '')),
           kv('Type', i.type),
@@ -539,7 +586,7 @@ export function renderFiles(ctx, query = {}) {
           kv('Path', h('span', { class: 'mono small files-break' }, i.path))),
         h('div', { class: 'files-actions' },
           btn('Copy path', () => copyText(i.path, 'Path copied'), { size: 'sm', icon: 'copy', variant: 'ghost' }),
-          btn('Copy link', () => copyText(fileLink(i.path, dir), 'Link copied'), { size: 'sm', icon: 'link', variant: 'ghost', title: 'A link teammates with the same rights can open' }),
+          btn('Copy link', () => copyText(fileLink(i.path, dir), 'Link copied'), { size: 'sm', icon: 'link', variant: 'ghost', aria: 'Copy link', title: 'A link teammates with the same rights can open' }),
           can ? btn('Rename', () => renameItem(i.path), { size: 'sm', icon: 'edit', variant: 'ghost' }) : null,
           can ? btn('Move…', () => moveItems([i.path]), { size: 'sm', icon: 'folder', variant: 'ghost' }) : null,
           can ? btn('Delete…', () => deleteItems([i.path]), { size: 'sm', icon: 'trash', variant: 'ghost', class: 'files-del' }) : null),
@@ -552,13 +599,15 @@ export function renderFiles(ctx, query = {}) {
     previewEl.replaceChildren(h('div', { class: 'files-preview-head' }, spinner(14), h('span', null, 'Loading preview…')));
     let res;
     try { res = await api('GET', '/api/files/preview' + qs({ path: i.path }), undefined, { raw: true }); }
-    catch (e) { if (info === i) previewEl.replaceChildren(banner('error', errMsg(e))); return; }
+    catch (e) { if (info === i) previewEl.replaceChildren(errorState(e, () => preview(i), 'Could not load the preview')); return; }
     if (!alive || info !== i) return;
     const head = (text) => h('div', { class: 'files-preview-head' }, h('span', { class: 'strong grow' }, text), iconBtn('x', 'Close preview', () => closePreview(), { size: 'sm' }));
     if (!res.ok) {
       let d = null; try { d = await res.json(); } catch { d = null; }
       const none = res.status === 415;
-      previewEl.replaceChildren(banner(none ? 'info' : 'error', none ? 'No preview for this kind of file: download it, or ask Goose about it.' : ((d && (d.message || d.error)) || ('HTTP ' + res.status))));
+      previewEl.replaceChildren(none ? empty('eye', 'No preview for this kind of file', 'Download it, or ask Goose about it.')
+        : empty('alert', res.status === 503 && d && d.error === 'share_unreachable' ? 'This network share is not reachable' : 'Could not load the preview',
+          (d && (d.message || d.error)) || ('HTTP ' + res.status), btn('Try again', () => preview(i), { size: 'sm', icon: 'refresh' })));
       return;
     }
     const ct = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
@@ -578,7 +627,7 @@ export function renderFiles(ctx, query = {}) {
       previewEl.replaceChildren(head('Preview'), h('img', { class: 'files-img', src: previewUrl, alt: 'Preview of ' + i.name }));
       return;
     }
-    previewEl.replaceChildren(banner('info', 'No preview for this kind of file: download it, or ask Goose about it.'));
+    previewEl.replaceChildren(empty('eye', 'No preview for this kind of file', 'Download it, or ask Goose about it.'));
   }
 
   // ----- changes
@@ -643,7 +692,7 @@ export function renderFiles(ctx, query = {}) {
         if (res && res.warning) toast(baseName(res.path || '') + ': ' + res.warning, { kind: 'warn', timeout: 12000 });
       } catch (e) { toastError(e, 'Restore'); }
     }
-    if (n) toast('Restored ' + n + ' item' + (n === 1 ? '' : 's'), { kind: 'success' });
+    if (n) toast('Restored ' + plural(n, 'item'), { kind: 'success' });
     if (alive) load();
   }
 
@@ -733,6 +782,7 @@ export function renderFiles(ctx, query = {}) {
         locEl,
         h('section', { class: 'files-main', 'aria-label': 'Folder contents' },
           h('div', { class: 'files-pathbar row' }, upBtn, crumbsEl),
+          netEl,
           msgEl,
           h('div', { class: 'files-toolbar' }, uploadBtn, mkdirBtn, refreshBtn, h('span', { class: 'grow' }), filterInp, sortSel, hiddenChk, moreBtn),
           upEl,

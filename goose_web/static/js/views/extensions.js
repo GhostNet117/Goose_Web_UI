@@ -31,7 +31,10 @@ export function renderExtensions(ctx) {
     const items = all.filter((e) => (filter === 'all' || (filter === 'enabled') === !!e.enabled)
       && (!q || (extName(e.extension) + ' ' + (e.extension.name || '') + ' ' + (e.extension.description || '')).toLowerCase().includes(q)));
     if (!items.length) {
-      listEl.replaceChildren(all.length ? empty('search', 'No matches') : empty('ext', 'No extensions', 'Extensions give Goose tools (MCP servers).', canEdit ? btn('Add extension', () => extensionDialog(null, load), { icon: 'plus', variant: 'primary' }) : null));
+      listEl.replaceChildren(q ? empty('search', 'No extensions match “' + search.value.trim() + '”', 'Try another search.')
+        : all.length ? empty('ext', filter === 'enabled' ? 'No extensions are enabled' : 'No extensions are disabled', 'Switch one on or off on the All tab.')
+          : empty('ext', 'No extensions yet', canEdit ? 'Extensions give Goose tools (MCP servers): add one with Add extension.' : 'Extensions give Goose tools (MCP servers); none are set up for you yet.',
+            canEdit ? btn('Add extension', () => extensionDialog(null, load), { icon: 'plus' }) : null));
       return;
     }
     listEl.replaceChildren(...items.map((e) => extRow(e)));
@@ -44,14 +47,15 @@ export function renderExtensions(ctx) {
       catch (err) { toastError(err, 'Toggle'); load(); }
     }, { disabled: !canEdit, label: 'Enable ' + extName(x) });
     const detail = kind === 'stdio' ? [x.server.command, ...(x.server.args || [])].join(' ') : (kind === 'http' || kind === 'sse') ? x.server.url : '';
-    return h('div', { class: ['ext-row', e.enabled ? 'on' : 'off'] },
-      h('span', { class: 'ext-icon' }, icon(kind === 'stdio' ? 'terminal' : kind === 'http' || kind === 'sse' ? 'globe' : 'zap', 16)),
+    const kindTitle = kind === 'stdio' ? 'MCP server: a command on this computer' : kind === 'http' || kind === 'sse' ? 'MCP server reached over HTTP' : kind === 'platform' ? 'Platform extension' : 'Built-in extension';
+    return h('div', { class: ['ext-row', e.enabled ? 'is-on' : 'off'] },
+      h('span', { class: 'ext-icon', title: kindTitle }, icon(kind === 'stdio' ? 'terminal' : kind === 'http' || kind === 'sse' ? 'globe' : 'zap', 16)),
       h('div', { class: 'ext-main' },
-        h('div', { class: 'ext-title' }, extName(x), h('span', { class: 'badge' }, kind), x.bundled ? h('span', { class: 'badge' }, 'bundled') : null),
+        h('div', { class: 'ext-title' }, extName(x), x.type === 'mcp' ? h('span', { class: 'badge', title: kindTitle }, kind) : null),
         h('div', { class: 'muted small' }, x.description || ''),
         detail ? h('div', { class: 'mono small muted ext-cmd', title: detail }, detail) : null),
       h('div', { class: 'ext-actions' }, tgl,
-        iconBtn('more', 'More', (ev) => menu(ev.currentTarget, [
+        iconBtn('more', 'More actions for ' + extName(x), (ev) => menu(ev.currentTarget, [
           { label: 'View configuration', icon: 'code', onClick: () => modal({ title: extName(x), size: 'lg', body: h('pre', { class: 'json' }, prettyJson(e)) }) },
           { label: 'Edit…', icon: 'edit', hidden: !canEdit || x.type !== 'mcp', onClick: () => extensionDialog(e, load) },
           '-',
@@ -68,29 +72,29 @@ export function renderExtensions(ctx) {
       all = (r.extensions || []).sort((a, b) => (b.enabled - a.enabled) || extName(a.extension).localeCompare(extName(b.extension)));
       warnings = r.warnings || [];
       draw();
-    } catch (e) { listEl.replaceChildren(banner('error', errMsg(e))); }
+    } catch (e) { listEl.replaceChildren(empty('alert', 'Could not load your extensions', errMsg(e), btn('Try again', () => load(), { size: 'sm', icon: 'refresh' }))); }
   }
 
   const el = h('div', { class: 'view view-page' },
     pageHeader(h('span', { class: 'row' }, iconBtn('menu', 'Toggle sidebar', () => ctx.toggleSidebar(), { class: 'only-mobile' }), 'Extensions'), 'MCP servers and built-ins that give Goose its tools.',
-      [search, iconBtn('refresh', 'Refresh', () => load()), canEdit ? btn('Add extension', () => extensionDialog(null, load), { icon: 'plus', variant: 'primary' }) : null]),
+      [search, btn('Refresh', () => load(), { icon: 'refresh', size: 'sm' }), canEdit ? btn('Add extension', () => extensionDialog(null, load), { icon: 'plus', variant: 'primary' }) : null]),
     h('div', { class: 'page-body' }, !canEdit ? banner('info', 'Read-only: your policy does not allow changing extensions.') : null, warnEl, filterBar, listEl));
   load();
   return { el };
 }
 
 // Key/value rows editor -> [{name, value}]
-function kvEditor(rows, { keyPh = 'NAME', valPh = 'value', secret = false } = {}) {
+function kvEditor(rows, { keyPh = 'NAME', valPh = 'value', secret = false, what = 'Variable' } = {}) {
   const wrap = h('div', { class: 'kv-ed' });
   const list = h('div', { class: 'stack-sm' });
   const add = (k = '', v = '') => {
-    const ki = input({ value: k, placeholder: keyPh, class: 'inp inp-sm mono' });
-    const vi = input({ value: v, placeholder: valPh, class: 'inp inp-sm mono', type: secret ? 'password' : 'text', autocomplete: 'new-password' });
-    const row = h('div', { class: 'row kv-row' }, ki, vi, iconBtn('x', 'Remove', () => row.remove()));
+    const ki = input({ value: k, placeholder: keyPh, 'aria-label': what + ' name', class: 'inp inp-sm mono' });
+    const vi = input({ value: v, placeholder: valPh, 'aria-label': what + ' value', class: 'inp inp-sm mono', type: secret ? 'password' : 'text', autocomplete: 'new-password' });
+    const row = h('div', { class: 'row kv-row' }, ki, vi, iconBtn('x', 'Remove this ' + what.toLowerCase(), () => row.remove()));
     list.appendChild(row);
   };
   (rows || []).forEach((r) => add(r.name, r.value));
-  wrap.append(list, btn('Add', () => add(), { size: 'sm', icon: 'plus', variant: 'ghost' }));
+  wrap.append(list, btn('Add', () => add(), { size: 'sm', icon: 'plus', variant: 'ghost', aria: 'Add ' + what.toLowerCase() }));
   return {
     el: wrap,
     get: () => [...list.querySelectorAll('.kv-row')].map((r) => { const [a, b] = r.querySelectorAll('input'); return { name: a.value.trim(), value: b.value }; }).filter((r) => r.name),
@@ -106,9 +110,9 @@ export function extensionDialog(existing, onDone) {
   const desc = input({ value: (x && x.description) || '', placeholder: 'What does it do?' });
   const timeout = input({ type: 'number', min: '1', value: (x && x.timeout) || 300, class: 'inp inp-sm' });
   const cmd = input({ value: x && x.server && x.server.command ? [x.server.command, ...(x.server.args || [])].map(quoteArg).join(' ') : '', placeholder: 'npx -y @modelcontextprotocol/server-everything', class: 'inp mono' });
-  const env = kvEditor(x && x.server && x.server.env, { secret: true });
+  const env = kvEditor(x && x.server && x.server.env, { secret: true, what: 'Environment variable' });
   const url = input({ value: (x && x.server && x.server.url) || '', placeholder: 'https://example.com/mcp', class: 'inp mono' });
-  const headers = kvEditor(x && x.server && x.server.headers, { keyPh: 'Header', valPh: 'value', secret: true });
+  const headers = kvEditor(x && x.server && x.server.headers, { keyPh: 'Header', valPh: 'value', secret: true, what: 'Header' });
   const bname = input({ value: x && x.type === 'builtin' ? x.name : '', placeholder: 'developer', list: 'gw-builtins' });
   const dl = h('datalist', { id: 'gw-builtins' }, BUILTINS.map((b) => h('option', { value: b })));
   const pane = h('div', { class: 'stack' });

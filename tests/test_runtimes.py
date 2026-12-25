@@ -33,7 +33,10 @@ def test_sandbox_env_puts_the_programs_first_and_keeps_uv_from_downloading(tmp_p
     parts = env["PATH"].split(os.pathsep)
     assert parts[:2] == [goose_dir, py]
     assert parts.count(py) == 1                               # not twice: the gateway's entry is dropped
-    assert r"C:\Windows\System32" in parts
+    if wk.IS_WINDOWS:
+        assert r"C:\Windows\System32" in parts                # then the gateway's PATH
+    else:   # Linux (spec 048): then the fixed system PATH, never the gateway's
+        assert parts[2:] == wk.LINUX_DEFAULT_PATH.split(os.pathsep)
     assert env["UV_PYTHON_DOWNLOADS"] == "never" and env["UV_LINK_MODE"] == "copy"
     # the administrator decides last
     s.data["goose"]["extra_env"] = {"UV_PYTHON_DOWNLOADS": "automatic", "UV_LINK_MODE": "hardlink"}
@@ -41,7 +44,7 @@ def test_sandbox_env_puts_the_programs_first_and_keeps_uv_from_downloading(tmp_p
     assert env["UV_PYTHON_DOWNLOADS"] == "automatic" and env["UV_LINK_MODE"] == "hardlink"
     # a spec of an older gateway (no path_dirs): PATH as before
     w.sandbox = {k: v for k, v in spec.items() if k != "path_dirs"}
-    assert wm._sandbox_env(w, "mxc")["PATH"] == os.environ["PATH"]
+    assert wm._sandbox_env(w, "mxc")["PATH"] == (os.environ["PATH"] if wk.IS_WINDOWS else wk.LINUX_DEFAULT_PATH)
 
 
 def test_sandbox_spec_lists_the_goose_folder_and_read_dirs(tmp_path, monkeypatch):

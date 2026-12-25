@@ -535,7 +535,7 @@ def test_api_rulesets_admin_guard_team_guard_and_me(env, tmp_path, monkeypatch):
             headers=h)
         tp = r.json()["team"]["policy"]
         assert tp["guard"]["enabled"] and tp["guard"]["trusted_extensions"] == ["fetch", "memory"]
-        assert any("Prompt guard on" in w["text"] for w in r.json()["team"]["warnings"])
+        assert any("Goose Web guard on" in w["text"] for w in r.json()["team"]["warnings"])   # spec 051 wording
         g = tc.get("/api/admin/guard").json()
         assert g["health"]["inUse"] is True and next(x for x in g["rulesets"] if x["id"] == spl["id"])["teams"] == ["Ops"]
         # admin guard

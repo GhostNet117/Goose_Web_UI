@@ -261,7 +261,9 @@ def test_vendor_files_match_sha256sums():
         digest, name = line.split("  ", 1)
         assert re.fullmatch(r"[0-9a-f]{64}", digest), line
         sums[name] = digest
-    files = {p.name for p in VENDOR.iterdir() if p.is_file() and p.name not in ("README.md", "SHA256SUMS")}
+    # spec 051: vendor/fonts/ (the self-hosted Inter) is listed with its relative path
+    files = {p.relative_to(VENDOR).as_posix() for p in VENDOR.rglob("*")
+             if p.is_file() and p.name not in ("README.md", "SHA256SUMS")}
     assert set(sums) == files, "SHA256SUMS must list every vendored file (see vendor/README.md)"
     for name, digest in sums.items():
         data = (VENDOR / name).read_bytes()

@@ -277,14 +277,9 @@ def _in_use(c, keys: list[str], sid: str, jobs: set[tuple[str, str]]) -> bool:
 
 
 # ---------------------------------------------------------------------- files
-def _ident(st) -> str:
-    from .uploads import file_ident
-    return file_ident(st)
-
-
 def file_problem(c, owner: dict, row: dict) -> tuple[str, int]:
     """('', size) when the recorded file may be deleted, else (why not, 0). 'gone' = no such file any more."""
-    from .uploads import is_link
+    from .uploads import is_link, same_ident
     p = str(row.get("path") or "")
     if not p:
         return "no file", 0
@@ -305,7 +300,7 @@ def file_problem(c, owner: dict, row: dict) -> tuple[str, int]:
         return "cannot be resolved", 0
     if not c.path_ok(owner, p, write=True):
         return "outside the folders this profile may write", 0
-    if row.get("file_id") and _ident(st) != row["file_id"]:
+    if row.get("file_id") and not same_ident(row["file_id"], st, p):
         return "replaced since the upload", 0
     return "", int(st.st_size)
 

@@ -208,9 +208,14 @@ def _git_exe() -> str:
         if p.is_file():
             return str(p)
     for p in (Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "cmd" / "git.exe",):
-        if p.is_file():
+        # Windows only: elsewhere r"C:\Program Files" is a RELATIVE path - a git.exe in the working directory (A12)
+        if IS_WINDOWS and p.is_file():
             return str(p)
-    return "" if IS_WINDOWS else (shutil.which("git") or "")
+    # POSIX last resort (no absolute PATH folder holds git; with PATH unset shutil.which reads os.confstr CS_PATH):
+    # shutil.which also searches RELATIVE PATH entries (`.`, `work`, an empty one) - the working directory. Its
+    # answer is absolute exactly when it came from an absolute folder, so any other answer is never used (A12).
+    w = "" if IS_WINDOWS else (shutil.which("git") or "")
+    return w if os.path.isabs(w) else ""
 
 
 def _git(args: list[str], cwd: Path, timeout: float = GIT_TIMEOUT) -> tuple[int, str, str]:

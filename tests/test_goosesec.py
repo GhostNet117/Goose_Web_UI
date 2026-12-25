@@ -44,7 +44,8 @@ def test_settings_defaults_until_a_choice_is_stored(env):
     cfg = GS.load(db)
     assert cfg == GS.DEFAULTS and cfg is not GS.DEFAULTS and not GS.chosen(db)
     assert cfg["enabled"] and cfg["classifier"] and cfg["threshold"] == 0.8
-    assert cfg["adversary"] == {"members": False, "native": False, "tools": ["shell"], "rules": ""}   # D4: off
+    assert cfg["adversary"] == {"members": False, "native": False, "tools": ["shell"], "rules": "",   # D4: off
+                                "reviewer": {"route": "", "model": ""}}   # spec 051: the chat's own model
     GS.save(db, GS.clean({"enabled": False}, cfg))
     assert GS.chosen(db) and GS.load(db)["enabled"] is False and GS.load(db)["threshold"] == 0.8
 

@@ -1,5 +1,5 @@
 // Chat view: header (title, folder, mode/provider/model, usage, menu), transcript, composer.
-import { h, btn, iconBtn, menu, toast, toastError, confirmDialog, promptDialog, modal, downloadBlob, prettyJson, fmtNum, fmtCost, shortPath, spinner, empty, errMsg, openErrMsg, select, table, textarea, field, tabs, input, debounce, toggle, banner } from '../ui.js';
+import { h, btn, iconBtn, menu, toast, toastError, confirmDialog, promptDialog, modal, downloadBlob, prettyJson, fmtNum, fmtCost, shortPath, spinner, empty, errMsg, openErrMsg, select, table, textarea, field, tabs, input, debounce, toggle, banner, srOnly } from '../ui.js';
 import { icon } from '../icons.js';
 import { rpc, G } from '../rpc.js';
 import { router } from '../router.js';
@@ -31,7 +31,7 @@ export function renderChat(ctx, sessionId, query = {}) {
   const usageEl = h('div', { class: 'usage', title: 'Context usage' });
   const extChip = h('button', { type: 'button', class: 'chip chip-ext', hidden: true, onclick: () => extensionsDialog(chat) });
   const runPill = h('span', { class: 'run-pill', hidden: true }, h('span', { class: 'sdot s-working' }), 'Working');
-  const moreBtn = iconBtn('more', 'Session menu', () => openMenu());
+  const moreBtn = iconBtn('more', 'Chat actions', () => openMenu());
   const header = h('header', { class: 'chat-head' },
     iconBtn('menu', 'Toggle sidebar', () => ctx.toggleSidebar(), { class: 'only-mobile' }),
     h('div', { class: 'chat-head-main' }, h('div', { class: 'chat-title-row' }, titleEl, runPill), h('div', { class: 'chat-sub' }, folderChip, selects)),
@@ -235,7 +235,7 @@ export function renderChat(ctx, sessionId, query = {}) {
     renderHeader(); renderQueue();
     if (chat.error && !chat.loaded) {
       errorEl.hidden = false;
-      errorEl.replaceChildren(empty('alert', 'Could not open this session', openErrMsg(chat.error, { cwd: chat.cwd }), btn('Retry', () => chat.reload(), { icon: 'refresh' }), btn('Back to herd', () => router.go('/herd'))));
+      errorEl.replaceChildren(empty('alert', 'Could not open this session', openErrMsg(chat.error, { cwd: chat.cwd }), btn('Try again', () => chat.reload(), { icon: 'refresh' }), btn('Go to Herd', () => router.go('/herd'))));
       offerReadOnly(errorEl, chat.id, chat.error, () => chat.reload());   // "Show a read-only copy" (FIX chat-open-readonly-fallback)
     } else errorEl.hidden = true;
   };
@@ -445,7 +445,7 @@ export async function extensionsDialog(chat) {
         failed.length ? h('h4', null, 'Failed to start') : null,
         failed.length ? table([
           { label: 'Extension', render: (n) => h('div', null, h('div', { class: 'strong' }, n), h('pre', { class: 'ext-error' }, String(startErr.get(n)))) },
-          { label: '', class: 'right', render: (n) => canEdit && cfgByName.get(n) ? btn('Retry', async () => {
+          { label: srOnly('Actions'), class: 'right', render: (n) => canEdit && cfgByName.get(n) ? btn('Retry', async () => {
             try {
               // Drop the dead entry first (Goose keeps it listed), then start it again.
               if (keyOf.has(n)) await rpc.call(G('session/extensions/remove'), { sessionId: chat.id, extensionKey: keyOf.get(n) }).catch(() => {});
@@ -455,17 +455,17 @@ export async function extensionsDialog(chat) {
         ], failed) : null,
         h('h4', null, 'Active in this session'),
         table([
-          { label: '', render: () => h('span', { class: 'ok', title: 'Loaded' }, icon('check', 14)) },
+          { label: srOnly('Status'), render: () => h('span', { class: 'ok', title: 'Loaded' }, icon('check', 14), srOnly('Loaded')) },
           { label: 'Extension', render: (r) => h('div', null, h('div', { class: 'strong' }, r.extension.display_name || nm(r), stale.has(r.extensionKey) ? h('span', { class: 'badge badge-warn', title: 'Defined differently in your configuration now' }, ' outdated') : null), h('div', { class: 'muted small' }, r.extension.description || '')) },
           { label: 'Type', render: (r) => h('span', { class: 'badge' }, r.extension.type) },
-          { label: '', class: 'right', render: (r) => canEdit ? btn('Remove', async () => { try { await rpc.call(G('session/extensions/remove'), { sessionId: chat.id, extensionKey: r.extensionKey }); toast('Removed ' + nm(r), { kind: 'success' }); load(); } catch (e) { toastError(e); } }, { size: 'sm', variant: 'danger-soft' }) : null },
-        ], active, { empty: 'No extensions active' }),
+          { label: srOnly('Actions'), class: 'right', render: (r) => canEdit ? btn('Remove', async () => { try { await rpc.call(G('session/extensions/remove'), { sessionId: chat.id, extensionKey: r.extensionKey }); toast('Removed ' + nm(r), { kind: 'success' }); load(); } catch (e) { toastError(e); } }, { size: 'sm', variant: 'danger-soft' }) : null },
+        ], active, { empty: empty('ext', 'No extensions are active in this chat', avail.length ? 'Add one below from your configured extensions.' : 'Add extensions on the Extensions page, then add them here.') }),
         avail.length ? h('h4', null, 'Add from your configured extensions') : null,
         avail.length ? table([
           { label: 'Extension', render: (r) => h('div', null, h('div', { class: 'strong' }, r.extension.display_name || r.extension.name), h('div', { class: 'muted small' }, r.extension.description || '')) },
-          { label: '', class: 'right', render: (r) => canEdit ? btn('Add', async () => { try { await rpc.call(G('session/extensions/add'), { sessionId: chat.id, extension: r.extension }); toast('Added ' + r.extension.name, { kind: 'success' }); load(); } catch (e) { toastError(e); } }, { size: 'sm', icon: 'plus' }) : null },
+          { label: srOnly('Actions'), class: 'right', render: (r) => canEdit ? btn('Add', async () => { try { await rpc.call(G('session/extensions/add'), { sessionId: chat.id, extension: r.extension }); toast('Added ' + r.extension.name, { kind: 'success' }); load(); } catch (e) { toastError(e); } }, { size: 'sm', icon: 'plus' }) : null },
         ], avail) : null);
-    } catch (e) { body.replaceChildren(banner('error', errMsg(e))); }
+    } catch (e) { body.replaceChildren(empty('alert', 'Could not load the extensions of this chat', errMsg(e), btn('Try again', () => load(), { size: 'sm', icon: 'refresh' }))); }
   };
   m = modal({ title: 'Session extensions', size: 'lg', body, footer: [btn('Close', () => m.close())] });
   load();
@@ -482,24 +482,26 @@ export async function toolsDialog(chat) {
     let q = '';
     const list = h('div', { class: 'tool-list' });
     const draw = () => {
-      list.replaceChildren(...tools.filter((t) => !q || (t.name + ' ' + t.description).toLowerCase().includes(q)).map((t) => h('details', { class: 'tool-row' },
+      const shown = tools.filter((t) => !q || (t.name + ' ' + t.description).toLowerCase().includes(q));
+      if (!shown.length) { list.replaceChildren(q ? empty('search', 'No tools match “' + search.value.trim() + '”', 'Try another filter.') : empty('tool', 'This chat has no tools', 'Add extensions with Session extensions in the chat menu.')); return; }
+      list.replaceChildren(...shown.map((t) => h('details', { class: 'tool-row' },
         h('summary', null, icon('tool', 13), h('span', { class: 'mono strong' }, t.name),
           canPerm ? permSelect(t) : t.permission ? h('span', { class: 'badge' }, t.permission) : null),
         h('div', { class: 'muted small' }, t.description || ''),
         h('pre', { class: 'json' }, prettyJson(t.inputSchema)))));
     };
     const permSelect = (t) => {
-      const s = select([{ value: '', label: 'default' }, { value: 'always_allow', label: 'Always allow' }, { value: 'ask_before', label: 'Ask before' }, { value: 'never_allow', label: 'Never allow' }], t.permission || '', { class: 'inp inp-sm', onclick: (e) => e.stopPropagation() });
+      const s = select([{ value: '', label: 'Mode default' }, { value: 'always_allow', label: 'Always allow' }, { value: 'ask_before', label: 'Ask before' }, { value: 'never_allow', label: 'Never allow' }], t.permission || '', { class: 'inp inp-sm', 'aria-label': 'Permission for ' + t.name, onclick: (e) => e.stopPropagation() });
       s.addEventListener('change', async () => {
         if (!s.value) return;
         try { await rpc.call(G('tools/permissions/set'), { toolPermissions: [{ toolName: t.name, permission: s.value }] }); t.permission = s.value; toast('Permission saved', { kind: 'success', timeout: 1500 }); } catch (e) { toastError(e); }
       });
       return s;
     };
-    const search = input({ placeholder: 'Filter ' + tools.length + ' tools…', oninput: debounce(() => { q = search.value.toLowerCase(); draw(); }, 120) });
+    const search = input({ placeholder: 'Filter ' + tools.length + ' tools…', 'aria-label': 'Filter tools', oninput: debounce(() => { q = search.value.toLowerCase(); draw(); }, 120) });
     body.replaceChildren(search, list);
     draw();
-  } catch (e) { body.replaceChildren(banner('error', errMsg(e))); }
+  } catch (e) { body.replaceChildren(empty('alert', 'Could not list the tools of this chat', errMsg(e))); }
 }
 
 export function systemPromptDialog(chat) {
@@ -509,7 +511,7 @@ export function systemPromptDialog(chat) {
   let m;
   m = modal({
     title: 'Session system prompt', size: 'lg',
-    body: h('div', { class: 'stack' }, (store.get('gooseCaps') || {}).persistentSystemPrompt === false ? banner('info', 'This Goose version keeps the override only while the chat is open in this worker. Goose Web applies it again when you reopen the chat, as long as the gateway has not restarted.') : null, h('p', { class: 'muted' }, 'Applies only to this chat. Use Settings → System prompts to change the defaults.'), field('Mode', modeSel), field('Text', ta)),
+    body: h('div', { class: 'stack' }, (store.get('gooseCaps') || {}).persistentSystemPrompt === false ? banner('info', 'This Goose version keeps the override only while the chat is open in this worker. Goose Web applies it again when you reopen the chat, as long as Goose Web has not restarted.') : null, h('p', { class: 'muted' }, 'Applies only to this chat. Use Settings → System prompts to change the defaults.'), field('Mode', modeSel), field('Instructions', ta)),
     footer: [btn('Cancel', () => m.close()), btn('Apply', async () => {
       try { await rpc.call(G('session/system-prompt/set'), { sessionId: chat.id, mode, text: ta.value, ...(mode === 'append' ? { key: 'goose-web' } : {}) }); toast('System prompt updated', { kind: 'success' }); m.close(); } catch (e) { toastError(e, 'System prompt'); }
     }, { variant: 'primary' })],
@@ -529,7 +531,7 @@ export async function diagnosticsDialog(chat) {
       body.replaceChildren(tabs([{ id: 'summary', label: 'Summary' }, { id: 'full', label: 'Full' }], level, (v) => { level = v; load(); }),
         typeof rep === 'string' && /^#|\n#/.test(rep) ? mdElement(rep) : h('pre', { class: 'json tall' }, text),
         h('div', { class: 'row' }, btn('Download', () => downloadBlob(text, 'goose-diagnostics-' + chat.id + (typeof rep === 'string' ? '.txt' : '.json')), { icon: 'download', size: 'sm' })));
-    } catch (e) { body.replaceChildren(banner('error', errMsg(e))); }
+    } catch (e) { body.replaceChildren(empty('alert', 'Could not load the diagnostics', errMsg(e), btn('Try again', () => load(), { size: 'sm', icon: 'refresh' }))); }
   };
   m = modal({ title: 'Diagnostics', size: 'lg', body, footer: [btn('Close', () => m.close())] });
   load();

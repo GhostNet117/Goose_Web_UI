@@ -4,6 +4,7 @@ On GitHub Actions every failed test is also reported as an `::error` workflow an
 the last lines of the failure), so a CI failure can be read from the public check-run annotations without access to
 the job log."""
 import os
+import sys
 
 import pytest
 
@@ -42,6 +43,20 @@ def _no_model_download(monkeypatch):
     monkeypatch.setattr(guardmodel, "_TRANSPORT", httpx.MockTransport(refuse))
 
 
+@pytest.fixture(autouse=True)
+def _no_share_resolution(monkeypatch):
+    """Spec 051 security rounds 2-4: no test resolves a network location or a protected folder on a share for real
+    (an SMB round trip to a TEST-NET address takes seconds): both resolve to themselves, lexically. Tests of the
+    resolution itself replace these again."""
+    from goose_web import policy
+    monkeypatch.setattr(policy, "_resolve_protected_unc", lambda canon: ("", True))
+    monkeypatch.setattr(policy, "resolve_location_unc", lambda canon: (policy.network_location(canon), True))
+    # security loop 2 round 2: where a protected folder physically is (a DFS target) - nothing more, here
+    monkeypatch.setattr(policy, "_add_physical", lambda out, r: True)
+    policy._PROTECTED_NET.clear()
+    policy._LOCATION_REAL.clear()
+
+
 from goose_web import profiles as _profiles  # noqa: E402
 
 _REAL_ACCOUNT_HOME = _profiles.account_home   # before any test replaces it
@@ -68,6 +83,23 @@ def _no_real_home_library(monkeypatch, _empty_account_home):
     from goose_web import profiles
     monkeypatch.setattr(profiles, "account_home", lambda: _empty_account_home)
     monkeypatch.delenv("GOOSE_RECIPE_PATH", raising=False)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    """Outside Windows the tests' temporary folders are pytest's default ones under the system temp folder:
+    pyproject's --basetemp=.pytest_tmp is dropped when it lies inside the checkout (both compared as resolved). On
+    Linux Goose Web refuses a team folder inside its own installation, which for the tests is the checkout. A base
+    temp given outside the checkout is kept; on Windows nothing changes (some hosts deny the user's temp folder)."""
+    if sys.platform == "win32":
+        return
+    base = getattr(config.option, "basetemp", None)
+    if not base:
+        return
+    checkout = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+    real = os.path.realpath(base)
+    if real == checkout or real.startswith(checkout.rstrip(os.sep) + os.sep):
+        config.option.basetemp = None
 
 
 def pytest_runtest_logreport(report):

@@ -9,8 +9,10 @@ this module builds from the member's sandbox spec (context.Ctx.sandbox_spec):
   (in any spelling: `\\\\?\\`, UNC, 8.3, trailing dots/spaces, junctions, case): the gateway's system folder (the
   database, keys, logs), the profiles root, other members' profiles and the native profile - for reading and
   writing; Goose Web's code folders (package, .git, scripts), its venv and base Python, the goose binary folder and
-  the MXC folder - for writing (reading the install folder is allowed: program folders; spec 025 D3). Network (UNC)
-  and device paths are never granted. A file in a read/write folder that is hard-linked to a file outside the
+  the MXC folder - for writing (reading the install folder is allowed: program folders; spec 025 D3). Device paths
+  are never granted; a network (UNC) path only as a team's network location (spec 051: another computer, no
+  administrative share, resolved before it is granted - never one that leads elsewhere or exposes a protected
+  folder). A file in a read/write folder that is hard-linked to a file outside the
   read/write folders stops the start (MXC grants are path-based);
 - network: nothing, or - when the member may use the internet or relayed local services - only the member's own
   egress proxy in the gateway (egress.py), which decides every destination;
@@ -754,6 +756,21 @@ UNC_REFUSED = "a network (UNC) path; MXC grants only local folders (a share on t
               "for a protected folder)"
 
 
+def _network_canonical(raw: str) -> tuple[str, str]:
+    r"""Spec 051: (\\\\server\\share\\..., '') for a network location a team may hold (policy.network_location_problem:
+    another computer, not an administrative share, no device form, no '..'), else ('', why). MXC 1.0.1 grants such a
+    folder with the same read / write / deny semantics as a local one (spec 051 spike s1-s3); a share of THIS
+    computer stays refused - it could be another name for a protected folder (MX-6)."""
+    from .policy import network_location, network_location_problem
+    canon = network_location(raw)
+    if not canon:
+        return "", UNC_REFUSED
+    why = network_location_problem(canon)
+    if why:
+        return "", f"a network (UNC) path that is not a usable network location: {why}"
+    return canon, ""
+
+
 def canonical_path(p: str) -> tuple[str, str]:
     """(canonical absolute local path, '') or ('', why it cannot be granted). MX-6: \\\\?\\X:\\ prefixes removed,
     '/' -> '\\', trailing dots and spaces of every component removed (Windows ignores them), normalised; device
@@ -783,14 +800,14 @@ def canonical_path(p: str) -> tuple[str, str]:
         if s[2:4] == "?\\":
             rest = s[4:]
             if rest[:4].upper() == "UNC\\":
-                return "", UNC_REFUSED
+                return _network_canonical(raw)        # spec 051: a team's network location
             if not (len(rest) >= 3 and rest[0].isalpha() and rest[1:3] == ":\\"):
                 return "", "a device path"
             s = rest
         elif s[2:4] == ".\\":
             return "", "a device path"
         else:
-            return "", UNC_REFUSED
+            return _network_canonical(raw)            # spec 051: a team's network location
     drive, tail = os.path.splitdrive(s)
     if not (len(drive) == 2 and drive[0].isalpha() and drive[1] == ":") or not tail.startswith("\\"):
         return "", "not an absolute path"
@@ -821,6 +838,10 @@ def _forms(p: str) -> set[str]:
     c, why = canonical_path(p)
     if why:
         return {_norm(os.path.abspath(p))}
+    if c.startswith("\\\\"):
+        # security round 2 (CWE-400): a protected folder on a share is compared in its canonical form only, never
+        # resolved over SMB here (grant checks run at a worker start, on the event loop) - as policy._real_root
+        return {_norm(c)}
     return {_norm(c), _norm(_real(c))}
 
 
@@ -830,8 +851,16 @@ def _under(a: str, b: str) -> bool:
 
 
 def resolved(p: str) -> str:
-    """The canonical, long, link-resolved form MXC gets (the very form grant_problem checked)."""
+    """The canonical, long, link-resolved form MXC gets (the very form grant_problem checked). A network location is
+    given in its canonical form, unresolved (spec 051: a worker start never waits for a share)."""
+    if IS_WINDOWS and is_unc_path(str(p or "")):
+        from .policy import network_location
+        canon = network_location(p)
+        if canon:
+            return canon          # security round 2: lexical - never resolved over SMB, never dropped for a deny
     c, why = canonical_path(p)
+    if not why and c.startswith("\\\\"):
+        return c
     return _real(c if not why else p)
 
 
@@ -868,12 +897,46 @@ def grant_problem(path: str, mode: str, *, profile_root: str, profiles_root: str
                   protected_write: list[str] = (), protected_any: list[str] = ()) -> str:
     """'' when `path` may be granted with `mode` ('modify' | 'read') to the member whose profile is `profile_root`,
     else why not. Compared in canonical form (canonical_path: \\\\?\\, case, trailing dots/spaces, '/') and after
-    resolving links (junctions, symlinks, 8.3 names); UNC and device paths are refused (MX-6)."""
+    resolving links (junctions, symlinks, 8.3 names); device paths are refused (MX-6), a network path unless it is
+    an allowed network location (spec 051, below)."""
     if not path:
         return "not an absolute path"
     canon, why = canonical_path(path)
     if why:
         return why
+    if canon.startswith("\\\\"):
+        # spec 051: an allowed network location (canonical_path checked it against policy.network_location_problem).
+        # Resolved only as below (round 4), off the event loop. Security round 1 (C-11 on shares): the folders protected below
+        # may themselves be on a share (a redirected AppData, a profiles or system folder on a file server) - compared
+        # in their network form.
+        from . import policy as _pol
+        if _pol.on_event_loop():
+            # security round 3 (CWE-636): the protected folders' network forms and their servers' addresses are
+            # resolved off the event loop only (workers._start_mxc checks grants in a thread). On the loop they could
+            # come from an empty cache - a missed call site is refused here (fail closed), never granted unchecked.
+            return "a network location's grant is checked off the event loop only"
+        # security round 4 (CWE-41): where the location really leads, resolved once (bounded; a DFS namespace path
+        # gives its target). One that cannot be checked now is not granted at this start; one that leads to another
+        # server or share is refused (as the file API refuses every path in it); its real place is checked too.
+        real_place, ok = _pol.resolve_location_unc(canon)
+        if not ok:
+            return "the share could not be checked for where it leads (its server did not answer in time)"
+        if real_place == _pol.DFS_NAMESPACE:      # loop 2 round 2 (CWE-59): links in it refer to any server
+            return "the share is part of a DFS namespace (its links can lead to other servers): grant each target share"
+        if real_place and _pol.location_leads_elsewhere(canon, real_place):
+            return "the share leads to another place (a DFS link or a redirect): grant that folder itself"
+        for form in dict.fromkeys([canon, *([real_place] if real_place else [])]):
+            if _pol.network_location_protected(form, profiles_root=profiles_root, system_dir=system_dir,
+                                               native_roots=list(protected_any or [])):
+                return _pol.PROTECTED_ON_SHARE
+            if mode == "modify" and _pol.network_overlaps_protected(form, list(protected_write or [])):
+                return "the Goose Web install or MXC folder (never writable for members) or a folder above it"
+        real_net = _pol.network_location(real_place) if real_place else ""
+        if real_net and _pol._plain_path(real_net) != _pol._plain_path(canon):
+            # loop 2 round 5 (CWE-41): MXC gets the location as written - written through a link or a short name on
+            # the server, its denied and read-only folders (real names) would not hold in the sandbox
+            return f"the location is written through a link or a short name on the server (it really is {real_net})"
+        return ""
     real = _real(canon)
     if real.startswith("\\\\"):
         return "it resolves to a network (UNC) or device path"
@@ -918,7 +981,8 @@ def read_dir_problems(settings, native_roots: list[str] | None = None) -> list[t
                system_dir=str(settings.system_dir), protected_write=[], protected_any=natives)
     out = []
     for d in [str(x) for x in (settings.get("sandbox", "read_dirs") or []) if x]:
-        why = grant_problem(d, "read", **ctx)
+        # spec 051: network locations are TEAM locations; sandbox.read_dirs stay local program folders (MX-6)
+        why = UNC_REFUSED if is_unc_path(d) else grant_problem(d, "read", **ctx)
         if why:
             out.append((d, why))
             if (d, why) not in _READ_DIR_LOGGED:
@@ -1016,6 +1080,17 @@ def deny_problem(path: str, *, profile_root: str, profiles_root: str, system_dir
     sandbox empty). Both the given path and the link-resolved form are checked (canonical_path, like grant_problem)."""
     if not path:
         return "not an absolute path"
+    if IS_WINDOWS and is_unc_path(str(path)):
+        # spec 051: a denied folder inside a network location; denying a whole share would deny the location itself.
+        # Security round 2 (CWE-636): checked lexically - a deny only takes access away, so it needs no "another
+        # computer" or reachability answer, and a cached answer that changed since the grant was checked must never
+        # drop it from the sandbox policy
+        from .policy import network_location
+        canon = network_location(path)
+        if not canon:
+            return UNC_REFUSED
+        return "a share root cannot be denied (remove the location instead)" \
+            if len(canon[2:].split("\\")) <= 2 else ""
     canon, why = canonical_path(path)
     if why:
         return why
@@ -1060,6 +1135,29 @@ def filter_denies(denies: list[str] | tuple, **ctx) -> tuple[list[str], list[tup
             seen.add(k)
             kept.append(r)
     return sorted(kept, key=_norm), refused
+
+
+def align_network_denies(denies: list[str], grants: dict[str, str]) -> list[str]:
+    """Security round 5 (CWE-41): a denied folder on a share written with another name of a granted share's server
+    (an address, a short name) is added in that grant's spelling too - MXC compares paths as text, so the deny must
+    name the folder the way the grant does to win over it. Off the event loop (same_server may look names up)."""
+    from . import policy as _pol
+    out = list(denies)
+    grant_unc = [(g, _pol.network_location(g)) for g in grants if is_unc_path(str(g))]
+    for d in denies:
+        dc = _pol.network_location(d) if is_unc_path(str(d)) else ""
+        if not dc:
+            continue
+        dparts = dc[2:].split("\\")
+        for _g, gc in grant_unc:
+            if not gc:
+                continue
+            gparts = gc[2:].split("\\")
+            if gparts[1].lower() != dparts[1].lower() or gparts[0].lower() == dparts[0].lower():
+                continue
+            if _pol.same_server(gparts[0], dparts[0]):
+                out.append("\\\\" + "\\".join([gparts[0], *dparts[1:]]))
+    return sorted(dict.fromkeys(out), key=_norm)
 
 
 def filter_grants(grants: dict[str, str], **ctx) -> tuple[dict[str, str], list[tuple[str, str]]]:
@@ -1285,7 +1383,9 @@ def hardlink_escapes(rw_paths: list[str], seconds: float = HARDLINK_SCAN_SECONDS
     MXC grants are path policy: such a link reads and writes a file outside every grant (links can only be made
     outside MXC - by an agent on the AppContainer backend/fallback, or on the host). Bounded walk (`seconds`,
     `max_entries`), reparse points (junctions, symlinks, mount points) not followed.
-    Returns ([(file, outside name)] - at most 20, complete, entries seen)."""
+    Returns ([(file, outside name)] - at most 20, complete, entries seen). Spec 051: network locations are not
+    walked - a hard link on a share lives on the server's volume and cannot name a file of this computer."""
+    rw_paths = [p for p in rw_paths if p and not is_unc_path(p)]
     roots = [_norm(_real(p)) for p in rw_paths if p]
     found: list[tuple[str, str]] = []
     end = time.monotonic() + seconds

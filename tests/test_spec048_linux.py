@@ -87,7 +87,10 @@ def test_cleaning_a_team_policy_removes_a_grant_that_is_also_denied(tmp_path):
     assert out["deny_roots"] == [sub]
 
 
-def test_deny_roots_validation_and_warnings(tmp_path):
+def test_deny_roots_validation_and_warnings(tmp_path, monkeypatch):
+    # Linux refuses a team folder in the Goose Web install folder (policy._folder_grant_problem_posix), and tmp_path
+    # lies in this clone (--basetemp=.pytest_tmp): the install is somewhere else for this test
+    monkeypatch.setattr(pol, "__file__", str(tmp_path / "install" / "goose_web" / "policy.py"))
     where = dict(profiles_root=str(tmp_path / "profiles"), system_dir=str(tmp_path / "sys"),
                  native_roots=[], users_root=str(tmp_path / "Users"), own_home=str(tmp_path / "Users" / "me"))
     rw = tmp_path / "shared"
@@ -95,6 +98,9 @@ def test_deny_roots_validation_and_warnings(tmp_path):
     (tmp_path / "profiles").mkdir()
     pol.check_team_folders({"allowed_roots": [str(rw)], "deny_roots": [str(rw / "sub")]}, **where)  # fine
     pol.check_team_folders({"deny_roots": [str(rw)]}, **where)                                       # outside any grant: fine
+    if POSIX:
+        with pytest.raises(ValueError, match="install folder"):
+            pol.check_team_folders({"allowed_roots": [str(tmp_path / "install" / "data")]}, **where)
     for bad, match in ((str(tmp_path / "profiles"), "profiles root"),
                        (str(tmp_path / "sys"), "system folder"),
                        (str(tmp_path), "profiles root")):
@@ -420,12 +426,15 @@ def test_linux_sandbox_env_is_an_allow_list(tmp_path, monkeypatch):
     w = wk.Worker(key="alice", username="alice", path_root=str(root), native=False,
                   sandbox={"name": "GooseWeb.t.alice.x", "profile_root": str(root), "path_dirs": []})
     monkeypatch.setattr(wk, "IS_WINDOWS", False)
+    monkeypatch.delenv("LANG", raising=False)                 # not set: C.UTF-8 (the gateway's own LANG is passed on)
     env = wm._sandbox_env(w, "mxc")
     assert env["PATH"] == wk.LINUX_DEFAULT_PATH
     assert env["HOME"] == str(root) and env["XDG_CONFIG_HOME"] == str(root / "config")
     assert env["TMPDIR"] == str(root / "tmp") and os.path.isdir(env["TMPDIR"])
     assert env["LANG"] == "C.UTF-8" and "APPDATA" not in env and "USERPROFILE" not in env
     assert "gateway-secret" not in json.dumps(env) and "OPENAI_API_KEY" not in env
+    monkeypatch.setenv("LANG", "de_DE.UTF-8")
+    assert wm._sandbox_env(w, "mxc")["LANG"] == "de_DE.UTF-8"
 
 
 async def test_egress_plain_url_and_credential():

@@ -374,6 +374,20 @@ class Counters:
         self.routes: dict[str, dict] = {}
         self.members: dict[int, dict] = {}
         self.last_error: dict[str, dict] = {}
+        # Spec 051 FR-006: adversary reviews per reviewer route - answered there, or by the chat's own model instead
+        self.reviews: dict[str, dict] = {}
+
+    def review(self, route: str, redirected: bool, not_allowed: bool = False) -> None:
+        """redirected = answered by the reviewer route; else the chat's own model answered: `fallback` (the reviewer
+        could not answer) or `notAllowed` (security round 1: this member may not use the reviewer route and model)."""
+        r = self.reviews.setdefault(route, {"redirected": 0, "fallback": 0, "notAllowed": 0, "lastAt": None})
+        if redirected:
+            r["redirected"] += 1
+            r["lastAt"] = time.time()
+        elif not_allowed:
+            r["notAllowed"] = int(r.get("notAllowed") or 0) + 1
+        else:
+            r["fallback"] += 1
 
     def _r(self, route: str) -> dict:
         return self.routes.setdefault(route, {"requests": 0, "ok": 0, "refused": 0, "errors": 0, "bytesIn": 0,
@@ -409,7 +423,8 @@ class Counters:
     def describe(self) -> dict:
         return {"since": self.since, "routes": {k: dict(v) for k, v in self.routes.items()},
                 "members": {str(k): dict(v) for k, v in self.members.items()},
-                "lastError": {k: dict(v) for k, v in self.last_error.items()}}
+                "lastError": {k: dict(v) for k, v in self.last_error.items()},
+                "reviews": {k: dict(v) for k, v in self.reviews.items()}}
 
 
 # ----------------------------------------------------------------------------------------------- the service
@@ -825,17 +840,133 @@ class ModelGateway:
                 self.counters.refused(user["id"], route.id if route else "-", ERR_ROUTE[0], known)
                 self._audit_refusal(user, route.id if route else "-", ERR_ROUTE[0], model)
                 return _error(ERR_ROUTE)
+        # Spec 051 FR-003..FR-005: Goose's adversary review goes to the reviewer model when one is chosen - only after
+        # the member's own route and model were allowed above. When the reviewer cannot answer, the request goes on
+        # unchanged to that route and model (the chat's own), so a review is never lost; the rate limit counts once.
+        limited = False
+        target = self._review_target(payload)
+        if target is not None and not self.reviewer_allowed(user, *target):
+            # Security round 1 (CWE-863): the review shape is text the member controls, so it can never be a grant.
+            # The reviewer route answers only members who may use that route and model anyway; everyone else's
+            # review stays on the chat's own route and model, which were authorized above.
+            self.counters.review(target[0].id, redirected=False, not_allowed=True)
+            target = None
+        if target is not None:
+            if not self.limiter.hit(str(user["id"])):
+                self.counters.refused(user["id"], route.id, ERR_LIMIT[0])
+                return _error(ERR_LIMIT)
+            limited = True
+            sent = await self._send_review(request, user, payload, len(raw), *target)
+            if sent is not None:
+                return sent
         secret = self._secret(route)
         if route.credential and not secret:
             self.counters.failed(user["id"], route.id, ERR_UPSTREAM_AUTH[0], f"secret {route.credential} is missing")
             return _error(ERR_UPSTREAM_AUTH, f"credential {route.credential!r} is not configured")
-        if not self.limiter.hit(str(user["id"])):
+        if not limited and not self.limiter.hit(str(user["id"])):
             self.counters.refused(user["id"], route.id, ERR_LIMIT[0])
             return _error(ERR_LIMIT)
         self.counters.request(user["id"], route.id, len(raw))
         upstream = route.upstream_for(model) or model
         body = _with_request_params({**payload, "model": upstream}, route, model)
         return await self._forward(request, user, route, body, secret or "")
+
+    # ------------------------------------------------------------------ spec 051: the reviewer model
+    def _review_target(self, payload: dict) -> tuple[ModelRoute, str] | None:
+        """(reviewer route, its member-facing model) when a reviewer model is chosen (Admin > Security) and `payload`
+        is Goose's adversary review; else None. A chosen reviewer that is no longer a route and model of this gateway
+        counts as a fallback: the chat's own model answers."""
+        from . import goosesec
+        try:
+            cfg = self._cached("goosesec", lambda: goosesec.load(self.db))
+            rid, model = goosesec.reviewer_of(cfg)
+        except Exception:
+            log.exception("model gateway: the reviewer setting could not be read; reviews use the chat's own model")
+            return None
+        if not rid or not is_adversary_review(payload):
+            return None
+        route = self.route_by_id(rid)
+        if route is None or route.upstream_for(model) is None:
+            self.counters.review(rid, redirected=False)
+            return None
+        return route, model
+
+    def reviewer_allowed(self, user: dict, route: ModelRoute, model: str) -> bool:
+        """Security round 1 (CWE-863): a review is answered by the reviewer route only for a member who may use that
+        route and model through this gateway anyway (the same checks chat() makes for the member's own route), so
+        choosing a reviewer model never widens what a member can reach."""
+        try:
+            return self._route_allowed(user, route) and model in self._route_models_for(user, route)
+        except Exception:
+            log.exception("model gateway: reviewer authorization failed; this review uses the chat's own model")
+            return False
+
+    def reviewer_reach(self, users: list[dict], options: list[ModelRoute] | None = None) -> dict[str, dict[str, int]]:
+        """For the admin page: {route id: {model: how many of `users` may use it}} - whose reviews a reviewer model
+        would answer. One routes_for / _route_models_for per user and route (both cached)."""
+        routes = list(self.routes if options is None else options)
+        reach: dict[str, dict[str, int]] = {r.id: {m: 0 for m in r.models} for r in routes}
+        for u in users:
+            try:
+                mine = {r.id for r in self.routes_for(u)}
+                for r in routes:
+                    if r.id in mine:
+                        for m in self._route_models_for(u, r):
+                            if m in reach[r.id]:
+                                reach[r.id][m] += 1
+            except Exception:
+                log.exception("model gateway: reviewer reach for user %s", u.get("id"))
+        return reach
+
+    async def _send_review(self, request: Request, user: dict, payload: dict, size: int, route: ModelRoute,
+                           model: str) -> Response | None:
+        """Forward a review to the reviewer route (counted on it, like any request of this member). None = it could
+        not be answered there (no credential, or an error status before any answer was streamed): the caller sends
+        the original request to the member's own route instead."""
+        secret = self._secret(route)
+        if route.credential and not secret:
+            self.counters.failed(user["id"], route.id, ERR_UPSTREAM_AUTH[0], "reviewer: credential missing")
+            self.counters.review(route.id, redirected=False)
+            return None
+        self.counters.request(user["id"], route.id, size)
+        resp = await self._forward(request, user, route, reviewer_body(payload, route, model), secret or "",
+                                   review=True)
+        if resp.status_code >= 400:
+            self.counters.review(route.id, redirected=False)
+            return None
+        # security round 3 (CWE-636): Goose gets the reviewer's answer only when it holds a verdict Goose can read -
+        # a cut-off or verdict-less answer would let the tool call run; the chat's own model answers instead
+        try:
+            answer = json.loads(bytes(resp.body or b"").decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, AttributeError):
+            answer = None
+        so = payload.get("stream_options")
+        try:      # round 6 note: a malformed answer (odd field types) falls back as well - never a 500 to Goose
+            verdict = review_verdict(answer)
+            reply = None if verdict is None else review_reply(
+                answer, verdict, payload.get("stream") is True, isinstance(so, dict) and so.get("include_usage") is True)
+        except Exception:
+            verdict = reply = None
+        if reply is None:
+            log.info("model gateway: the reviewer route %s gave no readable verdict (cut off or not ALLOW/BLOCK); the "
+                     "chat's own model reviews this tool call", route.id)
+            self.counters.review(route.id, redirected=False)
+            return None
+        self.counters.review(route.id, redirected=True)
+        return reply
+
+    def reviewer_stats(self) -> dict:
+        """FR-006: reviews of the chosen reviewer route since the gateway started: {route, redirected, fallback,
+        lastAt, since}; numbers only."""
+        from . import goosesec
+        try:
+            rid, model = goosesec.reviewer_of(self._cached("goosesec", lambda: goosesec.load(self.db)))
+        except Exception:
+            rid, model = "", ""
+        r = self.counters.reviews.get(rid) or {} if rid else {}
+        return {"route": rid, "model": model, "redirected": int(r.get("redirected") or 0),
+                "fallback": int(r.get("fallback") or 0), "notAllowed": int(r.get("notAllowed") or 0),
+                "lastAt": r.get("lastAt"), "since": self.counters.since}
 
     def _secret(self, route: ModelRoute) -> str | None:
         """The vendor credential. A config.yaml route's credential lives in Goose Web's own store (A2) - the
@@ -859,7 +990,8 @@ class ModelGateway:
             value = self._cached(f"secret:{route.secrets_from}:{route.credential}", load_file)
         return value.strip() if isinstance(value, str) and value.strip() else None
 
-    async def _forward(self, request: Request, user: dict, route: ModelRoute, body: dict, secret: str) -> Response:
+    async def _forward(self, request: Request, user: dict, route: ModelRoute, body: dict, secret: str,
+                       review: bool = False) -> Response:
         import httpx
         anthropic = (route.engine == "anthropic")
         want_stream = bool(body.get("stream"))
@@ -955,7 +1087,7 @@ class ModelGateway:
             tokens = 0
             if anthropic:
                 with contextlib.suppress(Exception):
-                    j = from_anthropic_response(resp.json() or {}, str(body.get("model") or ""))
+                    j = from_anthropic_response(resp.json() or {}, str(body.get("model") or ""), review=review)
                     tokens = int((j.get("usage") or {}).get("total_tokens") or 0)
                     self.counters.ok(user["id"], route.id, 0, tokens, ms)
                     return JSONResponse(j, headers=NO_STORE)
@@ -1224,8 +1356,8 @@ def to_anthropic_body(body: dict, upstream_model: str) -> dict:
     return out
 
 
-def from_anthropic_response(j: dict, model: str) -> dict:
-    """Anthropic message -> OpenAI chat.completion."""
+def from_anthropic_response(j: dict, model: str, review: bool = False) -> dict:
+    """Anthropic message -> OpenAI chat.completion (`review`: a reviewer's answer - _anthropic_stop strict)."""
     text = []
     tool_calls = []
     for block in j.get("content") or []:
@@ -1243,15 +1375,21 @@ def from_anthropic_response(j: dict, model: str) -> dict:
     usage = j.get("usage") or {}
     return {"id": j.get("id") or "chatcmpl-gw", "object": "chat.completion", "created": int(time.time()),
             "model": model, "choices": [{"index": 0, "message": message,
-                                         "finish_reason": _anthropic_stop(j.get("stop_reason"))}],
+                                         "finish_reason": _anthropic_stop(j.get("stop_reason"), strict=review)}],
             "usage": {"prompt_tokens": int(usage.get("input_tokens") or 0),
                       "completion_tokens": int(usage.get("output_tokens") or 0),
                       "total_tokens": int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)}}
 
 
-def _anthropic_stop(reason: Any) -> str:
-    return {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length", "tool_use": "tool_calls"}.get(
-        str(reason or ""), "stop")
+_ANTHROPIC_STOPS = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length", "tool_use": "tool_calls",
+                    "refusal": "content_filter", "model_context_window_exceeded": "length", "pause_turn": "length"}
+
+
+def _anthropic_stop(reason: Any, strict: bool = False) -> str:
+    """An Anthropic stop_reason as an OpenAI finish_reason. Security loop 2 (CWE-636): for a review (`strict`) only
+    end_turn and stop_sequence are a normal end - any other or missing reason is not, so an ALLOW in an answer that
+    was ended early is no verdict (review_verdict); a chat keeps "stop" for a reason it does not know."""
+    return _ANTHROPIC_STOPS.get(str(reason or ""), "length" if strict else "stop")
 
 
 class _AnthropicStream:
@@ -1325,6 +1463,158 @@ def _with_request_params(body: dict, route: ModelRoute, model: str) -> dict:
             continue
         out[k] = v
     return out
+
+
+# ----------------------------------------------------------------------------------------------- adversary review
+# Spec 051: the reviewer model. Goose's adversary review always calls the chat's own provider and model (Goose has no
+# setting for another). A sandboxed member's model calls all come through this gateway, so here - and only for a
+# request of exactly the shape of Goose's review - the call can be answered by the model the administrator chose.
+_WS_RE = re.compile(r"\s+")
+_NOT_A_REVIEW_KEYS = ("tools", "functions", "tool_choice", "function_call", "response_format")
+
+
+def _plain_text(content: Any) -> str | None:
+    """The text of an OpenAI message `content`: a string, or a non-empty list made ONLY of text parts; else None (an
+    image or any other part means it is not a review)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and content:
+        texts: list[str] = []
+        for part in content:
+            if not (isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)):
+                return None
+            texts.append(part["text"])
+        return "\n".join(texts)
+    return None
+
+
+def is_adversary_review(payload: Any) -> bool:
+    """FR-003 (c): True only for the exact shape of Goose's adversary review (goosesec.ADVERSARY_*; real Goose 1.61.1
+    measured in spec 051 spike s4): two messages - the reviewer's system prompt (role system or developer) and one
+    user message built from the review template - and no tools, functions, tool choice or response format, n 1."""
+    from .goosesec import (ADVERSARY_SYSTEM_PROMPT, ADVERSARY_USER_MARK, ADVERSARY_USER_PREFIX,
+                           ADVERSARY_USER_SUFFIX)
+    if not isinstance(payload, dict):
+        return False
+    if any(payload.get(k) for k in _NOT_A_REVIEW_KEYS) or payload.get("n") not in (None, 1):
+        return False
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list) or len(msgs) != 2 or not all(isinstance(m, dict) for m in msgs):
+        return False
+    if msgs[0].get("role") not in ("system", "developer") or msgs[1].get("role") != "user":
+        return False
+    system, user = _plain_text(msgs[0].get("content")), _plain_text(msgs[1].get("content"))
+    if system is None or user is None or len(user) > MAX_BODY:
+        return False
+    if _WS_RE.sub(" ", system).strip() != ADVERSARY_SYSTEM_PROMPT:
+        return False
+    user = user.replace("\r\n", "\n")
+    return user.startswith(ADVERSARY_USER_PREFIX) and user.endswith(ADVERSARY_USER_SUFFIX) \
+        and ADVERSARY_USER_MARK in user
+
+
+def reviewer_body(payload: dict, route: ModelRoute, model: str) -> dict:
+    """FR-004: what the reviewer route receives - the model, the two messages as plain text and the reviewer route's
+    own request parameters for that model. Nothing else of the member's request (no effort, temperature or provider
+    extras of the chat's model). Security round 3 (CWE-636): the output limit is the one Goose asked for (none: the
+    route's own) - never lowered, so a reviewer that reasons first still reaches its verdict - and the answer is
+    asked for whole, never as a stream: the gateway checks the verdict (review_verdict) before Goose sees it."""
+    msgs = payload["messages"]
+    body: dict[str, Any] = {
+        "model": route.upstream_for(model) or model,
+        "messages": [{"role": "system", "content": _plain_text(msgs[0].get("content")) or ""},
+                     {"role": "user", "content": (_plain_text(msgs[1].get("content")) or "").replace("\r\n", "\n")}],
+    }
+    asked: dict[str, int] = {}
+    for k in ("max_tokens", "max_completion_tokens"):
+        v = payload.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            body[k] = asked[k] = v
+    out = _with_request_params(body, route, model)
+    # loop 2 round 3 (CWE-770): the output limit is what Goose asked for, but never above a limit the reviewer
+    # route DECLARES for the model (its request_params - an administrator's cap, which every other request keeps):
+    # min(asked, declared) in every limit key that is sent (a server honours either key). With no declared limit
+    # Goose's stands (rounds 3/5 and the hardening: a request_params value is never a way around it); without
+    # either, none is sent. A cap that cuts a review short only makes it fall back: a cut-off ALLOW is no verdict.
+    entry = next((e for e in (route.model_meta or []) if isinstance(e, dict) and e.get("name") == model), None)
+    rp = entry.get("request_params") if isinstance(entry, dict) else None
+    caps = [v for k in ("max_tokens", "max_completion_tokens") if isinstance(rp, dict)
+            and isinstance(v := rp.get(k), int) and not isinstance(v, bool) and v > 0]
+    if asked or caps:
+        limit = min(([max(asked.values())] if asked else []) + caps)
+        for k in ("max_tokens", "max_completion_tokens"):
+            if k in out or k in asked:
+                out[k] = limit
+    for k in (*_NOT_A_REVIEW_KEYS, "stream", "stream_options"):   # never a tool call; always one whole answer
+        out.pop(k, None)
+    return out
+
+
+# hardening: the two words in ASCII letters only, any case - with re.IGNORECASE Unicode case folding let the KELVIN
+# SIGN (U+212A) stand for the k of BLOCK, and the verdict handed to Goose would have been neither word. Spelled out
+# instead of re.ASCII so a letter right after the word (ALLOWED, ALLOWé) still means no verdict (Unicode \b).
+# Loop 2 round 4 (CWE-636): a first word that STARTS with BLOCK (BLOCKED, Blocking, BLOCKS) is a block - failing
+# closed, never a second judgement by the chat's own model; a longer word that starts with ALLOW (ALLOWED) stays none.
+_VERDICT_RE = re.compile(r"^[\s*_`#>\"'\-]*(?:([Aa][Ll][Ll][Oo][Ww])\b|([Bb][Ll][Oo][Cc][Kk])\w*)[\s*_`\"'.:\-]*")
+
+
+def review_verdict(answer: Any) -> str | None:
+    """Security round 3 (CWE-636): the reviewer's answer as Goose asked for it - 'ALLOW' or 'BLOCK' on the first
+    line, the reason after it - or None when it holds no verdict to trust: no ALLOW or BLOCK at the start of its
+    first line, an ALLOW in an answer that was cut off (finish_reason 'length') or stopped for another reason, or not
+    an answer at all. Round 5: a BLOCK on the first line counts even when the reason was cut off (failing closed).
+    None makes the review fall back to the chat's own model, as a failed reviewer does; a verdict is never guessed."""
+    if not isinstance(answer, dict):
+        return None
+    choices = answer.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return None
+    ch = choices[0]
+    msg = ch.get("message")
+    if not isinstance(msg, dict):         # hardening: a message that is not an object is no answer (never raises)
+        return None
+    content = _plain_text(msg.get("content"))
+    if not content or not content.strip():
+        return None
+    first, _, rest = content.strip().partition("\n")
+    m = _VERDICT_RE.match(first)
+    if not m:
+        return None
+    verdict = "ALLOW" if m.group(1) else "BLOCK"
+    # loop 2 round 2 (CWE-636): an ALLOW counts only from an answer that says it ended normally ("stop") - a missing
+    # finish_reason (some OpenAI-compatible providers leave it out) is not trusted either; a BLOCK always counts
+    if ch.get("finish_reason") != "stop" and verdict != "BLOCK":
+        # cut off ('length') or stopped for another reason: an ALLOW is not trusted - the rest might have turned
+        # it - so the chat's own model reviews. Security round 5 (CWE-636): a BLOCK the reviewer already gave on its
+        # first line counts (failing closed): a cut-off reason must not let the tool call be judged again.
+        return None
+    reason = (first[m.end():].strip(" *_`\"'.:-\t") + "\n" + rest).strip()
+    return verdict + ("\n" + reason if reason else "")
+
+
+def review_reply(answer: dict, verdict: str, stream: bool, include_usage: bool) -> Response:
+    """The checked review for Goose: the reviewer's answer with its text in Goose's form (review_verdict) - as JSON,
+    or, when Goose asked for a stream, as the same answer in OpenAI stream chunks."""
+    created = answer.get("created")    # hardening: a malformed field of the reviewer's answer never raises
+    created = int(created) if isinstance(created, (int, float)) and not isinstance(created, bool) \
+        and 0 < created < 1e11 else int(time.time())
+    base = {"id": str(answer.get("id") or "chatcmpl-review")[:200], "created": created,
+            "model": str(answer.get("model") or "")}
+    usage = answer.get("usage") if isinstance(answer.get("usage"), dict) else None
+    if not stream:
+        out = {**base, "object": "chat.completion",
+               "choices": [{"index": 0, "message": {"role": "assistant", "content": verdict}, "finish_reason": "stop"}]}
+        if usage is not None:
+            out["usage"] = usage
+        return JSONResponse(out, headers=NO_STORE)
+    chunk = {**base, "object": "chat.completion.chunk"}
+    parts = [{**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": verdict},
+                                    "finish_reason": None}]},
+             {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+    if include_usage and usage is not None:
+        parts.append({**chunk, "choices": [], "usage": usage})
+    data = b"".join(b"data: " + json.dumps(x).encode("utf-8") + b"\n\n" for x in parts) + b"data: [DONE]\n\n"
+    return Response(data, media_type="text/event-stream", headers=NO_STORE)
 
 
 def _redact(url: str) -> str:

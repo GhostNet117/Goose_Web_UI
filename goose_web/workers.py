@@ -842,7 +842,11 @@ class WorkerManager:
                     log.info("worker %s: restored relayed URLs (MXC reaches them through the egress proxy)", w.key)
         except Exception as e:
             log.warning("worker %s: could not restore relayed URLs: %s", w.key, e)
-        grants, refused = mxc.filter_grants(
+        # spec 051 security round 3 (CWE-636): in a worker thread - a grant on a share is compared with the protected
+        # folders' network forms and their servers' addresses, which are only resolved off the event loop (on the
+        # loop they would come from a cache that may be empty at the first start after a restart)
+        grants, refused = await asyncio.to_thread(
+            mxc.filter_grants,
             spec.get("mxc_grants") or {}, profile_root=spec["profile_root"], profiles_root=spec["profiles_root"],
             system_dir=spec["system_dir"], protected_write=spec.get("protected_write") or [],
             protected_any=spec.get("protected_any") or [])
@@ -868,12 +872,15 @@ class WorkerManager:
                             mxc.HARDLINK_SCAN_SECONDS)
         # Spec 048: deny_roots (deny-wins over any grant) become deniedPaths; checked like the grants (a denied
         # folder that is protected, or that would hide the member's own profile, is dropped and reported).
-        denies, deny_refused = mxc.filter_denies(
+        denies, deny_refused = await asyncio.to_thread(
+            mxc.filter_denies,
             spec.get("deny") or [], profile_root=spec["profile_root"], profiles_root=spec["profiles_root"],
             system_dir=spec["system_dir"], protected_write=spec.get("protected_write") or [],
             protected_any=spec.get("protected_any") or [])
         for p, why in deny_refused:
             log.warning("sandbox mxc: %s: denied folder %s refused: %s", w.username, p, why)
+        # spec 051 security round 5 (CWE-41): a share deny also in the spelling of each grant of the same server
+        denies = await asyncio.to_thread(mxc.align_network_denies, denies, grants)
         network = spec.get("network") or "internet"
         targets = list(spec.get("relay_targets") or [])
         proxy_url = ""

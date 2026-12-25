@@ -304,6 +304,18 @@ def same_content(a: tuple | None, b: tuple | None) -> bool:
     return a[1] == b[1]
 
 
+async def _share_check(client: "Client", method: str, params: dict, is_admin: bool) -> None:
+    """policy.check of a call with a folder on a share: in a worker thread, as one of the person's share checks
+    (context.share_thread - the same per-person gate as the HTTP requests); none free = refused, not queued."""
+    import functools
+    from .context import HTTPError, share_thread     # here, not at the top: context imports this module
+    try:
+        await share_thread(client.user, functools.partial(pol.check, method, params, is_admin=is_admin,
+                                                          policy=client.policy, roots=client.roots))
+    except HTTPError as e:
+        raise RpcError(-32000, e.message)
+
+
 class RpcError(Exception):
     def __init__(self, code: int, message: str, data: Any = None):
         super().__init__(message)
@@ -1011,7 +1023,13 @@ class Upstream:
             params = {}
         load: UpstreamLoad | None = None
         try:
-            pol.check(method, params, is_admin=client.is_admin, policy=client.policy, roots=client.roots)
+            if pol.touches_network(params):
+                # security rounds 1-4 (CWE-400, CWE-770): a folder on a share is checked in a worker thread - its checks
+                # may wait on SMB, which must never stall the event loop every user's socket shares - as one of the
+                # person's share checks (a few at once: the HTTP requests' gate)
+                await _share_check(client, method, params, client.is_admin)
+            else:
+                pol.check(method, params, is_admin=client.is_admin, policy=client.policy, roots=client.roots)
             if method == "session/new" and client.is_admin:
                 self._confirm_plugins(client, params)   # SD-2
             if method in RECIPE_METHODS:
@@ -1066,8 +1084,12 @@ class Upstream:
                         # the same folder rule as opening the chat in a tab (policy.check of session/load), before
                         # Goose is asked to load it: a chat in a folder the member may no longer use stays closed
                         cwd0 = await self.unloader.chat_folder(sid0)
-                        pol.check("session/load", {"sessionId": sid0, "cwd": cwd0}, is_admin=False,   # "" = refused
-                                  policy=client.policy, roots=client.roots)
+                        args0 = {"sessionId": sid0, "cwd": cwd0}
+                        if pol.touches_network(args0):      # security rounds 1-4: never on the loop, gated
+                            await _share_check(client, "session/load", args0, False)
+                        else:
+                            pol.check("session/load", args0, is_admin=False,   # "" = refused
+                                      policy=client.policy, roots=client.roots)
                         await self.unloader.ensure_loaded(sid0, method)
                         s0 = self.sessions.get(sid0)
                     if s0 is None or s0.load_result is None:

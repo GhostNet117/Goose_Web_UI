@@ -153,8 +153,11 @@ def parse_ip(value: str | None) -> str | None:
 
 def is_unc_path(path: str | None) -> bool:
     """True for UNC (\\\\server\\share) and Windows device-namespace (\\\\?\\, \\\\.\\) paths, in either slash style.
-    Opening such a path can make the gateway account connect to another machine over SMB (A-12)."""
+    Opening such a path can make the gateway account connect to another machine over SMB (A-12). Spec 051 security
+    round 4: also the NT object-namespace prefix \\??\\ (\\??\\UNC\\server\\share reaches a share as well)."""
     p = str(path or "").strip()
+    if p.startswith("\\??\\"):       # only the backslash form: Win32 passes it to the NT namespace as it is
+        return True
     return len(p) >= 2 and p[0] in "\\/" and p[1] in "\\/"
 
 

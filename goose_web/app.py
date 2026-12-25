@@ -22,6 +22,9 @@ from starlette.requests import HTTPConnection, Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
+
+import mimetypes as _mimetypes
+_mimetypes.add_type("font/woff2", ".woff2")      # spec 051: the self-hosted Inter (Python's table has no woff2)
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -30,7 +33,7 @@ from . import retention, uploads   # specs 039 (chunked uploads) and 040 (chat r
 from . import files                # spec 041: the Files page (recycle purge, the one-time team switches)
 from .auth import AuthService
 from .config import Settings
-from .context import DEFAULT_BODY_LIMIT, BodyTooLarge, Ctx, HTTPError, _ip_in
+from .context import DEFAULT_BODY_LIMIT, BodyTooLarge, Ctx, HTTPError, ShareRequests, _ip_in
 from .db import Database
 from .hub import Client, Hub
 from .ipblock import BLOCKED_MESSAGE
@@ -772,22 +775,39 @@ def wire_security_hooks(c: Ctx) -> None:
     c.hub.code_mode_blocked = code_mode_blocked
 
     def member_writable(path: str) -> bool:
-        """SD-2: folders members can write: the profiles root (their profiles, the default team folders) and
-        every team's share folder and extra folders."""
+        """SD-2: folders members can write: the profiles root (their profiles, the default team folders), every
+        team's share folder and extra folders, every person's own extra folders - and (security loop 4 round 1,
+        CWE-829) any folder on a network share: members' agents may write network locations (spec 051), so a chat
+        folder written as a share or resolving to one (a mapped drive, a link) counts as one. Fails closed: which
+        shares are theirs is not worked out by resolving shares."""
         if pol.path_too_long(path):
             return True          # 1.28.0 verification J-3: not resolved, so counted as one (fails closed)
+        if pol.is_unc_path(path):
+            return True
         roots = [str(c.settings.profiles_root)]
         for t in c.db.query("SELECT * FROM teams"):
-            # Spec 047: a network (UNC) path is not a folder members can write (the file API and the sandbox
-            # refuse it), and resolving one would touch the share - left out.
+            # Spec 047: the team's own folder stays local; a network one is left out (resolving it would touch the
+            # share) - a chat folder on a share counts as member-writable above and below.
             tf = str(c.profiles.team_folder(t))
             if not pol.is_unc_path(tf):
                 roots.append(tf)
             roots += [r for r in ((t.get("policy") or {}).get("allowed_roots") or [])
                       if r and r != pol.ANY and not pol.is_unc_path(r)]
+        for m in c.db.users():
+            ov = m.get("policy_overrides")
+            if isinstance(ov, str):
+                try:
+                    ov = json.loads(ov or "{}")
+                except ValueError:
+                    ov = {}
+            roots += [r for r in ((ov if isinstance(ov, dict) else {}).get("allowed_roots") or [])
+                      if isinstance(r, str) and r and r != pol.ANY and not pol.is_unc_path(r)]
         try:
+            real = pol._real(path) or ""
+            if real and pol.is_unc_path(real):
+                return True
             return any(pol._within(pol._norm(path), pol._norm(r)) or
-                       ((pol._real(path) or "") and pol._real(r) and pol._within(pol._real(path), pol._real(r)))
+                       (real and pol._real(r) and pol._within(real, pol._real(r)))
                        for r in roots)
         except (OSError, ValueError):
             return True
@@ -1061,7 +1081,8 @@ def create_app(settings: Settings) -> Starlette:
     app = Starlette(routes=routes, lifespan=lifespan,
                     exception_handlers={HTTPError: http_error, 404: not_found, 500: server_error,
                                         ValueError: _bad_request})
-    app.add_middleware(BodyLimit, settings=settings)   # innermost: request body cap while streaming (A-1, A-2)
+    app.add_middleware(ShareRequests)                  # spec 051 security round 3: one slot per share request (CWE-770)
+    app.add_middleware(BodyLimit, settings=settings)   # request body cap while streaming (A-1, A-2)
     app.add_middleware(IPBlockGuard)                   # blocked addresses (spec 007), after the Host check
     app.add_middleware(HostGuard, settings=settings)   # inner: its 400 still gets the security headers
     app.add_middleware(GZipExceptDownloads, minimum_size=1024, compresslevel=5)

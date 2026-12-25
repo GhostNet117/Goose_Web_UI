@@ -1332,6 +1332,7 @@ def test_f10_a_move_to_another_volume_that_cannot_delete_all_of_the_original_say
     assert len(a) == 1 and [p.lower()[-5:] for p in a[0]["detail"]["sourceLeft"]] == ["a.log"]
 
 
+@pytest.mark.skipif(not WIN, reason="a file kept open without sharing delete")
 def test_f10_delete_and_restore_across_volumes_say_what_was_left(env, monkeypatch):
     """Second review: delete and restore cross volumes like a move does, but dropped its 'could not delete' list."""
     s, db, pr, c = env

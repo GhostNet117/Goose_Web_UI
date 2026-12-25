@@ -143,7 +143,7 @@ def test_extract_goose_really_runs_the_binary_on_posix(tmp_path):
     sha = hashlib.sha256(tgz.read_bytes()).hexdigest()
     out = tmp_path / "goose"
     assert GU._extract_goose(tgz, out, sha, "9.9.9") == ""
-    assert "not 9.9.9" in GU._extract_goose(tgz, tmp_path / "b" / "goose", sha, "9.9.8")
+    assert "reports 9.9.9, not 9.9.8" in GU._extract_goose(tgz, tmp_path / "b" / "goose", sha, "9.9.8")
 
 
 # ------------------------------------------------------------------ config / describe on Linux

@@ -1,5 +1,5 @@
 // Herd view: every live agent grouped by status, with inline approvals and peers.
-import { h, btn, iconBtn, pageHeader, relTime, elapsed, fmtCost, fmtNum, shortPath, empty, toggle, banner, toastError, errMsg, spinner } from '../ui.js';
+import { h, btn, iconBtn, pageHeader, relTime, elapsed, fmtCost, fmtNum, shortPath, empty, toggle, banner, toastError, errMsg, spinner, srOnly } from '../ui.js';
 import { icon } from '../icons.js';
 import { store, bus } from '../store.js';
 import { rpc } from '../rpc.js';
@@ -18,10 +18,10 @@ export function renderHerd(ctx) {
   let peers = []; let machine = null; let peerErr = null; let loadingPeers = true;
   const groupsEl = h('div', { class: 'herd-groups' });
   const peersEl = h('div', { class: 'herd-peers' });
-  const tick = h('span', { class: 'muted small' });
+  const tick = h('span', { class: 'herd-machine' });
 
   const actions = [
-    isAdmin ? toggle(all, async (v) => { all = v; patchPref('herd', { all: v }); await refreshAll(); }, { text: 'All users' }) : null,
+    isAdmin ? toggle(all, async (v) => { all = v; patchPref('herd', { all: v }); await refreshAll(); }, { text: 'All users', label: 'All users', title: 'Show the agents of every member and administrator' }) : null,
     btn('Refresh', () => refreshAll(), { icon: 'refresh', size: 'sm' }),
   ];
 
@@ -37,7 +37,7 @@ export function renderHerd(ctx) {
     return h('article', { class: ['hcard', 'hs-' + a.status], tabindex: 0, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) open(); } },
       h('div', { class: 'hcard-top' },
         h('span', { class: 'sdot s-' + a.status + (a.status === 'working' || a.status === 'needs_you' ? ' pulse' : '') }),
-        h('button', { type: 'button', class: 'hcard-title', onclick: open, title: 'Open' }, a.title || 'Untitled chat'),
+        h('button', { type: 'button', class: 'hcard-title', onclick: open, title: 'Open ' + (a.title || 'Untitled chat') }, a.title || 'Untitled chat'),
         h('span', { class: 'hcard-time', title: a.since ? new Date(typeof a.since === 'number' && a.since < 1e12 ? a.since * 1000 : a.since).toLocaleString() : '' }, a.status === 'working' || a.status === 'needs_you' ? elapsed(a.since) : relTime(a.since))),
       h('div', { class: 'hcard-meta' },
         h('span', { class: 'chip chip-sm', title: a.cwd || '' }, icon('folder', 11), shortPath(a.cwd || '', 34)),
@@ -104,18 +104,18 @@ export function renderHerd(ctx) {
           h('div', { class: 'hgrid' }, working.map((g) => elseCard(g)))));
       }
     }
-    groupsEl.replaceChildren(...(sections.length ? sections : [empty('herd', 'No live agents', 'Agents appear here while they run. They keep working when you close the tab.', btn('Start a chat', () => router.go('/new'), { icon: 'plus', variant: 'primary' }))]));
+    groupsEl.replaceChildren(...(sections.length ? sections : [empty('herd', 'No live agents', 'Agents show here while they run: start a chat to see one.', btn('Start a chat', () => router.go('/new'), { icon: 'plus', variant: 'primary' }))]));
   };
 
   const renderPeers = () => {
     const nodes = [];
     if (loadingPeers) nodes.push(h('div', { class: 'muted small' }, spinner(12), ' Checking other machines…'));
-    if (peerErr) nodes.push(banner('warn', 'Could not load peers: ' + peerErr));
+    if (peerErr) nodes.push(empty('alert', 'Could not reach the other machines', peerErr, btn('Try again', () => refreshAll(), { size: 'sm', icon: 'refresh' })));
     for (const p of peers) {
       nodes.push(h('section', { class: 'herd-sect peer' },
         h('div', { class: 'herd-sect-head' }, icon('monitor', 14), h('h3', null, p.name), h('a', { class: 'muted small', href: p.url, target: '_blank', rel: 'noopener' }, p.url),
           h('span', { class: 'badge ' + (p.ok ? 'badge-ok' : 'badge-err') }, p.ok ? 'online' : 'unreachable'), p.error ? h('span', { class: 'muted small' }, p.error) : null),
-        p.agents && p.agents.length ? h('div', { class: 'hgrid' }, p.agents.map((a) => card(a, { peer: p }))) : h('div', { class: 'muted small pad' }, p.ok ? 'No live agents' : '')));
+        p.agents && p.agents.length ? h('div', { class: 'hgrid' }, p.agents.map((a) => card(a, { peer: p }))) : h('div', { class: 'muted small pad' }, p.ok ? 'No agents are running there now.' : '')));
     }
     peersEl.replaceChildren(...(nodes.length ? [h('h2', { class: 'herd-h2' }, 'Other machines'), ...nodes] : []));
   };
@@ -133,7 +133,8 @@ export function renderHerd(ctx) {
     } catch (e) { peerErr = errMsg(e); }
     loadingPeers = false;
     renderPeers(); renderGroups();
-    tick.textContent = machine ? 'This machine: ' + (typeof machine === 'string' ? machine : machine.name || '') : '';
+    const mname = machine ? (typeof machine === 'string' ? machine : machine.name || '') : '';
+    tick.replaceChildren(...(mname ? [h('span', { class: 'badge', title: 'This machine' }, icon('monitor', 11), srOnly('This machine: '), mname)] : []));
   }
 
   const el = h('div', { class: 'view view-page view-herd' },

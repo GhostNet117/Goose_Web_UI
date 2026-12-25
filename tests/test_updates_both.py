@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,11 @@ from test_team_profiles import user
 
 env = _tp.env
 
+# The Windows goose updater: the box's installer script (goose_update.script), the program folder GOOSE_DIR (P16) and
+# its PowerShell launcher. The Linux updater (spec 049) has neither; it is tested in test_goose_update_linux.py.
+windows_goose = pytest.mark.skipif(not GU.IS_WINDOWS, reason="the Windows goose installer (goose_update.script, "
+                                   "PowerShell launcher); Linux: tests/test_goose_update_linux.py")
+
 
 # ----------------------------------------------------------------------------- what each product describes
 def test_describe_lists_both_products(env):
@@ -22,9 +28,11 @@ def test_describe_lists_both_products(env):
     d = UP.describe(s)
     assert d["products"] == ["web", "goose"]
     assert "supported" in d["web"] and "supported" in d["goose"]
-    assert d["goose"]["programDir"] == GU.GOOSE_DIR
+    # Windows: the program folder GOOSE_DIR (P16); Linux (spec 049): the folder of goose.binary, the file it replaces
+    assert d["goose"]["programDir"] == (GU.GOOSE_DIR if GU.IS_WINDOWS else os.path.dirname(GU.linux_binary_target(s)))
 
 
+@windows_goose
 def test_goose_is_not_supported_without_an_installer(env, monkeypatch):
     s, db, pr, c = env
     monkeypatch.setattr(GU, "DEFAULT_SCRIPT", "")
@@ -39,9 +47,12 @@ def test_goose_is_not_supported_when_the_program_dir_is_not_writable(env, monkey
     script.write_text("# fake", encoding="utf-8")
     s.data.setdefault("goose_update", {})["script"] = str(script)
     monkeypatch.setattr(GU, "GOOSE_DIR", str(tmp_path / "nope"))
+    if not GU.IS_WINDOWS:   # spec 049: goose.binary's own folder, and no root-owned worker to replace it instead
+        s.data["goose"] = {**s.data.get("goose", {}), "binary": str(tmp_path / "nope" / "goose")}
+        monkeypatch.setattr(GU, "linux_worker_config", lambda: {"installed": False, "binary": "", "repo": ""})
     d = UP.describe(s)
     assert d["goose"]["supported"] is False
-    assert "P16" in d["goose"]["reason"]
+    assert ("P16" if GU.IS_WINDOWS else "worker is not installed") in d["goose"]["reason"]
 
 
 # ----------------------------------------------------------------------------- the forced command lines
@@ -60,6 +71,7 @@ def test_web_command_line_with_force(env, tmp_path):
     assert line.index("-Force") < line.index("-WaitHours")
 
 
+@windows_goose
 def test_goose_command_line_pins_the_version(env, tmp_path, monkeypatch):
     s, db, pr, c = env
     script = tmp_path / "install-goose.ps1"
@@ -80,10 +92,13 @@ def test_goose_start_refuses_without_writable_program_dir(env, monkeypatch, tmp_
     script.write_text("# fake", encoding="utf-8")
     s.data.setdefault("goose_update", {})["script"] = str(script)
     monkeypatch.setattr(GU, "GOOSE_DIR", str(tmp_path / "missing"))
+    if not GU.IS_WINDOWS:   # spec 049: goose.binary's own folder, and no root-owned worker to replace it instead
+        s.data["goose"] = {**s.data.get("goose", {}), "binary": str(tmp_path / "missing" / "goose")}
+        monkeypatch.setattr(GU, "linux_worker_config", lambda: {"installed": False, "binary": "", "repo": ""})
     started = []
     with pytest.raises(GU.GooseUpdateError) as e:
         GU.start(s, version="9.9.9", by="admin", launch=lambda cmd: started.append(cmd))
-    assert "P16" in str(e.value)
+    assert ("P16" if GU.IS_WINDOWS else "worker is not installed") in str(e.value)
     assert started == []          # nothing ran
 
 
@@ -119,6 +134,7 @@ def test_goose_start_refuses_when_not_newer(env, monkeypatch, tmp_path):
         GU.start(s, version="1.61.1", by="admin", launch=lambda cmd: None)
 
 
+@windows_goose
 def test_goose_start_runs_the_pinned_installer(env, monkeypatch, tmp_path):
     s, db, pr, c = env
     script = tmp_path / "install.ps1"
@@ -141,6 +157,7 @@ def test_goose_start_runs_the_pinned_installer(env, monkeypatch, tmp_path):
     assert GU.status(s)["state"] == "running"
 
 
+@windows_goose
 def test_goose_start_records_a_launch_failure(env, monkeypatch, tmp_path):
     s, db, pr, c = env
     script = tmp_path / "install.ps1"
@@ -161,6 +178,7 @@ def test_goose_start_records_a_launch_failure(env, monkeypatch, tmp_path):
 
 
 # ----------------------------------------------------------------------------- one at a time, both products
+@windows_goose
 def test_a_running_goose_update_refuses_a_second(env, monkeypatch, tmp_path):
     s, db, pr, c = env
     script = tmp_path / "install.ps1"

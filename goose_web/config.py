@@ -288,7 +288,7 @@ DEFAULTS: dict[str, Any] = {
     },
     # Windows: run every isolated non-admin user's worker in a sandbox of its own (spec 012, spec 025).
     "sandbox": {
-        "enabled": "auto",                # auto = on for Windows, off elsewhere; true | false
+        "enabled": "auto",                # auto = on for Windows and Linux, off elsewhere; true | false
         # mxc = Microsoft Execution Containers (mxc.py, spec 025, default) | appcontainer = Goose Web's own
         # AppContainer backend (sandbox.py, spec 012)
         "backend": "mxc",

@@ -984,7 +984,7 @@ def cmd_security(args, settings) -> int:
     """Spec 026: Goose's own prompt injection detection and adversary mode - status, on, off, rotate-tokens.
 
     `on` / `off` store the choice; members' profiles get it at their next worker start and the administrator's
-    Goose profile when the gateway starts (or at once: Admin > Prompt guard > Apply now). `off` also turns
+    Goose profile when the gateway starts (or at once: Admin > Security > Apply now). `off` also turns
     adversary mode off: everything Goose Web wrote is then removed."""
     from . import goosesec
     from .db import Database
@@ -1026,7 +1026,7 @@ def cmd_security(args, settings) -> int:
                         db.audit("goosesec.native", detail={"changed": [f"{n} removed from the user environment"
                                                                         for n in removed], "via": "cli"})
             print("It takes effect when the gateway starts (members: at their next worker start), or at once with "
-                  "Admin > Prompt guard > Apply now.")
+                  "Admin > Security > Apply now.")
         finally:
             db.close()
         cfg, state, chosen = goosesec.read_only(dbp)
@@ -1054,6 +1054,10 @@ def cmd_security(args, settings) -> int:
           f"{'on' if adv['native'] else 'off'}")
     print(f"  reviewed tools: {', '.join(adv['tools'])}")
     print(f"  rules: {len(adv['rules'])} characters" + ("" if adv["rules"] else " (Goose's built-in rules)"))
+    rroute, rmodel = goosesec.reviewer_of(cfg)
+    print("  reviewer model: " + (f"{rroute} / {rmodel} for sandboxed members' reviews (through the model gateway); "
+                                  "the administrator's Goose uses each chat's own model" if rroute
+                                  else "each chat's own model (none chosen)"))
     if not goosesec.native_managed(settings):
         print("native profile: not managed (guard.native_profile is false): Goose Web does not change the "
               "administrator's own Goose profile")
@@ -1076,7 +1080,7 @@ def cmd_security(args, settings) -> int:
     # before the first start and said "not applied yet" after an apply with adversary review on
     if not cfg["adversary"]["native"] and cfg["enabled"]:
         print("note: scheduled recipes and other unattended runs in Auto mode only LOG a detection finding and run the "
-              "command; adversary review for the native profile turns it into a block (Admin > Prompt guard)")
+              "command; adversary review for the native profile turns it into a block (Admin > Security)")
     return 0
 
 

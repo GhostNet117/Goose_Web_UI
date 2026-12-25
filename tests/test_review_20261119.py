@@ -95,9 +95,12 @@ def test_an_expired_sign_in_leaves_as_little_in_the_browser_as_signing_out():
     Folders, pinned chats and provider lists of the last person stayed in the browser's storage for the next."""
     app = (JS / "app.js").read_text(encoding="utf-8")
     lost = app.split("bus.on('unauthorized', () => {", 1)[1].split("\n});", 1)[0]
-    assert lost.index("clearDrafts(true)") < lost.index("clearClientState();") < lost.index("showLogin()")
-    boot = next(l for l in app.splitlines() if "e.status === 401 || e.status === 403" in l)
-    assert "clearClientState();" in boot and boot.index("clearClientState()") < boot.index("showLogin()")
+    # spec 051 security round 2: ... and it ends with a fresh page, like a sign-out (the sign-in screen comes with it)
+    assert lost.index("clearDrafts(true)") < lost.index("clearClientState()") < \
+        lost.index("location.replace('/?signin=expired')")
+    boot = app.split("if (e.status === 401 || e.status === 403) {", 1)[1].split("\n    }\n", 1)[0]
+    assert "clearClientState(); showLogin(); return;" in boot          # the first sign-in of this page
+    assert "location.replace('/?signin=expired')" in boot              # spec 051 round 4: a page that held one reloads
     clear = app.split("async function clearClientState() {", 1)[1].split("\n}\n", 1)[0]
     assert "/^gw[.\\-_]/" in clear and "sessionStorage.clear()" in clear and "caches.delete" in clear
 
