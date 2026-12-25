@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.32.1 - 2026-12-25
+
+**Prompt Guard 2 on Linux, and a coverage card that no longer calls a missing model working.** (FIX
+prompt-guard-model-and-coverage; SECURITY-ASSESSMENT 31.)
+
+- **Linux installations get the Prompt Guard 2 model.** `scripts/install.sh` installs it (`guard install-model
+  --if-missing`, as the service user: about 117 MB, the pinned asset of the GitHub release
+  `prompt-guard-2-22m-onnx-1`, SHA-256 checked) and `scripts/upgrade.sh` installs it when it is missing (its step 5b),
+  as `install.ps1` and `upgrade.ps1` always did. Before, no Linux installer did: unless an administrator ran the command by hand, Prompt
+  Guard ran on Goose's patterns only and the Goose Web guard's classifier failed open. A failed download is a warning; install.sh's *Next
+  steps* name the command. **A Linux installation of 1.31.0 or 1.32.0 needs it once** - the Update button to 1.32.1
+  still runs the installation's old `upgrade.sh`, which does not install it:
+  `sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml guard install-model --if-missing`.
+- **The coverage card asks whether the model can score** (Admin > Security): the
+  *Prompt Guard 2 endpoint* row is a gap while the model is not installed (closed by `goose-web guard
+  install-model`) or cannot be used (its reason; no button on the page closes it, `goose-web guard status` says
+  why) - before, it was `ok` as soon as the port listened. The detection row then - and while the endpoint does not listen -
+  says "with Goose's patterns only for now" instead of claiming Prompt Guard 2 scoring. A model state that cannot be read counts as not usable.
+  A runtime that cannot load (onnxruntime, tokenizers) while the model's files are there is an error now - the guard
+  service recorded it as *not installed*, its health then read *idle*, and the Goose Web guard card said *Installed, not
+  loaded yet* - so the coverage card shows it as a model that cannot be used. A load that fails when the gateway warms the
+  model up at its start (`guard.warm_up`, on by default) is recorded at once; it stayed *loading*, which the card
+  counts as usable, until the first classification. The verdict names the command (*the
+  command shown with it closes it*) where it said *the buttons below close it*.
+  `goose-web security status` says under the classifier switch, while that switch is on, whether the model's files
+  are installed (*Prompt Guard 2 model: installed*, or *NOT usable (...)* with the command) - it printed only the switch. It does not load
+  the model: a runtime that cannot load still reads *installed* there; `goose-web guard status` and the card say why.
+- **Linux: the pin row is a note, not a gap nothing closes.** Off Windows there is no user environment Goose Web can
+  pin `SECURITY_PROMPT_ENABLED_OVERRIDE` in, so *Locked in the Windows environment* was a gap without a remedy and a
+  Linux installation whose administrator uses the native profile read `NOT guarded` for good. The row - *Locked in
+  the environment of Goose Web's workers* - now says what is pinned there (every Goose Web worker) and what is not (a
+  goose started by hand reads config.yaml, which Goose Web re-checks every few minutes). An unmanaged native profile
+  is still a gap; on Windows an administrator's Goose whose user environment is not managed (`guard.native_env` or
+  `guard.native_profile` false) stays a gap, as before (review A10 of 2026-12-08; SECURITY-ASSESSMENT 27.3). `goose-web security status` says the same: on Linux
+  its *pinned in the environment* line read `user environment SECURITY_PROMPT_ENABLED_OVERRIDE: not set`, always.
+- **What Prompt Guard looks at, said exactly**: the Prompt Guard card of Admin > Security and ADMINISTRATION 9.11 -
+  the chat's recent **user** messages; injections in what people type or paste, not in what tools return or in files
+  the agent reads. `install.ps1` says *Admin > Security* (it said *Admin > Prompt guard*). The service worker is
+  `gw-shell-v47`.
+- Tests: `tests/test_prompt_guard_model_coverage.py`, 24 checks. On the 1.32.0 code as it is, 22 of them fail: 17 at
+  the behaviour they pin, and 5 already at patching the `goosesec._is_windows` seam 1.32.0 lacks. With the seam added
+  (to the test file's copy only), 3 of those 5 fail at the behaviour too and 2 pass - they keep rules 1.32.0 already
+  had (a given user-environment store, the Windows pin rule). The 2 `bash -n` checks of the Linux scripts pass on
+  1.32.0 too. At the release: Windows with the real Goose
+  1997 passed, 23 skipped; Python 3.11 1991 passed, 29 skipped; Linux 1720 passed, 300 skipped (the skips: platform-specific
+  tests, opt-ins, and tests whose prerequisite the test machine lacks - the MXC executor in the Windows clone, Node.js
+  on Linux); live on a Linux test installation without the model, `install.sh` and `upgrade.sh` installed it.
+
 ## 1.32.0 - 2026-12-24
 
 **Prompt Guard and adversary review as two switches (and one button for both), a cheaper reviewer model for adversary

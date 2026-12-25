@@ -18,6 +18,8 @@
 #   3. backs up goose-web.db and config.yaml to <system_dir>/backups/pre-upgrade-<YYYYmmdd-HHMMSS>/
 #   4. git fetch --tags origin, git checkout --detach -f <Ref>, verifies HEAD is <Ref>
 #   5. pip install --require-hashes -r requirements.lock and pip install --no-deps -e <install dir>
+#   5b. guard install-model --if-missing: the Prompt Guard 2 model (a warning, not a failure, when it cannot be
+#      installed - as upgrade.ps1 step 5b; FIX 2026-12-25)
 #   6. sandbox install-mxc --if-missing (a warning, not a failure, when it cannot be installed)
 #   7. goose_web check (a warning, not a failure, when it exits non-zero)
 #   8. systemctl restart <SERVICE_NAME>
@@ -415,6 +417,15 @@ if ! run_logged "$PY" -m pip install --quiet --no-deps -e "$INSTALL_DIR"; then
     fail "package installation failed (pip install --no-deps -e $INSTALL_DIR)"
 fi
 say "dependencies installed"
+
+# ---------------------------------------------------------------------------------------------------- 5b. prompt guard model
+say "Prompt Guard 2 model: guard install-model --if-missing"
+rc=0
+capture "$PY" -m goose_web --config "$CONFIG" guard install-model --if-missing || rc=$?
+log_output "$CAP_OUT" "guard: "
+if [ "$rc" -ne 0 ]; then
+    say "WARNING: the Prompt Guard 2 model is not installed (goose-web guard install-model, or --file <zip> without internet access); continuing - Prompt Guard runs on Goose's patterns only and the Goose Web guard's classifier fails open until it is"
+fi
 
 # ---------------------------------------------------------------------------------------------------- 6. mxc
 say "MXC sandbox executor: sandbox install-mxc --if-missing"

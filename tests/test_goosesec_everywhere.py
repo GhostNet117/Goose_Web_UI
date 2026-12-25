@@ -408,6 +408,9 @@ async def test_coverage_is_a_gap_while_the_extension_manager_can_undo_the_switch
     GS.save(db, GS.clean({"adversary": {"native": True, "tools": "shell, execute_javascript"}}))
     assert rows(GS.coverage(cov_ctx(s, db, pr, store=store)))["unattended"]["state"] == "ok"
     s.data["guard"]["native_env"] = False                                                # not pinned: a gap
+    # FIX 2026-12-25: A10 is the Windows rule (guard.native_env is the Windows user environment); off Windows the
+    # pin row is a note when no store exists (tests/test_prompt_guard_model_coverage.py). Same check on every system.
+    monkeypatch.setattr(GS, "_is_windows", lambda: True)
     r = rows(GS.coverage(cov_ctx(s, db, pr, store=None)))
     assert r["pin"]["state"] == "gap"
 

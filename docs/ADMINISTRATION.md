@@ -233,6 +233,7 @@ sudo bash /opt/goose-web/scripts/install.sh --admin alice
 | User | unprivileged system user `goose` (home `/home/goose`). The gateway refuses to run as root, as on Windows |
 | Code | git clone (or fetch) into `--dir` (default `/opt/goose-web`), venv `.venv`, `pip --require-hashes -r requirements.lock`, `pip --no-deps -e` |
 | Config | starter `config.yaml` in `--data` (`/var/lib/goose-web/profiles/_system/config.yaml`): `server.host 0.0.0.0`, `port 8710`, `tls auto`; written once, never overwritten |
+| Prompt Guard model | (since 1.32.1) `guard install-model --if-missing` as the service user: the pinned package of the release `prompt-guard-2-22m-onnx-1` (about 117 MB, SHA-256 checked) into `<data>/profiles/_system/models/prompt-guard-2-22m/`; needs HTTPS to `github.com` and its release-asset hosts (or a proxy, 9.10). A failed download is a WARNING, and *Next steps* 3 prints the command |
 | Unit | `/etc/systemd/system/goose-web.service` from `scripts/goose-web.service` (`User=goose`, `Restart=on-failure`, `KillMode=control-group`; deliberately no `NoNewPrivileges`/`PrivateUsers`/`PrivateTmp` - the bubblewrap sandbox needs user namespaces), `daemon-reload`, `enable --now` |
 | AppArmor | `/etc/apparmor.d/goose-web-lxc-exec`, loaded with `apparmor_parser -r`: needed when `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 24.04+), where an unconfined process may not create the user namespace the bubblewrap backend needs for its proxy mode |
 | Update worker | `scripts/upgrade-worker.sh` -> `/usr/local/lib/goose-web/upgrade-worker.sh` (root-owned, 0755), unit `goose-web-upgrade.service` (oneshot, `User=goose`) and `.path` unit `goose-web-upgrade.path` (`PathExists=<system_dir>/update/request.json`), enabled |
@@ -266,7 +267,7 @@ After the script:
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web \
      --config /var/lib/goose-web/profiles/_system/config.yaml sandbox install-mxc --if-missing   # pinned lxc-exec
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web \
-     --config /var/lib/goose-web/profiles/_system/config.yaml guard install-model --if-missing   # Prompt Guard 2 model (9.10)
+     --config /var/lib/goose-web/profiles/_system/config.yaml guard install-model --if-missing   # Prompt Guard 2 model: install.sh does it since 1.32.1; run it if it warned (9.10)
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web \
      --config /var/lib/goose-web/profiles/_system/config.yaml check
 systemctl status goose-web ; journalctl -u goose-web -n 50
@@ -1699,11 +1700,16 @@ the message or the arguments is never recorded.
 
 **The model.** `goose-web guard status` shows the runtime, the model, the package source and a self-test;
 `goose-web guard install-model` installs it into `<system_dir>\models\prompt-guard-2-22m\`; `goose-web check`
-reports it. `install.ps1` and `upgrade.ps1` run `guard install-model --if-missing`: it downloads and installs the model
+reports it. `install.ps1` and `upgrade.ps1` - and since 1.32.1 `install.sh` and `upgrade.sh` - run `guard install-model
+--if-missing`: it downloads and installs the model
 when it is missing and leaves a valid installed model alone. A failed download is a warning, not a failure: the guard
 then runs with rules only and fails open for the classifier until the model is installed. Nothing is installed unless
 its SHA-256 matches (the pinned package, `guard.model_url` + `guard.model_sha256` in config.yaml, or `--file X.zip
 --sha256 HEX` for a package of your own), and every file is checked once more against `export.json` in the package.
+**Linux installations of 1.31.0 and 1.32.0 have no model** unless an administrator installed it by hand (their
+scripts did not install it; the Goose Web guard card said *Model not installed* and administrators saw the *Prompt Guard 2 classifier is not available* banner, but the coverage card called it working - since 1.32.1 it shows the gap): run it once, as the service user -
+`sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml guard install-model --if-missing` - the Update button to 1.32.1 still runs the
+installation's old `upgrade.sh`. (Added 2026-12-25.)
 
 **Where the model comes from (since 1.14.2).** Meta publishes the weights on Hugging Face behind a licence
 click-through, so Goose Web does not download from there. This project publishes the converted model as the asset of
@@ -1730,6 +1736,11 @@ access: download the file above on another computer, check it (`Get-FileHash <zi
 SHA-256 above), copy it to the server and run `goose-web guard install-model --file <zip>` (the pinned SHA-256
 applies; `--sha256` is only needed for a package of your own), then `goose-web guard status`. An internal mirror of
 the zip works too: `guard.model_url` (https) and `guard.model_sha256` in config.yaml (set both).
+On Linux, run them as the service user with `sudo -u goose`, and pass the proxy through `env` (`sudo` drops an
+exported variable): `sudo -u goose env HTTPS_PROXY=http://proxy.example:8080 /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml guard install-model --if-missing`.
+Offline, check the zip with `sha256sum <zip>`, copy it where the `goose` user can read it (for example `/tmp`) and
+run the same command line with `guard install-model --file <zip>` in place of `guard install-model --if-missing`.
+(Linux forms added 2026-12-25.)
 
 **Licence.** Built with Llama. Llama Prompt Guard 2 is licensed under the **Llama 4 Community License**, Copyright (c)
 Meta Platforms, Inc. All Rights Reserved; its use is subject to that licence and the **Llama 4 Acceptable Use Policy**.
@@ -1813,9 +1824,9 @@ is covered and what is not (`goose-web security status` prints the same settings
 | Row | Covered when | Why it matters |
 |---|---|---|
 | The administrator's Goose | applied through Goose's configuration API and nothing differs | Goose Desktop, the CLI and scheduled recipes of this Windows account read this profile. |
-| Locked in the Windows environment | `SECURITY_PROMPT_ENABLED_OVERRIDE=true` in the user environment | Goose 1.61 reads this variable before anything else, and any `SECURITY_*` variable beats `config.yaml`. With the pin, editing `config.yaml` (a person or an agent) cannot switch detection off for a Goose started afterwards. Members' and the administrator's Goose Web workers get it in their environment too. |
+| Locked in the Windows environment | `SECURITY_PROMPT_ENABLED_OVERRIDE=true` in the user environment | Goose 1.61 reads this variable before anything else, and any `SECURITY_*` variable beats `config.yaml`. With the pin, editing `config.yaml` (a person or an agent) cannot switch detection off for a Goose started afterwards. Members' and the administrator's Goose Web workers get it in their environment too. On Linux (since 1.32.1) the row is *Locked in the environment of Goose Web's workers*, a note while Goose Web manages the administrator's profile (a gap while `guard.native_profile` is false): there is no user environment to pin in, so every Goose Web worker gets it and a goose started by hand outside Goose Web reads config.yaml alone (re-checked every few minutes); `goose-web security status` says the same. |
 | Environment variables that override it | none found | A `SECURITY_*` variable in the machine, user or gateway environment that switches detection or the classifier off, raises the threshold or points at another classifier. Remove it: it beats `config.yaml`. |
-| Prompt Guard 2 endpoint | listening | Also shows when a Goose last asked it - proof that Goose uses it. While the gateway is stopped, Goose falls back to its patterns only (fail open). |
+| Prompt Guard 2 endpoint | listening, with the model installed and usable | Also shows when a Goose last asked it - proof that Goose uses it. While the gateway is stopped, Goose falls back to its patterns only (fail open). Since 1.32.1 a missing model is a gap closed by `goose-web guard install-model`, and a model that cannot be used - the model or its runtime does not load (damaged files; onnxruntime or tokenizers missing), a classification by the Goose Web guard (a guarded chat, the warm-up at the start, *Check now*) failed or timed out, or its state could not be read - is a gap with its reason (`goose-web guard status`; TROUBLESHOOTING 18); a slow answer to Goose's own requests is answered 503 and does not change the row. While the model is missing or cannot be used, or the endpoint does not listen, the row *Goose's own prompt-injection detection* says *with Goose's patterns only for now*. A load is tried when the gateway starts (`guard.warm_up`, on by default) and at every classification by the Goose Web guard; until one has been tried, an installed but unloaded model counts as usable. |
 | Code Mode (`execute_javascript`) | switched off, or not on - and the administrator's Extension Manager off | Goose's Code Mode lets the model call any tool - `shell` included - from JavaScript, and NONE of Goose's checks sees those inner calls: not the detection, not the adversary reviewer, not the approval prompts (read in the source of 1.61.1 and 1.62.0, measured with both). **Switch Code Mode off for all of Goose** closes it: off in the administrator's Goose through Goose's extensions API, pinned off for every member - and every administrator with an isolated profile - together with their Extension Manager (it can switch a disabled extension on for a running session without touching `config.yaml`; a member's request to switch either on is refused with the reason), and a Goose Web chat whose agent uses Code Mode anyway is stopped (`goosesec.code_mode_used`; only Goose's own Code Mode, not another extension's tool of the same name). The administrator's own Extension Manager is left as it is: while it is on - also when `config.yaml` has no entry for it, because Goose then turns it on - the row stays a gap, because an agent of Goose Desktop, the CLI or a scheduled recipe could switch Code Mode on again for its session. Switching Code Mode back restores what was there. |
 | Scheduled recipes and other unattended runs | adversary review on for the administrator's profile, with `execute_javascript` on its list while Code Mode is on | In a headless `goose run` in Auto mode (every scheduled recipe) Goose only LOGS a finding and runs the command. Only an adversary BLOCK stops it there - for the tools on the reviewer's list, and the call is allowed when the reviewer itself fails - at the cost of one more model call per reviewed tool call. |
 | Members' Goose Web chats | detection on | Written before every start of their agent and pinned in its environment; a member or an agent cannot switch it off. |
@@ -1849,8 +1860,8 @@ Mode's block (*Switch Code Mode off for all of Goose*) holds while either protec
 
 | | Prompt Guard | Adversary review |
 |---|---|---|
-| Looks at | The chat's recent messages, scored by Prompt Guard 2 (a small model on this computer), and the shell command itself, checked against Goose's threat patterns. | The tool call itself, with the person's original task and recent messages in view, judged by a model against the adversary rules. |
-| Catches | Text written to take over the agent - "ignore your instructions" injections in what the chat reads - and known-dangerous commands, such as piping a download into a shell or sending secrets out. | Tool calls that do not fit what was asked or break the rules - sending data out, destructive commands outside the task, privilege escalation, running downloaded code - also when no injected text is visible. |
+| Looks at | The chat's recent user messages, scored by Prompt Guard 2 (a small model on this computer, once it is installed), and the shell command itself, checked against Goose's threat patterns. | The tool call itself, with the person's original task and recent messages in view, judged by a model against the adversary rules. |
+| Catches | Text written to take over the agent - "ignore your instructions" injections in what people type or paste into the chat (not in what tools return or in files the agent reads) - and known-dangerous commands, such as piping a download into a shell or sending secrets out. | Tool calls that do not fit what was asked or break the rules - sending data out, destructive commands outside the task, privilege escalation, running downloaded code - also when no injected text is visible. |
 | When it catches something | Asks for approval before the shell command runs, also in Auto mode. In an unattended run (a scheduled recipe in Auto mode) Goose only logs it. | BLOCKS the call. Nobody can override a block, and it also stops unattended runs. If the reviewer itself fails, the call is allowed. |
 | Checks | The shell tool. | The tools listed on the Adversary rules page (by default: shell). |
 | Cost | Nothing per call: the model runs on this computer and no chat text leaves it. | One more model call per reviewed tool call - on the reviewer model for members' sandboxed chats (whose team may use it), on each chat's own model for the administrator's Goose. |
@@ -3273,7 +3284,9 @@ It finds the gateway task and its `config.yaml`, refuses while an agent is runni
 waits instead, checking every minute; see "Is anything running?" below), backs up the
 database (online SQLite backup) and `config.yaml` to `<profiles_root>\backups\upgrade-<time>\` **before** anything
 changes, updates the code (`git pull --ff-only`, or `git checkout <Ref>`), installs the locked dependencies (with
-`uv` when available - Goose ships it in `%LOCALAPPDATA%\Goose\bin` - otherwise pip), runs `goose-web check`, and only
+`uv` when available - Goose ships it in `%LOCALAPPDATA%\Goose\bin` - otherwise pip), installs the Prompt Guard 2 model when it is missing (`guard install-model --if-missing`; a warning
+when it cannot) and the MXC executor when it is missing (`sandbox install-mxc --if-missing`; a warning when it
+cannot), runs `goose-web check`, and only
 then restarts the task and waits for `/healthz`. It prints the version before and after. Settings are never
 touched: the task, the firewall rule, `config.yaml`, the database content (schema migrations run when the new
 version opens it, after the backup), user profiles and Goose's own folders stay as they are. If any step fails it
@@ -3384,11 +3397,17 @@ Steps: read the installed version -> wait for idle (`gateway status`: 0 idle, 3 
 `-WaitHours`, default 12, max 72; `-Force` skips) -> back up `config.yaml` and `goose-web.db` (+ `-wal`/`-shm`) to
 `<system_dir>/backups/pre-upgrade-<YYYYmmdd-HHMMSS>/` (newest 10 kept) -> `git fetch --tags origin`,
 `git checkout --detach --force <Ref>`, verify HEAD -> `pip --require-hashes -r requirements.lock`,
-`pip --no-deps -e` -> `sandbox install-mxc --if-missing` (a warning when it cannot) -> `goose-web check` (warning) ->
-`systemctl restart goose-web` -> `/healthz` on `server.port` up to 120 s. Every line is `[HH:MM:SS] ...` in the log
+`pip --no-deps -e` -> `guard install-model --if-missing` (since 1.32.1; a warning when it cannot) ->
+`sandbox install-mxc --if-missing` (a warning when it cannot) -> `goose-web check` (warning) ->
+`systemctl restart goose-web` -> `/healthz` on `server.port` up to 120 s. The Update button's worker runs the
+installation's current `upgrade.sh`, the one of the version being replaced: an update from 1.31.0 or 1.32.0 to
+1.32.1 has no model step - run `guard install-model --if-missing` once afterwards (9.10). Every line is `[HH:MM:SS] ...` in the log
 and the result is `] Upgraded <old> -> <new> (commit <short>)` or `] FAILED: <reason>`. `flock` on
 `<install>/.upgrade.lock` allows one upgrade at a time. Environment overrides: `INSTALL_DIR`, `CONFIG`, `VENV`,
-`SERVICE_NAME`, `PORT_OVERRIDE`. Refuses root (the gateway's own unprivileged account must run it).
+`SERVICE_NAME`, `PORT_OVERRIDE`. Run it as the gateway's own unprivileged account, as the Update button's worker does
+(`sudo -u goose bash /opt/goose-web/scripts/upgrade.sh -Ref <40-hex commit>`): it does not check this itself (only the Update button
+refuses, while the gateway runs as root), and run as root its git and pip leave root-owned files in the clone and the virtualenv. (Corrected 2026-12-25: this said it
+refuses root.)
 
 **From the browser** (Admin > Settings > Updates, the **Goose Web** half): `selfupdate` runs
 `/bin/bash scripts/upgrade.sh -Ref <commit> -Detached -WaitHours N [-Force] -Log <system_dir>/logs/update-<ts>.log`.

@@ -3383,3 +3383,77 @@ without a finding; they are in 30.3.
 - Windows, real SMB 3.1.1 share on the NAS (temporary folders, removed after), the handle-based operations: the handle
   module 14/14, listings and downloads 13/13, writes 17/17, move, copy and delete 6/6, and the physical-name and DFS
   lookups - all pass.
+
+## 31. Addendum: 1.32.1 (2026-12-25) - Prompt Guard 2 on Linux, and the coverage card's honesty
+
+Found while the public README was checked against the code (spec 053, 2026-12-25); fixed in the FIX lane
+*prompt-guard-model-and-coverage*.
+
+### 31.1 What was wrong
+
+| # | Finding | Severity | Since |
+|---|---|---|---|
+| F-1 | No Linux installer installed the Prompt Guard 2 model: `install.ps1` and `upgrade.ps1` installed it, `install.sh` and `upgrade.sh` did not, and the gateway never downloads at run time - a Linux installation had it only if an administrator ran `guard install-model` by hand. The Goose Web guard card said *Model not installed* and administrators saw the *Prompt Guard 2 classifier is not available* banner; the coverage card called it working (F-2). Prompt Guard (on by default) ran on Goose's patterns only and the Goose Web guard's classifier failed open. | high | 1.31.0 (Linux support) |
+| F-2 | The coverage card (Admin > Security) called the classifier endpoint `ok` as soon as its port listened and claimed "Prompt Guard 2 scoring" whenever the switch was on - also with no model (on Linux unless an administrator installed it, on Windows after a failed download), or with one that could not be loaded. The guard service itself recorded a runtime that cannot load (onnxruntime) as *not installed*, which its health read as installed and idle while the model's files were there, and a load that failed when the gateway warmed the model up at its start left the state at *loading*, also read as usable. | high (false assurance) | 1.29.0 (the card); on Linux always |
+| F-3 | Off Windows the card's pin row was a gap no button closes (there is no user environment to pin in), so a Linux installation with a native administrator could never read `guarded` - a permanent false alarm that hides a real gap. `goose-web security status` printed the pin as `not set`, always. | medium | 1.31.0 |
+| F-4 | The Prompt Guard card and ADMINISTRATION 9.11 said it catches injections "in what the chat reads"; the classifier scores the chat's recent user messages only. | medium (overstated) | 1.32.0 |
+
+### 31.2 The fix
+
+- F-1: `install.sh` runs `guard install-model --if-missing` as the service user (a failed download is a warning; its
+  *Next steps* name the command); `upgrade.sh` step 5b likewise. An existing Linux installation of 1.31.0 or 1.32.0
+  needs the command once: the Update button to 1.32.1 still runs the installation's old `upgrade.sh`.
+- F-2: the card asks the guard service. A missing model is a gap closed by `goose-web guard install-model`; a model
+  that cannot be used - or whose state cannot be read - is a gap with its reason that no button closes. The detection
+  row claims Prompt Guard 2 scoring only while the model is usable and the endpoint listens; else it says "with
+  Goose's patterns only for now". The guard service records a runtime that cannot load while the model's files are
+  there as an error, not as *not installed*, and records a load that fails at the start (warm-up) at once. The
+  verdict names the command (*the command shown with it closes it*) where it said *the buttons below close it*.
+  `goose-web security status` says, while the classifier switch is on, whether the model's files are installed (it
+  printed only the switch; it does not load the model).
+- F-3: off Windows, with no user-environment store, the pin row is a note that says what is pinned (every Goose Web
+  worker) and what is not (a goose started by hand reads config.yaml, re-checked every few minutes). An unmanaged
+  native profile is still a gap; on Windows an administrator's Goose whose user environment is not managed
+  (`guard.native_env` or `guard.native_profile` false) stays a gap, as before (review A10 of 2026-12-08, 27.3).
+  `goose-web security status` says the same.
+- F-4: "the chat's recent user messages ... not in what tools return or in files the agent reads"; `install.ps1` says
+  Admin > Security.
+
+### 31.3 Residual risk
+
+- Linux installations of 1.31.0 or 1.32.0 updated with the Update button stay without the model until an
+  administrator runs `guard install-model --if-missing` once as the service user (the update runs the installation's
+  old `upgrade.sh`); until then Prompt Guard there uses Goose's patterns only - the coverage card shows the gap
+  (`NOT guarded`).
+- On Linux a goose started by hand, outside Goose Web, is not pinned: it reads the profile's config.yaml, which an
+  agent of the administrator could edit; Goose Web puts the value back at its next check (every few minutes).
+- With `guard.warm_up` off, a model or runtime that cannot load reads as usable (*idle*) until the first
+  classification or *Check now*: nothing has tried to load it yet.
+- A classifier too slow for Goose's own requests (`guard.classifier_timeout_ms`, 4000 ms) still reads as usable: those
+  requests are answered 503 and Goose uses its patterns for that call; only failures and timeouts of the Goose Web
+  guard's own classifications change the card.
+- Prompt Guard stays a safeguard, not a boundary (the shell tool only; it asks, and in unattended runs only logs; it
+  fails open while the classifier is down) - section 14.1.
+
+### 31.4 Verification
+
+- `tests/test_prompt_guard_model_coverage.py` (24 checks), run against the 1.32.0 code (an extract of `cfa9ff6`): 22
+  fail - 17 at the behaviour they pin, 5 already at patching the `goosesec._is_windows` seam 1.32.0 lacks - and the 2
+  `bash -n` checks are skipped on Windows (no bash there); on Linux, with the seam added to the extract's copy of the test file only, 20 fail - every
+  one at the behaviour - and 4 pass (the two rules 1.32.0 already had, and `bash -n`). With the fix all pass.
+- The suites, on the release code: Windows with the real Goose 1.61.1 1997 passed, 23 skipped (POSIX-only tests,
+  symbolic links, opt-ins, and the MXC tests of a clone without the executor); Python 3.11 1991 passed, 29 skipped; Linux (Ubuntu
+  26.04, Python 3.14) 1720 passed, 300 skipped (279 Windows-only features, 12 that need Node.js, 9 opt-ins).
+- Live, on a Linux test installation without the model (the bug, seen there): the new `install.sh` downloaded the
+  pinned package, checked its SHA-256 and installed the model as the service user (`guard status` self-test: benign
+  0.0006, injection 0.999); the new `upgrade.sh`, from 1.32.0 with the model moved aside, installed it in step 5b and
+  ended "Upgraded 1.32.0 -> 1.32.1 ... healthz OK"; four later upgrades by the installation's own `upgrade.sh` found
+  the model there ("nothing to do"); `goose-web security status` printed the model's state and the Linux pin line;
+  the coverage card's model check, run against the real guard service, read the model as usable - and, with the model
+  moved aside, as not installed.
+- The security review loop (Cloudflare's diff review by fresh, read-only reviewers; the change grew four times, and
+  each time a new loop ran over the whole change): CLEAN in round 1 every time - the last on the release code. Four
+  documentation checks by fresh checkers (11, 9, 7 and 5 findings, all fixed) also found, in the code they were
+  checked against, the verdict calling a command a button, a runtime that cannot load read as idle, a load that fails
+  at the start left at *loading*, the detection row claiming the scoring while the endpoint did not listen, and the
+  CLI's pin line ignoring `guard.native_profile`: all fixed and tested in this release (31.2).

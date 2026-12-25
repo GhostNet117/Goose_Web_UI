@@ -27,7 +27,7 @@
   The installer never changes files inside the Goose appdata folder; it can only add the sessions link and grant the
   service account access. The gateway, once it runs, keeps Goose's own security settings in that folder
   (SECURITY_PROMPT_* through Goose's configuration API, so Goose Desktop, the CLI and scheduled recipes get prompt
-  injection detection too) unless you install with -GooseSecurity off or turn it off later (Admin > Prompt guard,
+  injection detection too) unless you install with -GooseSecurity off or turn it off later (Admin > Security,
   goose-web security off).
 
 .EXAMPLE
@@ -440,15 +440,16 @@ $initOut | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
 # Goose-native security (spec 026): Goose's own prompt injection detection (SECURITY_PROMPT_* settings, scored by
 # the Prompt Guard model through the gateway's loopback classification endpoint) is ON by default for every profile.
 # Nothing is written here: the gateway applies it when it starts - members' profiles at every start of their agent,
-# the administrator's Goose profile through Goose's own configuration API. Adversary mode stays off until an
-# administrator turns it on (Admin > Prompt guard). An explicit -GooseSecurity is stored; without one an existing
-# installation keeps its choice.
+# the administrator's Goose profile through Goose's own configuration API. Adversary review for members stays off
+# until an administrator turns it on (Admin > Security); on an installation that never stored a choice, the first
+# start turns it on for the administrator's Goose (1.30's boundary step). An explicit -GooseSecurity is stored;
+# without one an existing installation keeps its choice.
 if ($gooseSecurityGiven) {
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try { & $venvPy -m goose_web --config $cfg security $GooseSecurity | Out-Null; $secRc = $LASTEXITCODE }
     finally { $ErrorActionPreference = $prevEap }
     if ($secRc) { Warn "Could not store the Goose security choice ($GooseSecurity); change it later with: goose-web security $GooseSecurity" }
-    else { Say "Goose security: $GooseSecurity (change it in Admin > Prompt guard, or with: goose-web security on|off)" }
+    else { Say "Goose security: $GooseSecurity (change it in Admin > Security, or with: goose-web security on|off)" }
 }
 # Prompt guard model (spec 018): downloads the pinned package (a GitHub release asset of this project, about 117 MB;
 # HTTPS_PROXY is honoured) and checks its SHA-256. Not fatal: without the model the guard fails open (rules still

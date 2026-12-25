@@ -8,7 +8,9 @@
 # Installs: the apt packages (python3-venv, python3-pip, git, bubblewrap, slirp4netns, util-linux, iptables,
 # iproute2, busybox-static, curl, ca-certificates), the unprivileged system user (default "goose"), the git
 # clone with its virtualenv (.venv, hash-locked dependencies, editable package), a starter config.yaml in
-# <data>/profiles/_system/ (written once, never overwritten), the systemd unit goose-web.service (from
+# <data>/profiles/_system/ (written once, never overwritten), the Prompt Guard 2 model (since 1.32.1: guard
+# install-model --if-missing as the service user; a warning, never a stop, when it cannot be downloaded), the
+# systemd unit goose-web.service (from
 # scripts/goose-web.service with @USER@, @DIR@, @DATA@ filled in), the AppArmor profile
 # /etc/apparmor.d/goose-web-lxc-exec for the MXC sandbox executor (needed when the kernel restricts
 # unprivileged user namespaces: /proc/sys/kernel/apparmor_restrict_unprivileged_userns = 1), the fixed
@@ -337,6 +339,18 @@ if [ -n "$ADMIN" ]; then
     if [ "$rc" -ne 0 ]; then die "init failed (exit $rc)"; fi
 fi
 
+# ---------------------------------------------------------------------------------------------------- Prompt Guard model
+# FIX 2026-12-25 (prompt-guard-model-and-coverage), as install.ps1 does: the Prompt Guard 2 model (about 117 MB, the
+# pinned asset of this project's GitHub release prompt-guard-2-22m-onnx-1, SHA-256 checked; the gateway never
+# downloads at run time). Without it Prompt Guard runs on Goose's patterns only and the Goose Web guard's classifier
+# fails open. A failed download is a warning, not a failure; offline: guard install-model --file <zip>.
+say "Prompt Guard 2 model: guard install-model --if-missing (as $USER_NAME)"
+rc=0
+run_as_user "$PY" -m goose_web --config "$CFG" guard install-model --if-missing || rc=$?
+if [ "$rc" -ne 0 ]; then
+    warn "the Prompt Guard 2 model is not installed (exit $rc): Prompt Guard runs on Goose's patterns only and the Goose Web guard's classifier fails open until it is - see Next steps below (docs/ADMINISTRATION.md 9.10)"
+fi
+
 # ---------------------------------------------------------------------------------------------------- AppArmor
 # Needed when the kernel restricts unprivileged user namespaces to profiles
 # (/proc/sys/kernel/apparmor_restrict_unprivileged_userns = 1, Ubuntu 24.04+ and derivatives): the MXC
@@ -562,7 +576,9 @@ Next steps:
      (a chosen password instead of a generated one: add --password-file FILE or --password-file - for stdin)
   2. Install the MXC sandbox executor (needed by sandboxed members; scripts/upgrade.sh also does this):
        sudo -u $USER_NAME $VENV/bin/python -m goose_web --config $CFG sandbox install-mxc --if-missing
-  3. Run the diagnostics:
+  3. If the Prompt Guard 2 model could not be installed above (a WARNING), install it (offline: --file <zip>):
+       sudo -u $USER_NAME $VENV/bin/python -m goose_web --config $CFG guard install-model --if-missing
+  4. Run the diagnostics:
        sudo -u $USER_NAME $VENV/bin/python -m goose_web --config $CFG check
-  4. Open https://<host>:8710/ - the gateway makes its own HTTPS certificate at first start (tls status).
+  5. Open https://<host>:8710/ - the gateway makes its own HTTPS certificate at first start (tls status).
 EOF

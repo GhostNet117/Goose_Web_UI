@@ -7,7 +7,7 @@
 **Highly secure, self-hosted, multi-user AI agent platform with built-in protections — one install, many teams, every action guarded and audited.**
 
 [![CI](https://github.com/GhostNet117/Goose_Web_UI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GhostNet117/Goose_Web_UI/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.32.0-7c5cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.32.1-7c5cff)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-22d3ee)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-2ea44f)](#windows-and-linux)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776ab)](https://www.python.org/)
@@ -28,6 +28,12 @@ action is recorded against the signed-in user, and both Goose Web and Goose upda
 and Linux. Open source (Apache-2.0), on your own hardware, with your own model providers.
 
 ## What's new in 1.32.0
+
+**1.32.1** (2026-12-25) installs the Prompt Guard 2 model on Linux too (`install.sh`, and `upgrade.sh` from 1.32.1 on),
+and the coverage card no longer calls a missing model working. **A Linux installation of 1.31.0 or 1.32.0 runs one
+command after the update** - the update still runs its old `upgrade.sh`:
+`sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml guard install-model --if-missing`
+([CHANGELOG 1.32.1](CHANGELOG.md#1321---2026-12-25), [ADMINISTRATION 9.10](docs/ADMINISTRATION.md)).
 
 - **Prompt Guard and adversary review, each with its own switch.** Admin > Security turns **Prompt Guard**
   (Goose's own prompt-injection detection, scored by Prompt Guard 2 on this computer once its model is installed)
@@ -159,7 +165,7 @@ sudo bash scripts/install.sh --admin NAME      # apt packages, goose user, venv,
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml \
      sandbox install-mxc --if-missing         # the pinned lxc-exec executor (bubblewrap backend)
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml \
-     guard install-model --if-missing         # the Prompt Guard 2 model (install.ps1 does this step itself)
+     guard install-model --if-missing         # Prompt Guard 2 model: install.sh does it since 1.32.1 - run it if it warned
 ```
 
 Then open `https://<host>:8710` (built-in HTTPS, [ADMINISTRATION 6.3](docs/ADMINISTRATION.md)) and sign in as
@@ -486,7 +492,7 @@ sudo bash scripts/install.sh --admin NAME      # apt packages, goose user, venv,
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml \
      sandbox install-mxc --if-missing         # the pinned lxc-exec executor (bubblewrap backend)
 sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml \
-     guard install-model --if-missing         # the Prompt Guard 2 model (install.ps1 does this step itself)
+     guard install-model --if-missing         # Prompt Guard 2 model: install.sh does it since 1.32.1 - run it if it warned
 ```
 
 The gateway runs as the unprivileged `goose` user under systemd (`systemctl status goose-web`). Put the goose Linux

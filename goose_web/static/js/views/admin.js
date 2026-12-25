@@ -1154,8 +1154,8 @@ const COVERAGE_STATE = { ok: ['ok', 'covered'], gap: ['warn', 'gap'], off: ['acc
 const REMEDY_TEXT = { apply: 'Apply now', codeMode: 'Switch Code Mode off for all of Goose', extmanager: 'Switch the Extension Manager off too', adversary: 'Adversary review (below)', promptGuard: 'Turn on both' };
 // spec 051 A3: the same rows, in the same order, for both - what each one looks at, catches and does
 const PG_FACTS = [
-  ['Looks at', 'The chat\'s recent messages, scored by Prompt Guard 2 (a small model on this computer), and the shell command itself, checked against Goose\'s threat patterns.'],
-  ['Catches', 'Text written to take over the agent - "ignore your instructions" injections in what the chat reads - and known-dangerous commands, such as piping a download into a shell or sending secrets out.'],
+  ['Looks at', 'The chat\'s recent user messages, scored by Prompt Guard 2 (a small model on this computer, once it is installed), and the shell command itself, checked against Goose\'s threat patterns.'],
+  ['Catches', 'Text written to take over the agent - "ignore your instructions" injections in what people type or paste into the chat (not in what tools return or in files the agent reads) - and known-dangerous commands, such as piping a download into a shell or sending secrets out.'],
   ['When it catches something', 'Asks for approval before the shell command runs, also in Auto mode. In an unattended run (a scheduled recipe in Auto mode) Goose only logs it.'],
   ['Checks', 'The shell tool.'],
   ['Cost', 'Nothing per call: the model runs on this computer and no chat text leaves it.'],

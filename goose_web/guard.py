@@ -1122,7 +1122,14 @@ class GuardService:
     def _unavailable(self, reason: str, point: str, who: dict | None = None) -> None:
         now = time.monotonic()
         changed = self.state not in ("not_installed", "error") or reason != self.reason
-        self._set_state("not_installed" if "not installed" in reason else "error", reason)
+        # FIX 2026-12-25 (prompt-guard-model-and-coverage): "not installed" is the MODEL only while its files are
+        # missing. "the guard runtime is not installed (onnxruntime ...)" with the model there is an error: as
+        # not_installed, health() read it as "idle" (the files are there) and the coverage card claimed the scoring
+        try:
+            missing = "not installed" in reason and not self.classifier.installed()
+        except Exception:
+            missing = False
+        self._set_state("not_installed" if missing else "error", reason)
         if (changed or now - self._last_unavail_audit >= UNAVAILABLE_AUDIT_EVERY) and self.on_unavailable:
             self._last_unavail_audit = now
             try:
@@ -1160,8 +1167,14 @@ class GuardService:
             elif self.in_use():
                 self._unavailable("The Prompt Guard model is not installed (goose-web guard install-model).",
                                   "startup")
-        except Exception:
+        except ClassifierUnavailable as e:
+            # FIX 2026-12-25 (prompt-guard-model-and-coverage): a load that fails here went to the log only and left
+            # the state at "loading" (ensure_loaded set it), which health() - and the coverage card - read as usable
+            # until the first classification. Record it as a classification would.
+            self._unavailable(str(e), "warmup")
+        except Exception as e:
             log.exception("guard warm-up")
+            self._unavailable(f"classifier error: {e.__class__.__name__}: {str(e)[:200]}", "warmup")
 
     async def classify(self, text: str, *, point: str, who: dict | None = None) -> tuple[float | None, str]:
         """(score, status): status ok | not_needed | not_inspected | unavailable. not_inspected = longer than

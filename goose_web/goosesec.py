@@ -1243,6 +1243,29 @@ async def sync_native(c, *, adopt: bool = False, force: bool = False) -> dict | 
 
 
 # ---------------------------------------------------------------------------------------------------- coverage
+def _is_windows() -> bool:
+    """FIX 2026-12-25: the coverage card's Windows-only rows ask this (tests replace it; os.name itself must not be)."""
+    return os.name == "nt"
+
+
+def _model_health(c) -> dict | None:
+    """FIX 2026-12-25: the Prompt Guard 2 model as the GuardService sees it - {installed, usable, state, reason} - or
+    None when this context has no guard service (some tests). Fails closed: a health that cannot be read is not
+    usable."""
+    g = getattr(c, "guard", None) or getattr(getattr(c, "classify", None), "guard", None)
+    if g is None or not hasattr(g, "health"):
+        return None
+    try:
+        h = g.health() or {}
+    except Exception:
+        log.exception("goose security: reading the Prompt Guard model's health")
+        return {"installed": False, "usable": False, "state": "error", "reason": "its state could not be read"}
+    installed = bool(h.get("installed"))
+    state = str(h.get("state") or "")
+    return {"installed": installed, "usable": installed and state not in ("not_installed", "error"),
+            "state": state, "reason": str(h.get("reason") or "")}
+
+
 def coverage(c) -> dict:
     """Spec 043 R2: what Goose really enforces on this computer right now, row by row, for Admin > Prompt guard and
     `goose-web security status`. Reads only (settings, config.yaml, the registry, the listener's state); never starts
@@ -1259,10 +1282,25 @@ def coverage(c) -> dict:
     # Spec 051: Prompt Guard and adversary review are switched separately. Off means BOTH are off; with adversary
     # review on and Prompt Guard off, the detection row is a gap that "Turn on both" closes.
     adv_on = bool(cfg["adversary"]["members"] or cfg["adversary"]["native"])
+    # FIX 2026-12-25 (prompt-guard-model-and-coverage): the endpoint can listen without a model to score with (never
+    # installed - every Linux installation before 1.32.1 - a failed download, a model that cannot be loaded). Then
+    # Goose gets 503 and falls back to its patterns: the page must not claim Prompt Guard 2 scoring.
+    model = _model_health(c)
+    model_ok = model is None or model["usable"]      # None: this context has no guard service (some tests)
+    # Docs check 2026-12-25 (round 3): the scoring needs the endpoint too - while it does not listen, the profiles get no
+    # classifier at all (profile_plan: use_cls needs the endpoint) and Goose uses its patterns only.
+    listener = c.classify.describe() if getattr(c, "classify", None) is not None else None
+    listening = bool(listener and listener.get("state") == "listening")
     if on:
-        row("detection", "ok", "Goose's own prompt-injection detection",
-            "On for every Goose profile Goose Web knows, with Prompt Guard 2 scoring the chat's recent messages."
-            if cfg["classifier"] else "On, with Goose's patterns only (the Prompt Guard 2 classifier is switched off).")
+        if not cfg["classifier"]:
+            detail = "On, with Goose's patterns only (the Prompt Guard 2 classifier is switched off)."
+        elif model_ok and listening:
+            detail = ("On for every Goose profile Goose Web knows, with Prompt Guard 2 scoring the chat's recent "
+                      "user messages.")
+        else:
+            detail = ("On for every Goose profile Goose Web knows, with Goose's patterns only for now: Prompt Guard 2 "
+                      "cannot score (the Prompt Guard 2 endpoint row says why).")
+        row("detection", "ok", "Goose's own prompt-injection detection", detail)
     elif adv_on:
         row("detection", "gap", "Goose's own prompt-injection detection",
             "Off: Prompt Guard is switched off, so Goose does not check shell commands for prompt injection in any "
@@ -1317,6 +1355,8 @@ def coverage(c) -> dict:
                 f"Not in line yet ({why or 'never applied'}). Use Apply now, or wait for the next check.")
     # the environment pin
     want_pin = bool(on and cfg.get("pinEnvironment", True))
+    windows = _is_windows()
+    pin_title = "Locked in the Windows environment" if windows else "Locked in the environment of Goose Web's workers"
     cur = None
     if store is not None:
         try:
@@ -1324,29 +1364,41 @@ def coverage(c) -> dict:
         except Exception:
             cur = None
     if not on:
-        row("pin", "off", "Locked in the Windows environment", "Detection is off.")
+        row("pin", "off", pin_title, "Detection is off.")
     elif not cfg.get("pinEnvironment", True):
-        row("pin", "gap", "Locked in the Windows environment",
+        row("pin", "gap", pin_title,
             "Off: an edit of config.yaml (by a person or an agent) switches detection off for every Goose started "
             "afterwards, until Goose Web's next check puts it back.")
     elif not admin:
-        row("pin", "info", "Locked in the Windows environment",
+        row("pin", "info", pin_title,
             "Members' agents get it in their environment at every start (no administrator uses the native profile).")
+    elif not windows and managed and store is None:
+        # FIX 2026-12-25: off Windows there is no user environment Goose Web could manage (user_env_store is None),
+        # so this row used to be a gap no button closes - the verdict could never be `guarded` on Linux. What IS
+        # pinned there is every Goose Web worker; a goose started by hand reads config.yaml (re-checked).
+        row("pin", "info", pin_title,
+            f"Every Goose Web worker - members' and administrators' chats, and Goose's scheduler when the gateway runs "
+            f"it - gets {OVERRIDE}=true at its start (Goose reads it before config.yaml). This system has no user "
+            "environment Goose Web could pin it in, so a goose started by hand outside Goose Web reads the profile's "
+            "config.yaml alone, which Goose Web re-checks every few minutes.")
     elif store is None or not managed:
         # independent review 2026-12-08 (A10): the administrator's Goose is then NOT pinned - a gap, not a note
-        row("pin", "gap", "Locked in the Windows environment",
-            "Members' agents get it in their environment at every start, but the administrator's Windows user "
-            "environment is not managed here (guard.native_env or guard.native_profile is false): an edit of config.yaml "
-            "switches detection off for Goose Desktop, the CLI and scheduled recipes started afterwards.")
+        row("pin", "gap", pin_title,
+            ("Members' agents get it in their environment at every start, but the administrator's Windows user "
+             "environment is not managed here (guard.native_env or guard.native_profile is false): an edit of "
+             "config.yaml switches detection off for Goose Desktop, the CLI and scheduled recipes started afterwards.")
+            if windows else
+            ("Members' agents get it in their environment at every start, but the administrator's profile is not "
+             "managed here (guard.native_profile is false): Goose Web neither writes nor re-checks its settings."))
     elif cur == "true":
-        row("pin", "ok", "Locked in the Windows environment",
+        row("pin", "ok", pin_title,
             f"{OVERRIDE}=true in the user environment (Goose reads it before config.yaml) and in every Goose Web "
             "worker. Goose Desktop picks it up at its next start.")
     elif cur is not None:
-        row("pin", "gap", "Locked in the Windows environment",
+        row("pin", "gap", pin_title,
             f"{OVERRIDE} is set to '{cur[:20]}' by someone else and is kept. Take it over below, or remove it.")
     else:
-        row("pin", "gap" if want_pin else "off", "Locked in the Windows environment",
+        row("pin", "gap" if want_pin else "off", pin_title,
             "Not pinned yet: done at the next check (or Apply now).")
     # environment variables that weaken detection
     found: list[str] = []
@@ -1367,14 +1419,27 @@ def coverage(c) -> dict:
         row("conflicts", "gap" if found else "ok", "Environment variables that override it",
             "; ".join(found[:6]) + ". Remove them (an environment variable beats config.yaml)." if found else
             "None found in the machine, user or Goose Web environment.")
-    # the classifier endpoint
-    listener = c.classify.describe() if getattr(c, "classify", None) is not None else None
+    # the classifier endpoint (`listener`: read once, above, so the detection row and this row agree)
     if not on or not cfg["classifier"]:
         row("classifier", "off", "Prompt Guard 2 endpoint", "Not used (detection or the classifier is off).")
     elif not listener or listener.get("state") != "listening":
         row("classifier", "gap", "Prompt Guard 2 endpoint",
             ((listener or {}).get("reason") or "Not listening") + ". Goose then falls back to its patterns only "
             "(fail open), also while Goose Web is stopped.")
+    elif model is not None and model["state"] == "error":
+        # first: an error (or a health that could not be read) is not known to be a missing model
+        row("classifier", "gap", "Prompt Guard 2 endpoint",
+            f"Listening, but the Prompt Guard 2 model cannot be used ({(model['reason'] or 'an error')[:200]}), so "
+            "Goose falls back to its patterns only (fail open). goose-web guard status shows why.")
+    elif model is not None and not model["installed"]:
+        row("classifier", "gap", "Prompt Guard 2 endpoint",
+            "Listening, but the Prompt Guard 2 model is not installed on this computer, so the endpoint answers 503 "
+            "and Goose falls back to its patterns only (fail open). Install it: goose-web guard install-model "
+            "(the installers do it; offline: --file <zip>).", "goose-web guard install-model")
+    elif model is not None and not model["usable"]:
+        row("classifier", "gap", "Prompt Guard 2 endpoint",
+            f"Listening, but the Prompt Guard 2 model cannot be used ({(model['reason'] or model['state'])[:200]}), so "
+            "Goose falls back to its patterns only (fail open). goose-web guard status shows why.")
     else:
         last = listener.get("lastRequest")
         seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "not since Goose Web started"
@@ -1545,5 +1610,16 @@ def _fix_hint(gaps: list[dict], remedies: list[str]) -> str:
         return ""
     if not remedies:
         return f"{plural(len(gaps), 'gap')} {'is' if len(gaps) == 1 else 'are'} reported below."
-    return f"{plural(len(gaps), 'gap')} {'remains' if len(gaps) == 1 else 'remain'}; the buttons below close " + \
+    # FIX 2026-12-25 (prompt-guard-model-and-coverage): a remedy is a button id or, since 1.32.1, a command (the
+    # model's `goose-web guard install-model`), which the page shows with its row and draws no button for
+    cmds = [r for r in remedies if r.startswith("goose-web ")]
+    if not cmds:
+        what = "the buttons below close"
+    elif len(cmds) < len(remedies):
+        what = "the buttons and commands shown below close"
+    elif len(gaps) == 1:
+        what = "the command shown with it closes"
+    else:
+        what = "the command shown below closes" if len(cmds) == 1 else "the commands shown below close"
+    return f"{plural(len(gaps), 'gap')} {'remains' if len(gaps) == 1 else 'remain'}; {what} " + \
            ("it." if len(gaps) == 1 else f"{len(remedies)} of them.")

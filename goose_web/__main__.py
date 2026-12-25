@@ -1035,17 +1035,40 @@ def cmd_security(args, settings) -> int:
           + ("" if chosen else "  (default: no choice stored yet)"))
     print(f"  threshold: {cfg['threshold']}  (lower = stricter; Goose's default is 0.8)")
     print(f"  classifier (Prompt Guard 2): {'on' if cfg['classifier'] else 'off'}")
+    if cfg["classifier"]:
+        # FIX 2026-12-25 (prompt-guard-model-and-coverage): the switch is not the model - without the model the
+        # endpoint answers 503 and Goose uses its patterns only (fail open)
+        try:
+            from . import guardmodel
+            mproblem = guardmodel.verify_dir(guardmodel.model_dir(settings))
+        except Exception as e:
+            mproblem = f"it cannot be checked ({e.__class__.__name__})"
+        print("  Prompt Guard 2 model: " + ("installed" if not mproblem else
+              f"NOT usable ({str(mproblem)[:160]}): Goose uses its patterns only until it is - "
+              "goose-web guard install-model"))
     port = goosesec.classifier_port(settings)
     print("  classification endpoint: " + (goosesec.classifier_url(port) if port else "off (guard.classifier_port: 0)"))
-    # spec 043
-    cur = None
-    if os.name == "nt":
+    # spec 043. FIX 2026-12-25 (prompt-guard-model-and-coverage): off Windows there is no user environment
+    # (goosesec.user_env_store is None), and "user environment ...: not set" read like a gap nothing could close - say
+    # what is pinned there instead, as the coverage card's pin row does
+    pin_on = bool(cfg.get("pinEnvironment", True))
+    if goosesec._is_windows():
+        cur = None
         try:
             cur = goosesec.UserEnv().get(goosesec.OVERRIDE)   # read only
         except Exception:
             cur = None
-    print(f"  pinned in the environment: {'on' if cfg.get('pinEnvironment', True) else 'off'}  (user environment "
-          f"{goosesec.OVERRIDE}: {cur if cur is not None else 'not set'})")
+        where = f"user environment {goosesec.OVERRIDE}: {cur if cur is not None else 'not set'}"
+    elif cfg["enabled"] and pin_on and goosesec.native_managed(settings):
+        where = (f"no user environment on this system: every Goose Web worker gets {goosesec.OVERRIDE}=true at "
+                 "its start")
+    elif cfg["enabled"] and pin_on:
+        # as the card's pin row: the administrator's own (native) workers get the pin only while that profile is managed
+        where = (f"no user environment on this system: members' agents get {goosesec.OVERRIDE}=true at every "
+                 "start; the administrator's profile is not managed (guard.native_profile is false)")
+    else:
+        where = "no user environment on this system"
+    print(f"  pinned in the environment: {'on' if pin_on else 'off'}  ({where})")
     print("  Code Mode: " + ("switched off while detection is on: in the administrator's Goose through Goose's API, and "
                              "pinned off with the Extension Manager for every member and isolated administrator (the "
                              "administrator's own Extension Manager is left as it is)" if goosesec.code_mode_blocked(cfg)
