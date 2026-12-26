@@ -211,9 +211,13 @@ def _working_bash() -> str | None:
 BASH = _working_bash()
 
 
-@pytest.mark.skipif(BASH is None, reason="no bash that runs here (on Windows: neither on PATH nor Git for Windows')")
+@pytest.mark.skipif(BASH is None and not os.environ.get("GITHUB_ACTIONS"),
+                    reason="no bash that runs here (on Windows: neither on PATH nor Git for Windows')")
 @pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
 def test_the_linux_scripts_still_parse(script):
+    # On GitHub's runners this must run: a skip there would leave the Linux scripts unchecked by CI and still read green
+    # (the job logs need a login, so a green run is the only public proof that they were parsed).
+    assert BASH, "no bash that runs on this CI runner: the Linux scripts would go unchecked"
     r = subprocess.run([BASH, "-n", (REPO / "scripts" / script).as_posix()], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
 
