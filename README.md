@@ -7,7 +7,7 @@
 **Highly secure, self-hosted, multi-user AI agent platform with built-in protections — one install, many teams, every action guarded and audited.**
 
 [![CI](https://github.com/GhostNet117/Goose_Web_UI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GhostNet117/Goose_Web_UI/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.32.1-7c5cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.32.2-7c5cff)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-22d3ee)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-2ea44f)](#windows-and-linux)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776ab)](https://www.python.org/)
@@ -34,6 +34,8 @@ and the coverage card no longer calls a missing model working. **A Linux install
 command after the update** - the update still runs its old `upgrade.sh`:
 `sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml guard install-model --if-missing`
 ([CHANGELOG 1.32.1](CHANGELOG.md#1321---2026-12-25), [ADMINISTRATION 9.10](docs/ADMINISTRATION.md)).
+**1.32.2** (2026-12-26) is 1.32.1 with two of its test checks fixed, so its release tag's CI is green; Goose Web itself
+is unchanged ([CHANGELOG 1.32.2](CHANGELOG.md#1322---2026-12-26)).
 
 - **Prompt Guard and adversary review, each with its own switch.** Admin > Security turns **Prompt Guard**
   (Goose's own prompt-injection detection, scored by Prompt Guard 2 on this computer once its model is installed)

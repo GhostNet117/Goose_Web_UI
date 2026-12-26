@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.32.2 - 2026-12-26
+
+**1.32.1, with a release tag whose CI is green. Goose Web itself is unchanged.**
+
+- The CI of the tag `v1.32.1` failed on two new checks of its tests, not on Goose Web: the `bash -n` checks of
+  `install.sh` and `upgrade.sh` ran the `bash` on the PATH of GitHub's Windows runner, which is the WSL launcher and
+  exits 1 without a Linux distribution. They now use a bash that runs (Git for Windows' bash there), and on GitHub's
+  runners they must run - a missing bash fails them instead of a skip - so a green CI shows the Linux scripts were
+  parsed. These are the two test-only commits after the tag `v1.32.1`.
+- An installation of 1.32.1 has nothing to do: the Update button offers 1.32.2, the same Goose Web (the update
+  restarts the gateway, as every update does).
+- A Linux installation of 1.31.0 or 1.32.0 still needs the Prompt Guard 2 model's command once after the update
+  (1.32.1): `sudo -u goose /opt/goose-web/.venv/bin/python -m goose_web --config /var/lib/goose-web/profiles/_system/config.yaml guard install-model --if-missing`.
+
 ## 1.32.1 - 2026-12-25
 
 **Prompt Guard 2 on Linux, and a coverage card that no longer calls a missing model working.** (FIX
@@ -51,7 +65,7 @@ prompt-guard-model-and-coverage; SECURITY-ASSESSMENT 31.)
   GitHub's Windows runner the `bash` on PATH is the WSL launcher, which exits 1 without a Linux distribution. The
   checks now use a bash that runs (Git for Windows' bash there), and on GitHub's runners they must run - a missing bash
   fails them there instead of a skip - so a green CI shows the Linux scripts were parsed. The code of 1.32.1 is
-  unchanged: this note comes with test-only commits after the tag.
+  unchanged: this note comes with test-only commits after the tag, released as 1.32.2.
 
 ## 1.32.0 - 2026-12-24
 
