@@ -8,6 +8,7 @@
    (every Goose Web worker) as a note instead of a gap nothing closes; the Windows rule (A10) stays.
 3. install.ps1 names Admin > Security. 4. The Prompt Guard card says what it scores: the chat's recent user messages.
 """
+import os
 import re
 import shutil
 import subprocess
@@ -184,10 +185,36 @@ def test_upgrade_sh_installs_the_model_before_the_check_and_the_restart():
     assert "5b. guard install-model --if-missing" in sh[:3000]           # the step list in the header
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="bash is not on PATH")
+def _working_bash() -> str | None:
+    """A bash that runs. On Windows the `bash` on PATH is often System32's WSL launcher, which exits 1 without a Linux
+    distribution ("... no installed distributions") - GitHub's windows-latest has it, and the 1.32.1 tag's CI failed on
+    it (2026-12-26). Git for Windows' own bash is used then: <Git>\\bin\\bash.exe next to <Git>\\cmd\\git.exe."""
+    cands = []
+    found = shutil.which("bash")
+    if found:
+        cands.append(found)
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            root = Path(git).resolve().parent.parent
+            cands += [str(root / "bin" / "bash.exe"), str(root / "usr" / "bin" / "bash.exe")]
+    for cand in cands:
+        try:
+            if Path(cand).is_file() and subprocess.run([cand, "-c", "exit 0"], capture_output=True,
+                                                       timeout=30).returncode == 0:
+                return cand
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+BASH = _working_bash()
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash that runs here (on Windows: neither on PATH nor Git for Windows')")
 @pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
 def test_the_linux_scripts_still_parse(script):
-    r = subprocess.run(["bash", "-n", str(REPO / "scripts" / script)], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([BASH, "-n", (REPO / "scripts" / script).as_posix()], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
 
 

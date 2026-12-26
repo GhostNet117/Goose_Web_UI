@@ -47,6 +47,10 @@ prompt-guard-model-and-coverage; SECURITY-ASSESSMENT 31.)
   1997 passed, 23 skipped; Python 3.11 1991 passed, 29 skipped; Linux 1720 passed, 300 skipped (the skips: platform-specific
   tests, opt-ins, and tests whose prerequisite the test machine lacks - the MXC executor in the Windows clone, Node.js
   on Linux); live on a Linux test installation without the model, `install.sh` and `upgrade.sh` installed it.
+- **After the tag (2026-12-26):** the CI of `v1.32.1` failed on the two new `bash -n` checks, not on Goose Web: on
+  GitHub's Windows runner the `bash` on PATH is the WSL launcher, which exits 1 without a Linux distribution. The
+  checks now use a bash that runs (Git for Windows' bash there). The code of 1.32.1 is unchanged: this note comes with a
+  test-only commit after the tag.
 
 ## 1.32.0 - 2026-12-24
 
